@@ -1,0 +1,43 @@
+# When this service runs in the shared pipeline, and with which settings.
+#   pull request   tests and chart checks
+#   push to main   the same, then the image is built; deploy stays off until the service is complete
+#   manual run     redeploy or roll back to the image of an earlier commit of main
+name: ci-cd
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Redeploy or roll back to the image of this full commit SHA from main (empty = newest commit)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer pull request push cancels the older run. Main runs share one group and do not cancel each other.
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.ref != 'refs/heads/main') && github.ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pipeline:
+    permissions:
+      contents: read
+      id-token: write
+    uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@main
+    with:
+      service: markets
+      deploy: false
+      dockerhub-username: ${{ vars.DOCKERHUB_USERNAME }}
+      azure-client-id: ${{ vars.AZURE_CLIENT_ID }}
+      sha: ${{ inputs.sha }}
+    secrets:
+      dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
+      azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+      azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      app-env: ${{ secrets.MARKETS_ENV }}

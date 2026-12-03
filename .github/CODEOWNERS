@@ -1,0 +1,3 @@
+# Pipeline and chart changes affect what runs in production.
+/.github/ @radov02 @DominikkMaximus
+/helm/ @radov02 @DominikkMaximus

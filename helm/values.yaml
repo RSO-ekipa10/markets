@@ -1,0 +1,48 @@
+# Defaults for a local cluster. values-dev.yaml and values-prod.yaml override them. The pipeline sets
+# image.repository, image.tag and image.digest and never puts secrets into these files.
+
+image:
+  repository: docker.io/example/markets
+  tag: latest
+  digest: ""
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+service:
+  port: 8080
+
+podAnnotations: {}
+
+# Secret settings arrive as environment variables from this Secret. The pipeline creates it; the chart renders without it.
+existingSecret: markets-env
+
+# Non-secret settings, rendered into a ConfigMap. PORT is rendered by the chart from service.port.
+env:
+  APP_ENV: production
+  # Readiness answers 503 for this long after SIGTERM, then the process closes. It has to fit in the 30 second grace period.
+  SHUTDOWN_DELAY_MS: "5000"
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 96Mi
+  limits:
+    memory: 256Mi
+
+probes:
+  startup:
+    path: /health/startup
+    periodSeconds: 2
+    failureThreshold: 30
+  readiness:
+    path: /health/ready
+    periodSeconds: 10
+    failureThreshold: 3
+  liveness:
+    path: /health/live
+    periodSeconds: 10
+    failureThreshold: 3
+
+smokeTest:
+  image: docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4

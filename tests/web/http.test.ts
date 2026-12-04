@@ -49,7 +49,7 @@ describe("problem details (RFC 9457)", () => {
 
   it("never leaks an internal error: a failing use case answers 500 with a fixed text and is logged", async () => {
     const failing = await createHarness();
-    failing.core.useCases.listMarkets.execute = () => Promise.reject(new Error("database password is hunter2"));
+    failing.core.useCases.listMarkets.execute = () => Promise.reject(new Error("store password is hunter2"));
     const answer = await call(failing, "GET", "/v1/markets");
     expect(answer.status).toBe(500);
     expect(answer.body).toMatchObject({ status: 500, code: "internal_error", detail: "The service failed to handle the request" });
@@ -93,7 +93,7 @@ describe("health", () => {
 
   it("is not ready when the store does not answer, and still alive", async () => {
     const own = await createHarness();
-    own.core.store.ping = () => Promise.reject(new Error("the database is down"));
+    own.core.store.ping = () => Promise.reject(new Error("the store is down"));
     const ready = await call(own, "GET", "/health/ready", { token: null });
     expect(ready.status).toBe(503);
     expect(ready.body).toMatchObject({ code: "not_ready" });

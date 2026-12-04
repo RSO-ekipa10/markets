@@ -1,6 +1,6 @@
 # markets
 
-The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. Members of the tenant list the markets they may see and read one. Every market belongs to exactly one tenant, and the tenant always comes from the token. The data is kept in memory for now.
+The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. Members of the tenant list the markets they may see and read one. Every market belongs to exactly one tenant, and the tenant always comes from the token. The data is kept in memory.
 
 ## API
 
@@ -63,7 +63,7 @@ npm run build
 APP_ENV=local npm start
 ```
 
-The data stays in memory and a tenant is registered the first time the service sees it, so any token with an organization claim works at once. Tokens are always verified: point `AUTH_JWKS_URL`, `AUTH_ISSUER` and `AUTH_AUDIENCE` at the identity provider or at a key set of your own.
+The data stays in memory and a tenant is registered the first time the service sees it, so a token with an organization claim and a role group works at once. Tokens are always verified: point `AUTH_JWKS_URL`, `AUTH_ISSUER` and `AUTH_AUDIENCE` at the identity provider or at a key set of your own.
 
 ## Tests
 
@@ -107,6 +107,6 @@ The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expect
 
 Still to come:
 
-- Delivery of the chart into the cluster once the service is complete.
+- Delivery of the chart into the cluster.
 - The bounds of a market's funding amount (`MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX`) are not final.
 - `AUTH_ISSUER` is empty in `helm/values-prod.yaml` and needs the identity provider's public address before a deploy.

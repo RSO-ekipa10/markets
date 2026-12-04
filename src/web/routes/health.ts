@@ -18,8 +18,8 @@ export function registerHealthRoutes(app: FastifyInstance, checks: HealthChecks)
     try {
       await checks.ping();
     } catch (error) {
-      request.log.warn({ err: error }, "The database does not answer");
-      throw new HttpError(503, "not_ready", "The database does not answer");
+      request.log.warn({ err: error }, "The store does not answer");
+      throw new HttpError(503, "not_ready", "The store does not answer");
     }
     return { status: "up" };
   });

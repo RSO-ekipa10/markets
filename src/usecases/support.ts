@@ -30,8 +30,8 @@ export function requireTenantAdmin(role: MarketRole): void {
 }
 
 // A cursor is opaque to clients: base64url of {"k": the id of the last market of the page}. The list is ordered by id
-// (newest first), so the id alone is the position. A client can craft one and the id ends up as an SQL parameter cast
-// to uuid, so it is checked completely: a bad cursor is a 400, never a database error.
+// (newest first), so the id alone is the position. A client can craft one and the id goes to the store as a query value,
+// so it is checked completely: a bad cursor is a 400, never a store error.
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function encodeCursor(lastId: string): string {

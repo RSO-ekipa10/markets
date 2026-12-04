@@ -5,18 +5,29 @@ import { readPage, visibleStatuses } from "./support.js";
 import type { PageOf } from "./support.js";
 import type { ListMarketsInput, ListMarketsUseCase } from "./use-cases.js";
 
-/** Newest first. The statuses come first, so a trader asking for draft or opening gets 403 before anything is read. */
+/**
+ * Lists the markets of the caller's tenant, newest first. The role and the status filter are checked before the store
+ * is touched, so a trader who asks for draft or opening markets gets a 403 even when the tenant is not set up yet.
+ */
 export class ListMarkets implements ListMarketsUseCase {
-  constructor(private readonly store: Store) {}
+  private readonly store: Store;
+
+  constructor(store: Store) {
+    this.store = store;
+  }
 
   async execute(input: ListMarketsInput): Promise<PageOf<Market>> {
-    const statuses = visibleStatuses(input.actor.role, input.status);
-    const tenant = await this.store.forTenant(input.actor.tenantId);
-    if (!tenant) throw new TenantNotReady();
+    const { actor, status } = input;
+    const statuses = visibleStatuses(actor.role, status);
+
+    const tenantStore = await this.store.forTenant(actor.tenantId);
+    if (tenantStore === null) throw new TenantNotReady();
+    const { markets } = tenantStore.repositories;
+
     return readPage(
       input,
-      (limit, beforeId) => tenant.repositories.markets.list({ statuses, limit, beforeId }),
-      (market) => market.id,
+      (rowCount, beforeId) => markets.list({ statuses, limit: rowCount, beforeId }),
+      ({ id }) => id,
     );
   }
 }

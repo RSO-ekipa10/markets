@@ -52,16 +52,16 @@ export const DESCRIPTION_MAX_LENGTH = 2000;
 /** A new market closes at most this far ahead. */
 export const MAX_CLOSE_AHEAD_MS = 366 * 24 * 3_600_000;
 
-/** Category Cc (NUL included). PostgreSQL cannot store NUL, and none of them belongs in a question. */
+/** Category Cc (NUL included). The store refuses NUL, and none of them belongs in a question. */
 const CONTROL_CHARACTER = /\p{Cc}/u;
 /** Controls except tab and line breaks, which a description may hold. */
 const DESCRIPTION_CONTROL = /[^\P{Cc}\t\n\r]/u;
-/** A lone surrogate is not valid text; the database would refuse it or store a replacement. */
+/** A lone surrogate is not valid text; a store would refuse it or replace it. */
 const LONE_SURROGATE = /\p{Cs}/u;
 /** RFC 3339 date-time with a zone. The parts are checked again below: Date rolls "02-30" over to March. */
 const DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,9})?(Z|[+-](\d{2}):(\d{2}))$/i;
 
-/** Counts code points, like the database's char_length: an emoji is one character, not two. */
+/** Counts code points, like a character count of the store: an emoji is one character, not two. */
 const lengthOf = (text: string): number => [...text].length;
 
 /** Trimmed, 10 to 200 characters, no control character, no lone surrogate. */

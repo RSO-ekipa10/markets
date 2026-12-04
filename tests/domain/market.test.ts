@@ -78,7 +78,7 @@ describe("validateQuestion", () => {
   it("accepts 10 to 200 characters counted as code points", () => {
     expect(validateQuestion("a".repeat(10))).toHaveLength(10);
     expect(validateQuestion("a".repeat(200))).toHaveLength(200);
-    // Ten emoji are ten characters for the database's char_length, twenty UTF-16 units for JavaScript.
+    // Ten emoji are ten characters for a character count, twenty UTF-16 units for JavaScript.
     expect(validateQuestion("\u{1F600}".repeat(10))).toBe("\u{1F600}".repeat(10));
     expect(codeOf(() => validateQuestion("\u{1F600}".repeat(5)))).toBe("invalid_question");
     expect(codeOf(() => validateQuestion("a".repeat(9)))).toBe("invalid_question");

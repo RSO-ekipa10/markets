@@ -1,7 +1,7 @@
 import { DomainError } from "./errors.js";
 
-// Tenants as markets sees them: an id from the token or from a TenantCreated event, and the database schema that
-// holds the tenant's tables (DM-01: one schema per tenant).
+// Tenants as markets sees them: an id from the token or from a TenantCreated event, and the name of the schema that
+// keeps the tenant's data apart from every other tenant's (DM-01: one schema per tenant).
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** What tenantSchemaName produces. */
@@ -22,7 +22,7 @@ export function tenantSchemaName(tenantId: string): string {
   return `tenant_${parseTenantId(tenantId).replaceAll("-", "")}`;
 }
 
-/** The schema name as a quoted SQL identifier. Safe in SQL text: only "tenant_" and hex digits, never request input. */
+/** The schema name in double quotes, for a place that needs it quoted. Safe there: only "tenant_" and hex digits, never request input. */
 export function tenantSchemaIdentifier(tenantId: string): string {
   return `"${tenantSchemaName(tenantId)}"`;
 }

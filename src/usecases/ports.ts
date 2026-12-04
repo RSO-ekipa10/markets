@@ -20,7 +20,7 @@ export interface Actor extends Caller {
   role: MarketRole;
 }
 
-// Markets: the table "markets" of the tenant's own schema.
+// Markets: kept in the tenant's own schema.
 
 export interface MarketListQuery {
   /** Only markets with one of these statuses; never empty. */
@@ -33,13 +33,13 @@ export interface MarketListQuery {
 
 export interface MarketRepository {
   insert(market: Market): Promise<void>;
-  /** With lock, the row stays locked until the end of the transaction (SELECT ... FOR UPDATE). */
+  /** With lock, the market is locked against other writers until the end of the transaction. */
   findById(id: string, options?: { lock: boolean }): Promise<Market | null>;
   /** Newest first: ordered by id descending (UUIDv7 ids grow with the creation time). */
   list(query: MarketListQuery): Promise<Market[]>;
 }
 
-// Shared tables: the inbox and the tenant registry.
+// Shared data: the inbox and the tenant registry.
 
 export interface InboxEntry {
   /** One consumer per kind of event, for example "tenant-created". */
@@ -51,7 +51,7 @@ export interface InboxEntry {
 
 /** Ids of consumed events, stored in the transaction of the change they caused: a redelivery changes nothing. */
 export interface InboxRepository {
-  /** INSERT ... ON CONFLICT DO NOTHING: true when the entry is new, false when the event was processed before. */
+  /** Insert-if-absent: true when the entry is new, false when the event was processed before. */
   record(entry: InboxEntry): Promise<boolean>;
   /** Deletes the entries processed before `olderThan` (DM-06). Returns how many went. */
   purge(olderThan: Date): Promise<number>;
@@ -72,7 +72,7 @@ export interface SharedRepositories {
   tenants: TenantRegistry;
 }
 
-/** The repositories of one tenant: its own schema's tables and the shared ones, in the same transaction. */
+/** The repositories of one tenant: its own schema's data and the shared data, in the same transaction. */
 export interface TenantRepositories extends SharedRepositories {
   markets: MarketRepository;
 }
@@ -86,9 +86,9 @@ export interface TenantStore {
 }
 
 export interface Store {
-  /** The shared tables outside a transaction: each call is on its own. */
+  /** The shared data outside a transaction: each call is on its own. */
   readonly repositories: SharedRepositories;
-  /** A transaction on the shared tables. */
+  /** A transaction on the shared data. */
   transaction<T>(work: (repositories: SharedRepositories) => Promise<T>): Promise<T>;
   /**
    * The store of a registered tenant, or null while the tenant has no schema yet: the use case then answers

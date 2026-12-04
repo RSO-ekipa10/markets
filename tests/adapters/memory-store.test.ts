@@ -75,7 +75,7 @@ describe("MemoryStore, tenants", () => {
 });
 
 describe("MemoryStore, markets", () => {
-  it("refuses a duplicate id and a market of another tenant, as the schema's key and the tenant's own table would", async () => {
+  it("refuses a duplicate id and a market of another tenant, as a store keyed per tenant would", async () => {
     const store = new MemoryStore();
     const a = await tenantOf(store);
     await a.repositories.markets.insert(market(1));

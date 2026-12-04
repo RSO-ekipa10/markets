@@ -1,7 +1,7 @@
 import type { Market } from "../../domain/market.js";
 import type { InboxEntry, Logger, MarketRepository, SharedRepositories, Store, TenantRepositories, TenantStore } from "../../usecases/ports.js";
 
-/** Everything the store holds, laid out as the database tables would be: the tenant registry, the markets, the inbox. */
+/** Everything the store holds: the tenant registry, the markets, the inbox. */
 export interface MemorySnapshot {
   tenants: string[];
   markets: Market[];
@@ -23,7 +23,7 @@ const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 function sharedRepositories({ state, run }: Access): SharedRepositories {
   return {
     inbox: {
-      // The primary key of the table is (consumer, event id); a second entry changes nothing.
+      // An entry is identified by (consumer, event id); a second one with the same pair changes nothing.
       record: (entry) =>
         run(() => {
           const rows = state().inbox;
@@ -51,7 +51,7 @@ function sharedRepositories({ state, run }: Access): SharedRepositories {
   };
 }
 
-/** The markets of one tenant. Another tenant's rows are invisible, as they sit in another schema in PostgreSQL. */
+/** The markets of one tenant. Another tenant's markets are invisible, as they are kept apart per tenant. */
 function marketRepository(tenantId: string, { state, run }: Access): MarketRepository {
   const own = (): Market[] => state().markets.filter((market) => market.tenantId === tenantId);
   return {
@@ -75,7 +75,7 @@ function marketRepository(tenantId: string, { state, run }: Access): MarketRepos
 }
 
 /**
- * In-memory store for unit tests and for local runs without a database. A transaction works on a copy of the data and
+ * In-memory store for unit tests and for local runs without a persistent store. A transaction works on a copy of the data and
  * replaces it on success, so a failed transaction leaves nothing behind. Transactions run one by one, and a call outside
  * a transaction waits for the one in progress, so it never writes into data that is about to be replaced. Do not call
  * the store's own repositories from inside a transaction callback: use the callback's, or the call waits for the

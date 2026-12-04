@@ -19,7 +19,7 @@ describe("tenant ids and schema names", () => {
     expect(tenantSchemaName("018f3c1e-7a00-7000-8000-0000000000aa")).toBe(tenantSchemaName(tenantId));
     expect(TENANT_SCHEMA_PATTERN.test(tenantSchemaName(tenantId))).toBe(true);
     expect(tenantSchemaIdentifier(tenantId)).toBe(`"${tenantSchemaName(tenantId)}"`);
-    // Request input can never reach SQL text through it.
-    expect(() => tenantSchemaName('x"; DROP SCHEMA shared; --')).toThrow(DomainError);
+    // Request input can never become part of a name through it.
+    expect(() => tenantSchemaName('x"; other; --')).toThrow(DomainError);
   });
 });

@@ -1,0 +1,749 @@
+import { createHash } from "node:crypto";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { PostgreSqlContainer } from "@testcontainers/postgresql";
+import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
+import type pg from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { FakeFundingClient } from "../../src/adapters/memory/fake-funding-client.js";
+import { MemoryEventPublisher } from "../../src/adapters/memory/memory-publisher.js";
+import { OpeningRetryWorker } from "../../src/adapters/opening-retry/worker.js";
+import { OutboxRelay } from "../../src/adapters/outbox/relay.js";
+import { MIGRATIONS_DIRS, provisionTenantSchema, runMigrations } from "../../src/adapters/postgres/migrate.js";
+import type { MigrationFolders } from "../../src/adapters/postgres/migrate.js";
+import { PostgresStore, createPool } from "../../src/adapters/postgres/postgres-store.js";
+import { DomainError } from "../../src/domain/errors.js";
+import { newMarket } from "../../src/domain/market.js";
+import type { Market, MarketRules } from "../../src/domain/market.js";
+import { tenantSchemaName } from "../../src/domain/tenant.js";
+import { CreateMarket } from "../../src/usecases/create-market.js";
+import { FinishOpening } from "../../src/usecases/finish-opening.js";
+import { OpenMarket } from "../../src/usecases/open-market.js";
+import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
+import { RetryOpening } from "../../src/usecases/retry-opening.js";
+import { RecordingLogger, TestClock, actor } from "../support/fakes.js";
+
+// Needs a running Docker daemon: `npm run test:integration`. Not part of `npm test`.
+
+const logger = new RecordingLogger();
+const now = new Date("2026-11-01T10:00:00.000Z");
+const RULES: MarketRules = { fundingMin: 100, fundingMax: 100_000, minLeadMs: 60_000 };
+
+const T1 = "00000000-0000-7000-8000-000000000001";
+const T2 = "00000000-0000-7000-8000-000000000002";
+const T3 = "00000000-0000-7000-8000-000000000003";
+const T4 = "00000000-0000-7000-8000-000000000004";
+const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
+
+let container: StartedPostgreSqlContainer;
+let pool: pg.Pool;
+let store: PostgresStore;
+let scratch: string;
+const extraPools: pg.Pool[] = [];
+
+/** A database of its own on the same server, for tests that must start from nothing or change every schema. */
+async function freshDatabase(name: string): Promise<pg.Pool> {
+  await pool.query(`CREATE DATABASE ${name}`);
+  const uri = new URL(container.getConnectionUri());
+  uri.pathname = `/${name}`;
+  const extra = createPool(uri.toString(), 10, logger);
+  extraPools.push(extra);
+  return extra;
+}
+
+/** Copies of the real tenant files plus one that adds a column, in a folder the migrator can read. */
+async function folderWith(files: Record<string, string | null>): Promise<URL> {
+  const folder = await mkdtemp(join(scratch, "tenant-"));
+  for (const [name, text] of Object.entries(files)) {
+    if (text === null) await copyFile(fileURLToPath(new URL(name, MIGRATIONS_DIRS.tenant)), join(folder, name));
+    else await writeFile(join(folder, name), text);
+  }
+  return pathToFileURL(`${folder}/`);
+}
+
+beforeAll(async () => {
+  container = await new PostgreSqlContainer("postgres:18").withDatabase("markets").start();
+  pool = createPool(container.getConnectionUri(), 10, logger);
+  scratch = await mkdtemp(join(tmpdir(), "markets-migrations-"));
+  await runMigrations(pool, logger);
+  store = new PostgresStore(pool, logger);
+}, 180_000);
+
+afterAll(async () => {
+  await Promise.all(extraPools.map((extra) => extra.end()));
+  await pool?.end();
+  await container?.stop();
+  if (scratch) await rm(scratch, { recursive: true, force: true });
+});
+
+const column = async (sql: string, params: unknown[] = []): Promise<string[]> =>
+  (await pool.query<{ v: string }>(sql, params)).rows.map((row) => row.v);
+
+const tablesIn = (schema: string): Promise<string[]> =>
+  column("SELECT table_name AS v FROM information_schema.tables WHERE table_schema = $1 ORDER BY 1", [schema]);
+
+const schemaExists = async (name: string): Promise<boolean> => (await column("SELECT schema_name AS v FROM information_schema.schemata WHERE schema_name = $1", [name])).length > 0;
+
+const ledgerOf = (schema: string, db: pg.Pool = pool): Promise<string[]> =>
+  db.query<{ version: string }>(`SELECT version FROM "${schema}".schema_migrations ORDER BY version`).then((result) => result.rows.map((row) => row.version));
+
+/** "23514:markets_question_length": the SQLSTATE and the constraint (or column) a statement broke, or "none". */
+async function violation(statement: Promise<unknown>): Promise<string> {
+  try {
+    await statement;
+  } catch (error) {
+    const { code, constraint, column: columnName } = error as { code?: string; constraint?: string; column?: string };
+    return `${code ?? "no code"}:${constraint ?? columnName ?? ""}`;
+  }
+  return "none";
+}
+
+/** Runs `work` on its own connection inside a transaction, the way a TenantCreated handler does. */
+async function inTransaction<T>(work: (client: pg.PoolClient) => Promise<T>, db: pg.Pool = pool): Promise<T> {
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await work(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+const provision = (tenantId: string, folders?: MigrationFolders): Promise<string[]> =>
+  inTransaction((client) => provisionTenantSchema(client, tenantId, now, logger, folders));
+
+const register = (tenantId: string): Promise<void> => store.transaction((repositories) => repositories.tenants.provision(tenantId, now));
+
+/** What a creator typed into the form; the same for every market of these tests unless a test patches the result. */
+const TERMS = {
+  question: "Will the new bridge open before 2027?",
+  closeTime: new Date(now.getTime() + 86_400_000).toISOString(),
+  startingPrice: 0.4,
+  fundingAmount: 500,
+};
+
+const marketOf = (tenantId: string, id: string, patch: Partial<Market> = {}): Market => ({
+  ...newMarket({ ...TERMS, id, tenantId, createdBy: "admin-1", now }, RULES),
+  ...patch,
+});
+
+const waitUntil = async (condition: () => boolean): Promise<void> => {
+  for (let tries = 0; !condition(); tries += 1) {
+    if (tries > 200) throw new Error("the condition did not hold in time");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+};
+
+describe("the shared schema", () => {
+  it("is created by the first run, which a second run leaves alone", async () => {
+    expect(await tablesIn("shared")).toEqual(["inbox", "outbox", "pending_openings", "schema_migrations", "tenant_registry"]);
+    expect(await ledgerOf("shared")).toEqual(["001_init.sql"]);
+
+    expect(await runMigrations(pool, logger)).toEqual({ shared: [], tenants: {} });
+  });
+
+  it("records the sha256 of every file it applied", async () => {
+    const sql = await readFile(new URL("001_init.sql", MIGRATIONS_DIRS.shared), "utf8");
+    expect(await column("SELECT checksum AS v FROM shared.schema_migrations")).toEqual([createHash("sha256").update(sql).digest("hex")]);
+  });
+
+  it("guards its tables with constraints", async () => {
+    const registry = (id: string, name: string): Promise<unknown> =>
+      pool.query("INSERT INTO shared.tenant_registry (tenant_id, schema_name, created_at) VALUES ($1, $2, $3)", [id, name, now]);
+    expect(await violation(registry(T4, "tenant_nothex"))).toBe("23514:tenant_registry_schema_format");
+    expect(await violation(registry(T4, `tenant_${"0".repeat(32)}`))).toBe("23514:tenant_registry_schema_matches_id");
+
+    const inbox = (consumer: string): Promise<unknown> =>
+      pool.query("INSERT INTO shared.inbox (consumer, event_id, event_type, processed_at) VALUES ($1, 'e1', 't', $2)", [consumer, now]);
+    expect(await violation(inbox(""))).toBe("23514:inbox_consumer_length");
+
+    const outbox = (): Promise<unknown> =>
+      pool.query("INSERT INTO shared.outbox (id, aggregate_id, subject, type, payload, created_at) VALUES ($1, 'a', 's', 't', '{}', $2)", [marketId(900), now]);
+    expect(await violation(outbox())).toBe("none");
+    expect(await violation(outbox())).toBe("23505:outbox_pkey");
+
+    const opening = (tenantId: string, attempts: number): Promise<unknown> =>
+      pool.query(
+        `INSERT INTO shared.pending_openings (tenant_id, market_id, correlation_id, causation_id, attempts, next_attempt_at, created_at, updated_at)
+         VALUES ($1, $2, 'c', 'r', $3, $4, $4, $4)`,
+        [tenantId, marketId(901), attempts, now],
+      );
+    expect(await violation(opening(T4, 0))).toBe("23503:pending_openings_tenant_id_fkey");
+    await register(T4);
+    expect(await violation(opening(T4, -1))).toBe("23514:pending_openings_attempts_positive");
+  });
+
+  it("refuses a file that was changed after it was applied, and runs nothing", async () => {
+    const original = await readFile(new URL("001_init.sql", MIGRATIONS_DIRS.shared), "utf8");
+    const changed = await mkdtemp(join(scratch, "shared-"));
+    await writeFile(join(changed, "001_init.sql"), `${original}\nCREATE TABLE shared.sneaked_in (id int);\n`);
+
+    await expect(runMigrations(pool, logger, { ...MIGRATIONS_DIRS, shared: pathToFileURL(`${changed}/`) })).rejects.toThrow(
+      "Migration 001_init.sql of schema shared was changed after it was applied",
+    );
+    expect(await tablesIn("shared")).not.toContain("sneaked_in");
+  });
+
+  it("lets several instances start at once: one applies the files, the others find nothing to do", async () => {
+    const empty = await freshDatabase("race");
+    const reports = await Promise.all([1, 2, 3, 4].map(() => runMigrations(empty, logger)));
+
+    expect(reports.map((report) => report.shared.length).sort()).toEqual([0, 0, 0, 1]);
+    expect(await ledgerOf("shared", empty)).toEqual(["001_init.sql"]);
+  });
+
+  it("rolls a failing file back with its whole schema and leaves the lock free", async () => {
+    const empty = await freshDatabase("broken");
+    const broken = await mkdtemp(join(scratch, "shared-"));
+    await writeFile(join(broken, "001_init.sql"), "CREATE TABLE shared.half (id int);\nSELECT 1/0;\n");
+
+    await expect(runMigrations(empty, logger, { ...MIGRATIONS_DIRS, shared: pathToFileURL(`${broken}/`) })).rejects.toThrow("division by zero");
+    expect(await column("SELECT table_name AS v FROM information_schema.tables WHERE table_name = 'half'")).toEqual([]);
+    // The advisory lock went with the failed run, so the real files can run at once.
+    expect((await runMigrations(empty, logger)).shared).toEqual(["001_init.sql"]);
+  });
+});
+
+describe("tenant schemas", () => {
+  it("are created, migrated and registered by provisionTenantSchema, once", async () => {
+    expect(await provision(T1)).toEqual(["001_init.sql"]);
+
+    const schema = tenantSchemaName(T1);
+    expect(await tablesIn(schema)).toEqual(["markets", "schema_migrations"]);
+    expect(await ledgerOf(schema)).toEqual(["001_init.sql"]);
+    expect(await column("SELECT schema_name AS v FROM shared.tenant_registry WHERE tenant_id = $1", [T1])).toEqual([schema]);
+
+    expect(await provision(T1)).toEqual([]);
+    expect(await column("SELECT count(*)::text AS v FROM shared.tenant_registry WHERE tenant_id = $1", [T1])).toEqual(["1"]);
+  });
+
+  it("are registered under the lower-case id, whatever case the id came in", async () => {
+    const upper = "AAAAAAAA-0000-7000-8000-00000000000B";
+
+    await provision(upper);
+
+    expect(await column("SELECT tenant_id::text AS v FROM shared.tenant_registry WHERE schema_name = $1", [tenantSchemaName(upper)])).toEqual([upper.toLowerCase()]);
+  });
+
+  it("leave nothing behind when the transaction rolls back, and keep the search path", async () => {
+    let pathAfter = "";
+    let pathBefore = "";
+    await expect(
+      inTransaction(async (client) => {
+        pathBefore = (await client.query<{ p: string }>("SHOW search_path")).rows[0]?.p ?? "";
+        await provisionTenantSchema(client, T2, now, logger);
+        pathAfter = (await client.query<{ p: string }>("SHOW search_path")).rows[0]?.p ?? "";
+        throw new Error("the inbox failed");
+      }),
+    ).rejects.toThrow("the inbox failed");
+
+    expect(pathAfter).toBe(pathBefore);
+    expect(await schemaExists(tenantSchemaName(T2))).toBe(false);
+    expect(await column("SELECT 1::text AS v FROM shared.tenant_registry WHERE tenant_id = $1", [T2])).toEqual([]);
+  });
+
+  it("refuse an id that is no UUID before any statement runs", async () => {
+    const statements: string[] = [];
+    const spy = { query: (text: string) => (statements.push(text), Promise.resolve({ rows: [] })) } as unknown as pg.PoolClient;
+
+    await expect(provisionTenantSchema(spy, 'x"; DROP SCHEMA shared; --', now, logger)).rejects.toThrow(DomainError);
+    expect(statements).toEqual([]);
+  });
+
+  it("are provisioned once when two transactions provision the same tenant at the same time", async () => {
+    const applied = await Promise.all([provision(T3), provision(T3)]);
+
+    expect(applied.map((files) => files.length).sort()).toEqual([0, 1]);
+    expect(await ledgerOf(tenantSchemaName(T3))).toEqual(["001_init.sql"]);
+  });
+
+  it("refuse a file that was changed after it was applied", async () => {
+    const original = await readFile(new URL("001_init.sql", MIGRATIONS_DIRS.tenant), "utf8");
+    const altered = await folderWith({ "001_init.sql": `${original}\n-- edited\n` });
+
+    await expect(provision(T1, { ...MIGRATIONS_DIRS, tenant: altered })).rejects.toThrow(
+      `Migration 001_init.sql of schema ${tenantSchemaName(T1)} was changed after it was applied`,
+    );
+  });
+
+  it("get a file that was added later at the next start, every registered schema alike", async () => {
+    const database = await freshDatabase("drift");
+    await runMigrations(database, logger);
+    await inTransaction((client) => provisionTenantSchema(client, T1, now, logger), database);
+    await inTransaction((client) => provisionTenantSchema(client, T2, now, logger), database);
+    const newer = await folderWith({ "001_init.sql": null, "003_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
+
+    const report = await runMigrations(database, logger, { ...MIGRATIONS_DIRS, tenant: newer });
+
+    expect(report.tenants).toEqual({ [tenantSchemaName(T1)]: ["003_add_note.sql"], [tenantSchemaName(T2)]: ["003_add_note.sql"] });
+    // A tenant that arrives afterwards starts at the latest version, in the order of the numbers.
+    expect(await inTransaction((client) => provisionTenantSchema(client, T3, now, logger, { ...MIGRATIONS_DIRS, tenant: newer }), database)).toEqual([
+      "001_init.sql",
+      "003_add_note.sql",
+    ]);
+    expect(await ledgerOf(tenantSchemaName(T3), database)).toEqual(["001_init.sql", "003_add_note.sql"]);
+  });
+});
+
+describe("the markets table", () => {
+  const insert = (overrides: Record<string, unknown> = {}): Promise<unknown> => {
+    const row: Record<string, unknown> = {
+      id: marketId(Math.floor(Math.random() * 1e9)),
+      tenant_id: T1,
+      question: "Will the new bridge open before 2027?",
+      description: "",
+      close_time: now,
+      starting_price: 0.4,
+      funding_amount: 500,
+      status: "draft",
+      outcome: null,
+      version: 1,
+      created_by: "admin-1",
+      created_at: now,
+      updated_at: now,
+      ...overrides,
+    };
+    const names = Object.keys(row);
+    return pool.query(
+      `INSERT INTO "${tenantSchemaName(T1)}".markets (${names.join(", ")}) VALUES (${names.map((_, i) => `$${i + 1}`).join(", ")})`,
+      Object.values(row),
+    );
+  };
+
+  it("accepts a valid row and the values at the edges, counting characters rather than bytes", async () => {
+    expect(await violation(insert())).toBe("none");
+    expect(await violation(insert({ question: "🎲".repeat(10), description: "🎲".repeat(2000), starting_price: 0.01, funding_amount: 1 }))).toBe("none");
+    expect(await violation(insert({ question: "q".repeat(200), starting_price: 0.99, status: "resolved", outcome: "NO" }))).toBe("none");
+  });
+
+  it.each([
+    ["a question of 9 characters", { question: "q".repeat(9) }, "23514:markets_question_length"],
+    ["a question of 201 characters", { question: "q".repeat(201) }, "23514:markets_question_length"],
+    ["a description of 2001 characters", { description: "d".repeat(2001) }, "23514:markets_description_length"],
+    ["a price of 0", { starting_price: 0 }, "23514:markets_starting_price_range"],
+    ["a price of 1", { starting_price: 1 }, "23514:markets_starting_price_range"],
+    ["a funding amount of 0", { funding_amount: 0 }, "23514:markets_funding_amount_positive"],
+    ["an unknown status", { status: "paused" }, "23514:markets_status_values"],
+    ["an unknown outcome", { status: "resolved", outcome: "MAYBE" }, "23514:markets_outcome_values"],
+    ["an outcome on a market that is not resolved", { status: "closed", outcome: "YES" }, "23514:markets_outcome_iff_resolved"],
+    ["a resolved market without an outcome", { status: "resolved" }, "23514:markets_outcome_iff_resolved"],
+    ["a version of 0", { version: 0 }, "23514:markets_version_positive"],
+    ["an empty creator", { created_by: "" }, "23514:markets_created_by_length"],
+    ["no question", { question: null }, "23502:question"],
+    ["a repeated id", { id: marketId(1) }, "23505:markets_pkey"],
+  ])("refuses %s", async (_what, overrides, expected) => {
+    await insert({ id: marketId(1) }).catch(() => undefined);
+    expect(await violation(insert(overrides))).toBe(expected);
+  });
+});
+
+describe("the store: markets", () => {
+  it("answers null for a tenant without a schema and for text that is no tenant id", async () => {
+    expect(await store.forTenant(T4.replace("4", "9"))).toBeNull();
+    expect(await store.forTenant("acme")).toBeNull();
+    expect(await store.forTenant(T1)).not.toBeNull();
+  });
+
+  it("provisions a tenant inside a transaction only", async () => {
+    await expect(store.repositories.tenants.provision(T4, now)).rejects.toThrow("inside a transaction");
+  });
+
+  it("round-trips a market, price included, and keeps tenants apart", async () => {
+    await register(T2);
+    const mine = marketOf(T1, marketId(100), { startingPrice: 0.29, description: "ünïcode ✓" });
+    const one = (await store.forTenant(T1))!;
+    const two = (await store.forTenant(T2))!;
+
+    await one.repositories.markets.insert(mine);
+
+    expect(await one.repositories.markets.findById(mine.id)).toEqual(mine);
+    expect(await two.repositories.markets.findById(mine.id)).toBeNull();
+    expect(await two.repositories.markets.list({ statuses: ["draft"], limit: 10, beforeId: null })).toEqual([]);
+  });
+
+  it("answers null for an id that is no UUID, and an empty page for a cursor that is none", async () => {
+    const markets = (await store.forTenant(T1))!.repositories.markets;
+    expect(await markets.findById("not-an-id")).toBeNull();
+    expect(await markets.list({ statuses: ["draft"], limit: 5, beforeId: "not-an-id" })).toEqual([]);
+  });
+
+  it("lists newest first, by status, from a cursor", async () => {
+    await register(T3);
+    const markets = (await store.forTenant(T3))!.repositories.markets;
+    for (const [n, status] of [[1, "draft"], [2, "open"], [3, "draft"], [4, "closed"], [5, "draft"]] as const) {
+      await markets.insert(marketOf(T3, marketId(200 + n), status === "draft" ? {} : { status, version: 3, openedAt: now }));
+    }
+    const ids = async (statuses: Market["status"][], beforeId: string | null, limit = 10): Promise<string[]> =>
+      (await markets.list({ statuses, limit, beforeId })).map((market) => market.id);
+
+    expect(await ids(["draft"], null)).toEqual([marketId(205), marketId(203), marketId(201)]);
+    expect(await ids(["draft", "open", "closed"], null, 2)).toEqual([marketId(205), marketId(204)]);
+    expect(await ids(["draft"], marketId(205))).toEqual([marketId(203), marketId(201)]);
+    expect(await ids(["open", "closed"], marketId(204))).toEqual([marketId(202)]);
+  });
+
+  it("updates only a row that still has the status and version that were read: of two writers one wins", async () => {
+    const tenant = (await store.forTenant(T1))!;
+    const base = marketOf(T1, marketId(300));
+    await tenant.repositories.markets.insert(base);
+    const toOpening = { ...base, status: "opening" as const, version: 2, updatedAt: new Date(now.getTime() + 1000) };
+    const expected = { status: "draft" as const, version: 1 };
+
+    const results = await Promise.all([
+      tenant.transaction((repositories) => repositories.markets.update(toOpening, expected)),
+      tenant.transaction((repositories) => repositories.markets.update({ ...toOpening, question: "Will the other writer win?" }, expected)),
+    ]);
+
+    expect(results.sort()).toEqual([false, true]);
+    const stored = await tenant.repositories.markets.findById(base.id);
+    expect(stored).toMatchObject({ status: "opening", version: 2 });
+    // Only the columns of a transition change; a lost write never reaches the row.
+    expect(stored?.question).toBe(base.question);
+  });
+
+  it("rolls back everything a failing transaction wrote, in the tenant schema and in the shared one", async () => {
+    const tenant = (await store.forTenant(T1))!;
+    const outboxBefore = await column("SELECT count(*)::text AS v FROM shared.outbox");
+
+    await expect(
+      tenant.transaction(async (repositories) => {
+        await repositories.markets.insert(marketOf(T1, marketId(310)));
+        await repositories.outbox.add({ id: marketId(311), aggregateId: marketId(310), subject: "s", type: "t", payload: {} as never, createdAt: now });
+        throw new Error("the use case failed");
+      }),
+    ).rejects.toThrow("the use case failed");
+
+    expect(await tenant.repositories.markets.findById(marketId(310))).toBeNull();
+    expect(await column("SELECT count(*)::text AS v FROM shared.outbox")).toEqual(outboxBefore);
+  });
+
+  it("makes a second locking read wait until the first transaction has ended", async () => {
+    const tenant = (await store.forTenant(T1))!;
+    await tenant.repositories.markets.insert(marketOf(T1, marketId(320)));
+    const order: string[] = [];
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+
+    const first = tenant.transaction(async (repositories) => {
+      await repositories.markets.findById(marketId(320), { lock: true });
+      order.push("first holds the row");
+      await held;
+      order.push("first ends");
+    });
+    await waitUntil(() => order.length === 1);
+    const second = tenant.transaction(async (repositories) => {
+      await repositories.markets.findById(marketId(320), { lock: true });
+      order.push("second holds the row");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(order).toEqual(["first holds the row"]);
+
+    release();
+    await Promise.all([first, second]);
+    expect(order).toEqual(["first holds the row", "first ends", "second holds the row"]);
+  });
+});
+
+describe("the store: outbox", () => {
+  const message = (n: number, createdAt = new Date(now.getTime() + n)) => ({
+    id: marketId(400 + n),
+    aggregateId: marketId(1),
+    subject: `chance.markets.MarketOpened.${T1}`,
+    type: "si.chance.markets.MarketOpened.v1",
+    payload: { id: marketId(400 + n), data: { question: "näive ✓", n } } as never,
+    createdAt,
+  });
+  const reset = (): Promise<unknown> => pool.query("DELETE FROM shared.outbox");
+  const claim = (max: number) => store.transaction((repositories) => repositories.outbox.claimBatch(max));
+
+  it("hands out unsent rows oldest first up to the limit, with the payload as it was written", async () => {
+    await reset();
+    for (const n of [3, 1, 2]) await store.repositories.outbox.add(message(n));
+    await store.repositories.outbox.markPublished(marketId(402), now);
+
+    const rows = await claim(5);
+
+    expect(rows.map((row) => row.id)).toEqual([marketId(401), marketId(403)]);
+    expect(rows[0]).toMatchObject({ payload: message(1).payload, publishedAt: null, attempts: 0, lastError: null, createdAt: message(1).createdAt });
+    expect((await claim(1)).map((row) => row.id)).toEqual([marketId(401)]);
+  });
+
+  it("counts a failure with a cut error text, and purges only published rows older than the cutoff", async () => {
+    await reset();
+    for (const n of [1, 2, 3]) await store.repositories.outbox.add(message(n));
+    await store.repositories.outbox.markFailed(marketId(401), "x".repeat(5000));
+    await store.repositories.outbox.markPublished(marketId(402), new Date("2026-01-01T00:00:00Z"));
+    await store.repositories.outbox.markPublished(marketId(403), new Date("2026-12-01T00:00:00Z"));
+
+    const [failed] = await claim(1);
+    expect(failed).toMatchObject({ id: marketId(401), attempts: 1 });
+    expect(failed?.lastError).toHaveLength(2000);
+
+    expect(await store.repositories.outbox.purgePublished(new Date("2026-06-01T00:00:00Z"))).toBe(1);
+    expect(await column("SELECT id AS v FROM shared.outbox ORDER BY id")).toEqual([marketId(401), marketId(403)]);
+  });
+
+  it("lets one relay claim at a time: while a transaction holds the claim, another gets nothing", async () => {
+    await reset();
+    await store.repositories.outbox.add(message(1));
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const claimed: string[] = [];
+
+    const first = store.transaction(async (repositories) => {
+      claimed.push(...(await repositories.outbox.claimBatch(10)).map((row) => row.id));
+      await held;
+    });
+    await waitUntil(() => claimed.length === 1);
+
+    expect(await claim(10)).toEqual([]);
+    release();
+    await first;
+    expect(await claim(10)).toHaveLength(1);
+  });
+
+  it("is published in order by the relay, which then marks the rows", async () => {
+    await reset();
+    for (const n of [2, 1, 3]) await store.repositories.outbox.add(message(n));
+    const publisher = new MemoryEventPublisher();
+    const relay = new OutboxRelay({ store, publisher, clock: new TestClock(new Date("2026-11-02T00:00:00Z")), logger, pollMs: 50, streamMaxAgeMs: 86_400_000 });
+
+    await relay.runOnce();
+
+    expect(publisher.published.map((sent) => sent.messageId)).toEqual([marketId(401), marketId(402), marketId(403)]);
+    expect(await column("SELECT count(*)::text AS v FROM shared.outbox WHERE published_at IS NULL")).toEqual(["0"]);
+    expect(await claim(10)).toEqual([]);
+  });
+});
+
+describe("the store: inbox", () => {
+  const entry = (eventId: string) => ({ consumer: "tenant-created", eventId, eventType: "t", processedAt: now });
+
+  it("notes an event once and says so on the second try", async () => {
+    expect(await store.repositories.inbox.record(entry("once"))).toBe(true);
+    expect(await store.repositories.inbox.record(entry("once"))).toBe(false);
+    expect(await store.repositories.inbox.record({ ...entry("once"), consumer: "another" })).toBe(true);
+  });
+
+  it("lets two deliveries of one event at the same time process it once", async () => {
+    const results = await Promise.all([1, 2].map(() => store.transaction((repositories) => repositories.inbox.record(entry("both")))));
+    expect(results.sort()).toEqual([false, true]);
+  });
+
+  it("forgets an entry whose transaction rolled back, so the redelivery is processed", async () => {
+    await expect(
+      store.transaction(async (repositories) => {
+        await repositories.inbox.record(entry("rolled"));
+        throw new Error("the effect failed");
+      }),
+    ).rejects.toThrow("the effect failed");
+
+    expect(await store.repositories.inbox.record(entry("rolled"))).toBe(true);
+  });
+
+  it("purges the entries processed before the cutoff", async () => {
+    await pool.query("DELETE FROM shared.inbox");
+    await store.repositories.inbox.record({ ...entry("old"), processedAt: new Date("2026-01-01T00:00:00Z") });
+    await store.repositories.inbox.record({ ...entry("new"), processedAt: new Date("2026-10-01T00:00:00Z") });
+
+    expect(await store.repositories.inbox.purge(new Date("2026-06-01T00:00:00Z"))).toBe(1);
+    expect(await column("SELECT event_id AS v FROM shared.inbox")).toEqual(["new"]);
+  });
+});
+
+describe("the store: pending openings", () => {
+  const minute = 60_000;
+  const at = (minutes: number): Date => new Date(now.getTime() + minutes * minute);
+  const rows = () => store.repositories.pendingOpenings;
+  const add = (n: number, dueInMinutes = 0, leaseMinutes = 0) =>
+    rows().add({ tenantId: T1, marketId: marketId(500 + n), correlationId: `corr-${n}`, causationId: `req-${n}`, now: at(dueInMinutes), leaseUntil: at(leaseMinutes) });
+  const reset = (): Promise<unknown> => pool.query("DELETE FROM shared.pending_openings");
+  const ids = (claimed: Array<{ marketId: string }>): string[] => claimed.map((row) => row.marketId);
+
+  it("stores a row with no attempts, due when it was written and leased to the request that made it", async () => {
+    await reset();
+    await add(1, 0, 1);
+
+    expect(await rows().claim(5, at(2), at(0))).toEqual([]);
+    const [claimed] = await rows().claim(5, at(3), at(1));
+    expect(claimed).toEqual({
+      tenantId: T1,
+      marketId: marketId(501),
+      correlationId: "corr-1",
+      causationId: "req-1",
+      attempts: 0,
+      nextAttemptAt: at(0),
+      leaseUntil: at(3),
+      lastError: null,
+      createdAt: at(0),
+    });
+  });
+
+  it("refuses a second row for a market and a row for a tenant that is not registered", async () => {
+    await reset();
+    await add(1);
+    await expect(add(1)).rejects.toThrow();
+    await expect(rows().add({ tenantId: T4.replace("4", "8"), marketId: marketId(599), correlationId: "c", causationId: "r", now, leaseUntil: now })).rejects.toThrow();
+  });
+
+  it("claims rows that are due and not leased, earliest due first, at most the limit, and leases what it takes", async () => {
+    await reset();
+    await add(1, 5);
+    await add(2, -3);
+    await add(3, -2, 10);
+    await add(4, -1);
+
+    expect(ids(await rows().claim(2, at(20), at(0)))).toEqual([marketId(502), marketId(504)]);
+    expect(await rows().claim(5, at(20), at(0))).toEqual([]);
+    // Row 3's lease ended at minute 10 and row 1 is due since minute 5; the first two hold their leases until minute 20.
+    expect(ids(await rows().claim(5, at(30), at(11)))).toEqual([marketId(503), marketId(501)]);
+    expect(ids(await rows().claim(5, at(40), at(21)))).toEqual([marketId(502), marketId(504)]);
+  });
+
+  it("reschedules with one more attempt and no lease, and removes a row, also when it is gone already", async () => {
+    await reset();
+    await add(1, 0, 5);
+
+    await rows().reschedule(T1, marketId(501), at(8), "y".repeat(3000));
+    await rows().reschedule(T1, marketId(599), at(8), "no such row");
+
+    expect(await rows().claim(5, at(20), at(7))).toEqual([]);
+    const [again] = await rows().claim(5, at(20), at(8));
+    expect(again).toMatchObject({ attempts: 1, nextAttemptAt: at(8), leaseUntil: at(20) });
+    expect(again?.lastError).toHaveLength(2000);
+
+    await rows().remove(T1, marketId(501));
+    await rows().remove(T1, marketId(501));
+    expect(await column("SELECT count(*)::text AS v FROM shared.pending_openings")).toEqual(["0"]);
+  });
+
+  it("never hands one row to two claims that run at the same time", async () => {
+    await reset();
+    for (const n of [1, 2, 3, 4, 5, 6]) await add(n);
+
+    const [first, second] = await Promise.all([rows().claim(4, at(5), at(0)), rows().claim(4, at(5), at(0))]);
+
+    const taken = [...ids(first), ...ids(second)];
+    expect(new Set(taken).size).toBe(taken.length);
+    expect(taken.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("passes over a row that another transaction has locked instead of waiting for it", async () => {
+    await reset();
+    await add(1);
+    await add(2);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT 1 FROM shared.pending_openings WHERE market_id = $1 FOR UPDATE", [marketId(501)]);
+
+      expect(ids(await rows().claim(5, at(5), at(0)))).toEqual([marketId(502)]);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+    expect(ids(await rows().claim(5, at(5), at(0)))).toEqual([marketId(501)]);
+  });
+});
+
+describe("the use cases over PostgreSQL", () => {
+  const admin = actor("admin-1", "tenant-admin", T1);
+
+  // Ids that no other test of this file uses, and that grow like UUIDv7.
+  let lastId = 800;
+  const ids = { newId: (): string => marketId(++lastId) };
+
+  function services(funding = new FakeFundingClient("funded")) {
+    const clock = new TestClock(now);
+    const deps = { store, clock, ids, logger };
+    const finishOpening = new FinishOpening({ ...deps, funding });
+    return {
+      clock,
+      funding,
+      create: new CreateMarket(deps, { current: () => RULES }),
+      open: new OpenMarket(deps, finishOpening),
+      worker: () => new OpeningRetryWorker({ store, retry: new RetryOpening(finishOpening, logger), clock, logger, intervalMs: 50 }),
+    };
+  }
+  const newDraft = (app: ReturnType<typeof services>) =>
+    app.create.execute({ actor: admin, ...TERMS });
+
+  it("opens a funded market: opening, open, a MarketOpened event in the outbox and no pending row", async () => {
+    await pool.query("DELETE FROM shared.outbox");
+    const app = services();
+    const created = await newDraft(app);
+
+    const { market, state } = await app.open.execute({ actor: admin, marketId: created.id });
+
+    expect(state).toBe("open");
+    expect(market).toMatchObject({ status: "open", version: 3 });
+    expect(await column("SELECT type AS v FROM shared.outbox")).toEqual(["si.chance.markets.MarketOpened.v1"]);
+    expect(await column("SELECT count(*)::text AS v FROM shared.pending_openings WHERE market_id = $1", [created.id])).toEqual(["0"]);
+  });
+
+  it("leaves a market opening while the funding answer is unknown; the worker settles it with the first request's ids", async () => {
+    await pool.query("DELETE FROM shared.outbox");
+    await pool.query("DELETE FROM shared.pending_openings");
+    const funding = new FakeFundingClient("unknown");
+    const app = services(funding);
+    const created = await newDraft(app);
+
+    expect((await app.open.execute({ actor: admin, marketId: created.id })).state).toBe("opening");
+    expect(await column("SELECT attempts::text AS v FROM shared.pending_openings WHERE market_id = $1", [created.id])).toEqual(["1"]);
+
+    funding.mode = "funded";
+    app.clock.advanceMs(10 * 60_000);
+    expect(await app.worker().runOnce()).toEqual({ claimed: 1 });
+
+    expect((await (await store.forTenant(T1))!.repositories.markets.findById(created.id))?.status).toBe("open");
+    expect(funding.calls.map((call) => call.idempotencyKey)).toEqual([created.id, created.id]);
+    const [event] = (await pool.query<{ payload: { correlationid: string; causationid: string } }>("SELECT payload FROM shared.outbox")).rows;
+    expect(event?.payload).toMatchObject({ correlationid: admin.correlationId, causationid: admin.causationId });
+    expect(await column("SELECT count(*)::text AS v FROM shared.pending_openings WHERE market_id = $1", [created.id])).toEqual(["0"]);
+  });
+
+  it("lets exactly one of two requests that open the same draft call trading", async () => {
+    const app = services();
+    const created = await newDraft(app);
+
+    // The loser may see "opening" or, if the winner was quick, a market that has changed again; either way it makes no call.
+    const answers = await Promise.allSettled([app.open.execute({ actor: admin, marketId: created.id }), app.open.execute({ actor: admin, marketId: created.id })]);
+
+    expect(answers.some((answer) => answer.status === "fulfilled" && answer.value.state === "open")).toBe(true);
+    expect(app.funding.calls).toHaveLength(1);
+  });
+
+  it("provisions a tenant from one TenantCreated notice, also when it is delivered twice at once", async () => {
+    const provisioning = new ProvisionTenant({ store, clock: new TestClock(now), logger });
+    const notice = { eventId: marketId(700), eventType: "si.chance.tenants.TenantCreated.v1", tenantId: "00000000-0000-7000-8000-0000000000a1", correlationId: null };
+
+    const results = await Promise.all([provisioning.execute(notice), provisioning.execute(notice)]);
+
+    expect(results.sort()).toEqual(["duplicate", "provisioned"]);
+    expect(await store.forTenant(notice.tenantId)).not.toBeNull();
+    expect(await column("SELECT count(*)::text AS v FROM shared.inbox WHERE event_id = $1", [notice.eventId])).toEqual(["1"]);
+  });
+
+  it("takes the inbox entry back when provisioning fails, so the redelivered event is processed", async () => {
+    const tenantId = "00000000-0000-7000-8000-0000000000a2";
+    const schema = tenantSchemaName(tenantId);
+    // A schema whose ledger holds another checksum for 001_init.sql: the migrator refuses to go on.
+    await pool.query(`CREATE SCHEMA "${schema}"`);
+    await pool.query(`CREATE TABLE "${schema}".schema_migrations (version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`);
+    await pool.query(`INSERT INTO "${schema}".schema_migrations (version, checksum) VALUES ('001_init.sql', 'other')`);
+    const provisioning = new ProvisionTenant({ store, clock: new TestClock(now), logger });
+    const notice = { eventId: marketId(701), eventType: "si.chance.tenants.TenantCreated.v1", tenantId, correlationId: "c" };
+
+    await expect(provisioning.execute(notice)).rejects.toThrow("was changed after it was applied");
+
+    expect(await column("SELECT count(*)::text AS v FROM shared.inbox WHERE event_id = $1", [notice.eventId])).toEqual(["0"]);
+    expect(await store.forTenant(tenantId)).toBeNull();
+  });
+});

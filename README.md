@@ -115,9 +115,12 @@ The data stays in memory and a tenant is registered the first time the service s
 npm run lint
 npm run typecheck
 npm test
+npm run test:integration
 ```
 
 The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too, and the funding request is checked against `contracts/outgoing/trading-market-funding.openapi.yaml`. The trading client and its token provider are tested without a network: `fetch` is replaced and the waits run on fake timers. `npm test -- --coverage` writes the coverage report and enforces 80 %.
+
+`npm run test:integration` needs a running Docker daemon. It starts PostgreSQL 18 through Testcontainers and covers the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings under concurrency and the database constraints. The PostgreSQL adapter is left out of the coverage figure for that reason.
 
 The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does).
 

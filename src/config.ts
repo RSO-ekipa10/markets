@@ -1,9 +1,15 @@
+import type { MarketRules } from "./domain/market.js";
+
 // Settings are read once at startup. A bad value stops the process and names every problem; the value itself is never printed.
 
 export const LOG_LEVELS = ["fatal", "error", "warn", "info", "debug", "trace", "silent"] as const;
 
 /** With the ten seconds a close may take, this still fits the chart's 30 second grace period. */
 export const MAX_SHUTDOWN_DELAY_MS = 15_000;
+/** A market can never be funded with more credits than this. */
+export const FUNDING_AMOUNT_LIMIT = 1_000_000;
+/** The longest MARKET_MIN_LEAD_MS: one week. */
+export const MAX_MIN_LEAD_MS = 7 * 24 * 3_600_000;
 
 export class ConfigError extends Error {
   constructor(readonly problems: readonly string[]) {
@@ -12,16 +18,50 @@ export class ConfigError extends Error {
   }
 }
 
+export interface AuthConfig {
+  jwksUrl: string;
+  issuer: string;
+  audience: string;
+  rolesClaim: string;
+  tenantClaim: string;
+}
+
+/** The settings of a running service that its operator may want to change. */
+export interface RuntimeSettings {
+  logLevel: string;
+  marketRules: MarketRules;
+}
+
 export interface Config {
+  /** "local" allows in-memory fallbacks; any other value (default "production") requires every setting. */
   appEnv: string;
   isLocal: boolean;
   port: number;
   logLevel: string;
+  marketRules: MarketRules;
+  auth: AuthConfig;
+  /**
+   * After SIGTERM the service first answers 503 on the readiness probe and keeps serving for this long, so that the
+   * load balancer stops sending requests; only then does it close the server.
+   */
   shutdownDelayMs: number;
 }
 
+// Defaults of the token settings in local mode: a Keycloak on port 8081. Tokens are always verified.
+export const LOCAL_AUTH = {
+  jwksUrl: "http://localhost:8081/realms/chance/protocol/openid-connect/certs",
+  issuer: "http://localhost:8081/realms/chance",
+  audience: "chance",
+};
+
+export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
+  logLevel: "info",
+  marketRules: { fundingMin: 100, fundingMax: 100_000, minLeadMs: 5 * 60_000 },
+};
+
 type Source = Readonly<Record<string, string | undefined>>;
 
+/** Readers of one source of settings. Each records its problems instead of throwing, so all of them are reported. */
 function readerOf(source: Source, problems: string[]) {
   const text = (name: string): string | undefined => {
     const value = source[name]?.trim();
@@ -44,22 +84,75 @@ function readerOf(source: Source, problems: string[]) {
     problems.push(`${name} must be one of: ${allowed.join(", ")}`);
     return fallback;
   };
-  return { text, integer, choice };
+  /** The value as it is when it is a URL of one of the protocols without a login in it; otherwise null. */
+  const url = (name: string, protocols: readonly string[], value: string | undefined): string | null => {
+    if (value === undefined) return null;
+    try {
+      const parsed = new URL(value);
+      if (protocols.includes(parsed.protocol) && parsed.username === "" && parsed.password === "") return value;
+    } catch {
+      // Reported below.
+    }
+    problems.push(`${name} must be a URL starting with ${protocols.map((protocol) => `${protocol}//`).join(" or ")}, without a user name or password`);
+    return null;
+  };
+  /** The settings that may change while the service runs, read on top of `base`; the minimum must not exceed the maximum. */
+  const runtime = (base: RuntimeSettings): RuntimeSettings => {
+    const logLevel = choice("LOG_LEVEL", LOG_LEVELS, base.logLevel);
+    let fundingMin = integer("MARKET_FUNDING_MIN", base.marketRules.fundingMin, 1, FUNDING_AMOUNT_LIMIT);
+    let fundingMax = integer("MARKET_FUNDING_MAX", base.marketRules.fundingMax, 1, FUNDING_AMOUNT_LIMIT);
+    const minLeadMs = integer("MARKET_MIN_LEAD_MS", base.marketRules.minLeadMs, 0, MAX_MIN_LEAD_MS);
+    if (fundingMin > fundingMax) {
+      problems.push("MARKET_FUNDING_MIN must not be greater than MARKET_FUNDING_MAX");
+      fundingMin = base.marketRules.fundingMin;
+      fundingMax = base.marketRules.fundingMax;
+    }
+    return { logLevel, marketRules: { fundingMin, fundingMax, minLeadMs } };
+  };
+  return { text, integer, url, runtime };
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const problems: string[] = [];
   const read = readerOf(env, problems);
-  const appEnv = read.text("APP_ENV") ?? "production";
+  const { text, integer, url } = read;
+
+  const appEnv = text("APP_ENV") ?? "production";
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(appEnv)) problems.push("APP_ENV must be lowercase letters, digits and dashes");
   const isLocal = appEnv === "local";
+
+  /** A setting that only APP_ENV=local may leave out; `local` is what it then falls back to. */
+  const required = (name: string, hint: string, local: string): string => {
+    const value = text(name);
+    if (value !== undefined) return value;
+    if (!isLocal) problems.push(`${name} is required (${hint}); only APP_ENV=local may leave it out`);
+    return local;
+  };
+
+  const runtime = read.runtime(DEFAULT_RUNTIME_SETTINGS);
+  const auth: AuthConfig = {
+    jwksUrl: url("AUTH_JWKS_URL", ["http:", "https:"], required("AUTH_JWKS_URL", "the JWKS URL of the identity provider", LOCAL_AUTH.jwksUrl)) ?? LOCAL_AUTH.jwksUrl,
+    issuer: required("AUTH_ISSUER", "the issuer (iss) of the tokens", LOCAL_AUTH.issuer),
+    audience: required("AUTH_AUDIENCE", "the audience (aud) of the tokens", LOCAL_AUTH.audience),
+    rolesClaim: text("AUTH_ROLES_CLAIM") ?? "realm_access.roles",
+    tenantClaim: text("AUTH_TENANT_CLAIM") ?? "organization",
+  };
+
   const config: Config = {
     appEnv,
     isLocal,
-    port: read.integer("PORT", 8080, 1, 65535),
-    logLevel: read.choice("LOG_LEVEL", LOG_LEVELS, "info"),
-    shutdownDelayMs: read.integer("SHUTDOWN_DELAY_MS", isLocal ? 0 : 5000, 0, MAX_SHUTDOWN_DELAY_MS),
+    port: integer("PORT", 8080, 1, 65535),
+    logLevel: runtime.logLevel,
+    marketRules: runtime.marketRules,
+    auth,
+    // Nobody routes traffic to a local run, so it does not wait.
+    shutdownDelayMs: integer("SHUTDOWN_DELAY_MS", isLocal ? 0 : 5000, 0, MAX_SHUTDOWN_DELAY_MS),
   };
   if (problems.length > 0) throw new ConfigError(problems);
   return config;
+}
+
+/** The startup values of the runtime settings. */
+export function runtimeSettingsOf(config: Config): RuntimeSettings {
+  return { logLevel: config.logLevel, marketRules: { ...config.marketRules } };
 }

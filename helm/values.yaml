@@ -20,6 +20,12 @@ existingSecret: markets-env
 # Non-secret settings, rendered into a ConfigMap. PORT is rendered by the chart from service.port.
 env:
   APP_ENV: production
+  # The issuer is the local default; values-prod.yaml empties it.
+  AUTH_JWKS_URL: http://identity:8080/realms/chance/protocol/openid-connect/certs
+  AUTH_ISSUER: http://localhost:8081/realms/chance
+  AUTH_AUDIENCE: chance
+  AUTH_ROLES_CLAIM: realm_access.roles
+  AUTH_TENANT_CLAIM: organization
   # Readiness answers 503 for this long after SIGTERM, then the process closes. It has to fit in the 30 second grace period.
   SHUTDOWN_DELAY_MS: "5000"
 

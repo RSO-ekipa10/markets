@@ -96,6 +96,10 @@ export interface Config {
   funding: FundingPolicyConfig;
   /** How the fake funding client answers; only APP_ENV=local may set it. */
   fakeFundingMode: FakeFundingMode;
+  /** The PostgreSQL connection string, login included; never logged. Null only in a local run, which then keeps its data in memory. */
+  databaseUrl: string | null;
+  /** The most connections the service opens to the database. */
+  databasePoolMax: number;
   /** How often the outbox relay polls for unpublished events. */
   outboxPollMs: number;
   /**
@@ -149,16 +153,21 @@ function readerOf(source: Source, problems: string[]) {
     problems.push(`${name} must be one of: ${allowed.join(", ")}`);
     return fallback;
   };
-  /** The value as it is when it is a URL of one of the protocols without a login in it; otherwise null. */
-  const url = (name: string, protocols: readonly string[], value: string | undefined): string | null => {
+  /**
+   * The value as it is when it is a URL of one of the protocols; otherwise null. A login in the URL is refused unless
+   * the setting is a connection string, which carries one.
+   */
+  const url = (name: string, protocols: readonly string[], value: string | undefined, carriesLogin = false): string | null => {
     if (value === undefined) return null;
     try {
       const parsed = new URL(value);
-      if (protocols.includes(parsed.protocol) && parsed.username === "" && parsed.password === "") return value;
+      const loginAllowed = carriesLogin || (parsed.username === "" && parsed.password === "");
+      if (protocols.includes(parsed.protocol) && loginAllowed) return value;
     } catch {
       // Reported below.
     }
-    problems.push(`${name} must be a URL starting with ${protocols.map((protocol) => `${protocol}//`).join(" or ")}, without a user name or password`);
+    const starts = protocols.map((protocol) => `${protocol}//`).join(" or ");
+    problems.push(`${name} must be a URL starting with ${starts}${carriesLogin ? "" : ", without a user name or password"}`);
     return null;
   };
   /** The settings that may change while the service runs, read on top of `base`; the minimum must not exceed the maximum. */
@@ -235,6 +244,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     );
   }
 
+  const databaseUrl = url("DATABASE_URL", ["postgres:", "postgresql:"], needed("DATABASE_URL", "the connection string of the PostgreSQL database"), true);
+
   const fakeFundingMode = choice("FAKE_FUNDING_MODE", FAKE_FUNDING_MODES, "funded");
   if (!isLocal && text("FAKE_FUNDING_MODE") !== undefined) problems.push("FAKE_FUNDING_MODE is only allowed with APP_ENV=local");
 
@@ -249,6 +260,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     keycloak,
     funding,
     fakeFundingMode,
+    databaseUrl,
+    databasePoolMax: integer("DATABASE_POOL_MAX", 5, 1, 50),
     outboxPollMs: integer("OUTBOX_POLL_MS", 300, 50, 60_000),
     streamMaxAgeDays: integer("STREAM_MAX_AGE_DAYS", DEFAULT_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS),
     openingRetryIntervalMs: integer("OPENING_RETRY_INTERVAL_MS", 5000, 100, 600_000),

@@ -1,6 +1,6 @@
 # markets
 
-The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), and a tenant admin closes it and resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution writes an event. The data is kept in memory.
+The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), and a tenant admin closes it and resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution writes an event. The data is kept in PostgreSQL: one schema per tenant, so no query can reach another tenant's rows.
 
 ## API
 
@@ -14,7 +14,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 | `POST /v1/markets/{id}/open` | tenant admin, the creator | Fund and open a draft market: `200` when it is open, `202` while the funding outcome is unknown and the market stays `opening` |
 | `POST /v1/markets/{id}/close` | tenant admin | Close an open market |
 | `POST /v1/markets/{id}/resolve` | tenant admin | Resolve a closed market with `{"outcome": "YES"}` or `{"outcome": "NO"}` |
-| `GET /health/startup`, `/health/ready`, `/health/live` | Kubernetes | Probes; readiness answers `503` as soon as the process gets SIGTERM, liveness only checks the process |
+| `GET /health/startup`, `/health/ready`, `/health/live` | Kubernetes | Probes; readiness answers `503` while the database does not answer and as soon as the process gets SIGTERM, liveness only checks the process |
 
 Token contract v2: the token names exactly one organization (the tenant). The tenant role is that organization's group, `/tenant-admin` or `/trader`, in `organization.<alias>.groups`. A token with both groups, another group or none has no tenant role, and a realm role `trader` or `tenant-admin` counts for nothing. `platform-admin` stays a realm role. A platform admin sees no tenant's data and gets `403` on every markets endpoint, as does a token without a tenant or without a tenant role. A market of another tenant answers `404`, exactly like one that does not exist. A trader who asks for `status=draft` or `status=opening` gets `403`.
 
@@ -66,6 +66,8 @@ Settings are read once at startup. A bad value stops the process and names every
 | `MARKET_FUNDING_MIN` | `100` | Smallest funding amount of a market, in credits (1 to 1000000, not above the maximum). |
 | `MARKET_FUNDING_MAX` | `100000` | Largest funding amount (1 to 1000000). |
 | `MARKET_MIN_LEAD_MS` | `300000` | How far ahead of now a new market's close time must lie (0 to one week). |
+| `DATABASE_URL` | required (local: none) | PostgreSQL connection string with its login, `postgres://` or `postgresql://`. It comes from the Secret and never from `env`; it is not printed. Only `APP_ENV=local` may leave it out, and the data then stays in memory. |
+| `DATABASE_POOL_MAX` | `5` | Most connections the service opens to the database, 1 to 50. |
 | `OUTBOX_POLL_MS` | `300` | How often the relay looks for unpublished events, 50 to 60000. |
 | `STREAM_MAX_AGE_DAYS` | `30` | How long published events are kept, 1 to 365 days. The outbox keeps published rows as long and the inbox a day longer. |
 | `OPENING_RETRY_INTERVAL_MS` | `5000` | How often the retry worker looks for due openings, 100 to 600000. |
@@ -90,6 +92,7 @@ On SIGTERM (Kubernetes) or SIGINT (a terminal):
 - readiness answers 503 at once, and the process keeps serving for `SHUTDOWN_DELAY_MS` so the load balancer can stop sending requests;
 - the HTTP server then closes, so requests in flight finish;
 - the opening-retry worker and the outbox relay stop after the row or batch in progress;
+- the database connections close;
 - the process exits.
 
 The close itself may take another 10 seconds. Together with the delay that fits the chart's 30 second grace period.
@@ -124,10 +127,11 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 |---|---|
 | `src/domain` | The market and its rules, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
-| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
+| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
+| `migrations/shared`, `migrations/tenant` | The SQL files: the schema `shared` once, and the tables of a tenant schema |
 | `contracts` | The OpenAPI and AsyncAPI contracts, and what markets expects of trading |
 | `helm` | Chart: Deployment, Service, ConfigMap, smoke test |
 
@@ -135,12 +139,13 @@ The linter keeps dependencies pointing inward.
 
 ## Delivery
 
-A pull request runs the shared pipeline: lint, type check, tests and the chart. A merge to `main` builds the image and does not deploy yet.
+A pull request runs the shared pipeline: lint, type check, tests and the chart. A merge to `main` builds the image and does not deploy yet. The image holds `dist/`, the production dependencies and the whole `migrations` tree.
 
-The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expects the Secret `markets-env` for secret settings (`MARKETS_CLIENT_SECRET`).
+The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`).
 
 ## What it needs
 
+- **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for about a minute.
 - **The identity provider**: the signing keys of the tokens, and the client `markets` (a service account) whose client-credentials token goes to trading.
 - **Trading**: `POST /v1/internal/market-funding` on its internal port, as the outgoing contract describes.
 - **The API gateway**, which routes the prefix `/v1/markets` (the health paths are not routed).

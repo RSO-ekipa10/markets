@@ -12,6 +12,8 @@ export interface ShutdownSteps {
   readonly stopOpeningRetry: () => Promise<void>;
   /** Stops the outbox relay: it finishes the batch it is publishing. */
   readonly stopRelay: () => Promise<void>;
+  /** Closes the database connections. Last, because everything before it may still use them. */
+  readonly closeDatabase: () => Promise<void>;
 }
 
 export interface ShutdownOptions {
@@ -37,8 +39,9 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(
 /**
  * Handles the first SIGTERM or SIGINT; later ones are ignored. Readiness flips to 503 and the process keeps serving for
  * delayMs so the load balancer can stop sending traffic. Then it runs, in this order, the server close, the retry worker
- * stop and the relay stop: a request in flight may still write what those two read. A failing step, or one that
- * hangs past the timeout, exits with 1 and the steps after it do not run.
+ * stop, the relay stop and the database close: a request in flight may still write what the workers read, and the
+ * workers use the database until they have stopped. A failing step, or one that hangs past the timeout, exits with 1
+ * and the steps after it do not run.
  */
 export function createShutdown(steps: ShutdownSteps, settings: ShutdownOptions): (signal: string) => Promise<void> {
   const { logger, delayMs, exit } = settings;
@@ -66,6 +69,7 @@ export function createShutdown(steps: ShutdownSteps, settings: ShutdownOptions):
       await steps.closeServer();
       await steps.stopOpeningRetry();
       await steps.stopRelay();
+      await steps.closeDatabase();
     } catch (error) {
       logger.error({ err: error }, "Shutdown failed");
       return end(1);

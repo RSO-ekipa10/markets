@@ -14,8 +14,9 @@ service:
 
 podAnnotations: {}
 
-# Secret settings arrive as environment variables from this Secret: MARKETS_CLIENT_SECRET, the secret of the identity
-# provider's client `markets`. The pipeline creates it; the chart renders without it.
+# Secret settings arrive as environment variables from this Secret: DATABASE_URL, the connection string of the
+# PostgreSQL database with its login, and MARKETS_CLIENT_SECRET, the secret of the identity provider's client `markets`.
+# The pipeline creates it; the chart renders without it.
 existingSecret: markets-env
 
 # Non-secret settings, rendered into a ConfigMap. PORT is rendered by the chart from service.port and TRADING_URL from
@@ -28,6 +29,8 @@ env:
   AUTH_AUDIENCE: chance
   AUTH_ROLES_CLAIM: realm_access.roles
   AUTH_TENANT_CLAIM: organization
+  # Connections the service keeps open to the database, 1 to 50.
+  DATABASE_POOL_MAX: "5"
   OUTBOX_POLL_MS: "300"
   # How long the broker keeps events, in days (1 to 365). The relay keeps its published outbox rows as long and the
   # inbox a day longer, so every Chance service runs with the same value. 30, so that a service started later still

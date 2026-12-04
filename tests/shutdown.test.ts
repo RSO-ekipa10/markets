@@ -24,6 +24,10 @@ function recordingSteps(overrides: Partial<ShutdownSteps> = {}) {
       calls.push("stopRelay");
       return Promise.resolve();
     },
+    closeDatabase: () => {
+      calls.push("closeDatabase");
+      return Promise.resolve();
+    },
     ...overrides,
   };
   return { calls, steps };
@@ -46,7 +50,7 @@ describe("createShutdown", () => {
     expect(calls).toEqual(["drain"]);
     await vi.advanceTimersByTimeAsync(1);
     await done;
-    expect(calls).toEqual(["drain", "closeServer", "stopOpeningRetry", "stopRelay"]);
+    expect(calls).toEqual(["drain", "closeServer", "stopOpeningRetry", "stopRelay", "closeDatabase"]);
     expect(exit).toHaveBeenCalledExactlyOnceWith(0);
   });
 
@@ -73,12 +77,13 @@ describe("createShutdown", () => {
     expect(shutdown.mock.calls).toEqual([["SIGTERM"], ["SIGTERM"], ["SIGINT"]]);
   });
 
-  it("exits with 1 and skips the remaining steps when a step fails", async () => {
-    const { calls, steps } = recordingSteps({ closeServer: () => Promise.reject(new Error("stuck")) });
+  it("exits with 1 and skips the remaining steps when a step fails, so the database stays open for what still runs", async () => {
+    const { calls, steps } = recordingSteps({ stopRelay: () => Promise.reject(new Error("stuck")) });
     const exit = vi.fn();
     await createShutdown(steps, { logger: silent, delayMs: 0, exit })("SIGTERM");
     expect(exit).toHaveBeenCalledExactlyOnceWith(1);
-    expect(calls).toEqual(["drain"]);
+    expect(calls).toEqual(["drain", "closeServer", "stopOpeningRetry"]);
+    expect(calls).not.toContain("closeDatabase");
   });
 
   it("exits with 1 when the steps take longer than the delay plus the timeout", async () => {

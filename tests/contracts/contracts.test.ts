@@ -1,9 +1,13 @@
+import { readFileSync } from "node:fs";
+import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
+import { TradingFundingClient } from "../../src/adapters/trading/trading-funding-client.js";
 import { eventSubject, marketClosedEvent, marketOpenedEvent, marketResolvedEvent } from "../../src/domain/events.js";
 import type { EventName } from "../../src/domain/events.js";
 import type { Market } from "../../src/domain/market.js";
-import { asyncapi, eventErrors, openapi } from "../support/contracts.js";
-import { TENANT_A } from "../support/fakes.js";
+import { asyncapi, eventErrors, fundingErrors, openapi, tradingFunding } from "../support/contracts.js";
+import { RecordingLogger, TENANT_A } from "../support/fakes.js";
+import { requestBody, requestUrl } from "../support/http.js";
 import { asAdmin, call, closedMarket, createHarness } from "../support/harness.js";
 
 const METHODS = ["get", "post", "put", "patch", "delete"];
@@ -164,5 +168,84 @@ describe("contracts/asyncapi.yaml", () => {
     expect(eventErrors("MarketOpenedEvent", { ...good, data: { ...good.data, email: "someone@example.test" } })).not.toEqual([]);
     expect(eventErrors("MarketOpenedEvent", { ...good, id: "not-a-uuid" })).not.toEqual([]);
     expect(eventErrors("MarketResolvedEvent", { ...marketResolvedEvent(market("resolved", { outcome: "YES", closedAt: ctx.now, resolvedAt: ctx.now, resolvedBy: "a", version: 5 }), ctx), data: { outcome: "MAYBE" } })).not.toEqual([]);
+  });
+});
+
+describe("contracts/outgoing/trading-market-funding.openapi.yaml", () => {
+  const path = "/v1/internal/market-funding";
+  const operation = tradingFunding["paths"][path].post;
+  const marketId = "018f3c1e-7a00-7000-8000-000000000011";
+  const body = { marketId, tenantId: TENANT_A, creatorId: "admin-1", amount: 500 };
+
+  it("is OpenAPI 3.1 with one POST operation, a bearer scheme and resolvable references", () => {
+    expect(tradingFunding["openapi"]).toMatch(/^3\.1\./);
+    expect(Object.keys(tradingFunding["paths"])).toEqual([path]);
+    expect(Object.keys(tradingFunding["paths"][path])).toEqual(["post"]);
+    expect(operation.operationId).toBe("fundMarket");
+    expect(tradingFunding["components"].securitySchemes.serviceToken).toMatchObject({ type: "http", scheme: "bearer" });
+    expect(tradingFunding["security"]).toEqual([{ serviceToken: [] }]);
+
+    const refs = [...JSON.stringify(tradingFunding).matchAll(/"\$ref":"#\/([^"]+)"/g)].map((match) => match[1] ?? "");
+    expect(refs.length).toBeGreaterThan(0);
+    for (const ref of refs) {
+      const target = ref.split("/").reduce<unknown>((node, key) => (node as Record<string, unknown> | undefined)?.[key], tradingFunding);
+      expect(target, `reference #/${ref}`).toBeDefined();
+    }
+  });
+
+  it("names the internal address the chart renders for trading", () => {
+    const values = parse(readFileSync(new URL("../../helm/values.yaml", import.meta.url), "utf8")) as { trading: { host: string; port: number } };
+    expect(tradingFunding["servers"].map((server: { url: string }) => server.url)).toEqual([`http://${values.trading.host}:${values.trading.port}`]);
+  });
+
+  it("requires the Idempotency-Key and documents every answer the client reads, problems as problem+json", () => {
+    expect(operation.parameters).toEqual([expect.objectContaining({ name: "Idempotency-Key", in: "header", required: true })]);
+    expect(Object.keys(operation.responses).sort()).toEqual(["200", "201", "400", "401", "403", "404", "409", "422", "503"]);
+    for (const [status, response] of Object.entries(operation.responses as Record<string, { content: Record<string, unknown> }>)) {
+      expect(Object.keys(response.content), status).toEqual([Number(status) < 300 ? "application/json" : "application/problem+json"]);
+    }
+  });
+
+  it("fixes the fields of the request and the answers", () => {
+    const schemas = tradingFunding["components"].schemas;
+    expect(schemas.MarketFundingRequest.required).toEqual(["marketId", "tenantId", "creatorId", "amount"]);
+    expect(schemas.MarketFundingRequest.additionalProperties).toBe(false);
+    expect(schemas.MarketFunding.required).toEqual(["marketId", "amount"]);
+    expect(schemas.Problem.required).toEqual(["type", "title", "status"]);
+
+    expect(fundingErrors("MarketFundingRequest", body)).toEqual([]);
+    expect(fundingErrors("MarketFundingRequest", { ...body, amount: 0 })).not.toEqual([]);
+    expect(fundingErrors("MarketFundingRequest", { ...body, amount: 1_000_001 })).not.toEqual([]);
+    expect(fundingErrors("MarketFundingRequest", { ...body, marketId: "m-1" })).not.toEqual([]);
+    expect(fundingErrors("MarketFundingRequest", { ...body, extra: true })).not.toEqual([]);
+    expect(fundingErrors("MarketFunding", { marketId, amount: 500, fundedAt: "2026-11-01T10:00:00Z" })).toEqual([]);
+    expect(fundingErrors("MarketFunding", { marketId })).not.toEqual([]);
+    expect(fundingErrors("Problem", { type: "urn:chance:problem:insufficient-credits", title: "No credits", status: 409, code: "insufficient_credits" })).toEqual([]);
+    expect(fundingErrors("Problem", { title: "No credits" })).not.toEqual([]);
+  });
+
+  it("is what TradingFundingClient sends", async () => {
+    const sent: Array<{ url: string; init: RequestInit }> = [];
+    const client = new TradingFundingClient({
+      baseUrl: "http://trading:8081",
+      tokens: { token: () => Promise.resolve("service-token") },
+      policy: { timeoutMs: 1000, retries: 0, circuitFailures: 5, circuitHalfOpenMs: 10_000 },
+      logger: new RecordingLogger(),
+      fetch: (url, init) => {
+        sent.push({ url: requestUrl(url), init: init ?? {} });
+        return Promise.resolve(new Response(JSON.stringify({ marketId, amount: 500 }), { status: 201 }));
+      },
+    });
+
+    expect(await client.fund(body, marketId)).toEqual({ kind: "funded" });
+
+    expect(sent).toHaveLength(1);
+    const [call] = sent;
+    expect(new URL(call?.url ?? "").origin + new URL(call?.url ?? "").pathname).toBe(`${tradingFunding["servers"][0].url}${path}`);
+    expect(call?.init.method).toBe("POST");
+    const headers = call?.init.headers as Record<string, string>;
+    expect(headers["idempotency-key"]).toBe(marketId);
+    expect(headers["authorization"]).toBe("Bearer service-token");
+    expect(fundingErrors("MarketFundingRequest", JSON.parse(requestBody(call?.init)))).toEqual([]);
   });
 });

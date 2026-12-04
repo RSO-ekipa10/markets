@@ -1,6 +1,6 @@
 # markets
 
-The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), and a tenant admin closes it and resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Every market belongs to exactly one tenant, and the tenant always comes from the token. Each opening, closing and resolution writes an event. The data is kept in memory.
+The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), and a tenant admin closes it and resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution writes an event. The data is kept in memory.
 
 ## API
 
@@ -44,10 +44,10 @@ Events are CloudEvents 1.0 (type `si.chance.markets.<Name>.v1`, subject `chance.
 Opening needs credits from the creator, which another service holds, so it is a saga with a state that survives a crash:
 
 1. **Begin.** In one transaction the market goes from `draft` to `opening` and a pending row is written. Of two concurrent requests one wins; a market that is already `opening` answers `202` without a new call.
-2. **Fund.** One call asks for `fundingAmount` credits of the creator, with `Idempotency-Key: <marketId>`. The local fake answers by `FAKE_FUNDING_MODE`.
+2. **Fund.** One call to trading's internal endpoint (`POST /v1/internal/market-funding`, [`contracts/outgoing/trading-market-funding.openapi.yaml`](contracts/outgoing/trading-market-funding.openapi.yaml)) asks for `fundingAmount` credits of the creator, with `Idempotency-Key: <marketId>` and a bearer token of the client `markets`, fetched by the client-credentials grant and kept until shortly before it expires. Each attempt has a timeout, a failed attempt is repeated with growing waits and jitter, and a run of failures opens a circuit that sends nothing for a while. Only a local run without `TRADING_URL` uses a fake instead, which answers by `FAKE_FUNDING_MODE`.
 3. **Settle.** Funded: in one transaction the market becomes `open`, `MarketOpened` is written and the pending row goes. Insufficient credits, a refused request or a call that was never sent: the market goes back to `draft` and the row goes.
 
-When the outcome of the call is unknown (a timeout, a network error, a server error) the market stays `opening`, the row is rescheduled and the answer is `202`. A retry worker takes due rows and repeats the same call with the same key, waiting 2 s, 4 s, 8 s and so on up to 5 minutes, and never gives up: the key makes a repeat safe. A request leases its row for 60 seconds and makes the first call itself; if it dies, the worker takes the row when the lease ends. After a call whose answer was lost, "nothing was sent" and the answers of the authentication layer prove nothing, so a retry keeps the market `opening` in those cases.
+When the outcome of the call is unknown (a timeout, a network error, a server error) the market stays `opening`, the row is rescheduled and the answer is `202`. A retry worker takes due rows and repeats the same call with the same key, waiting 2 s, 4 s, 8 s and so on up to 5 minutes, and never gives up: the key makes a repeat safe. A request leases its row for 60 seconds and makes the first call itself; if it dies, the worker takes the row when the lease ends. A start whose funding settings allow a call longer than the lease, less a margin of 5 seconds, is refused. After a call whose answer was lost, "nothing was sent" and the answers of the authentication layer prove nothing, so a retry keeps the market `opening` in those cases.
 
 ## Configuration
 
@@ -69,10 +69,19 @@ Settings are read once at startup. A bad value stops the process and names every
 | `OUTBOX_POLL_MS` | `300` | How often the relay looks for unpublished events, 50 to 60000. |
 | `STREAM_MAX_AGE_DAYS` | `30` | How long published events are kept, 1 to 365 days. The outbox keeps published rows as long and the inbox a day longer. |
 | `OPENING_RETRY_INTERVAL_MS` | `5000` | How often the retry worker looks for due openings, 100 to 600000. |
+| `TRADING_URL` | required | Base URL of trading's internal API, for example `http://trading:8081`. The chart renders it from `trading.host` and `trading.port` and refuses it in `env`. Without it a local run uses the fake funding client. |
+| `KEYCLOAK_URL` | required with trading | Base URL of the identity provider, for the token sent to trading. |
+| `KEYCLOAK_REALM` | required with trading | The realm of the token endpoint. |
+| `MARKETS_CLIENT_ID` | `markets` | The client that asks for the token. |
+| `MARKETS_CLIENT_SECRET` | required with trading | The secret of that client. It comes from the Secret and never from `env`; it is not printed. |
+| `FUNDING_TIMEOUT_MS` | `3000` | Longest wait for one attempt, token request included, 100 to 60000. |
+| `FUNDING_RETRIES` | `2` | Repeats of a failed attempt, 0 to 10, with waits that grow up to 2 seconds. |
+| `FUNDING_CIRCUIT_FAILURES` | `5` | Failed calls in a row that open the circuit, 1 to 100. |
+| `FUNDING_CIRCUIT_HALF_OPEN_MS` | `10000` | How long the open circuit sends nothing before one call is let through, 1000 to 600000. |
 | `FAKE_FUNDING_MODE` | `funded` | `APP_ENV=local` only: how the fake funding answers, `funded`, `insufficient` or `unknown`. The chart refuses it. |
 | `SHUTDOWN_DELAY_MS` | `5000` (`0` when `APP_ENV=local`) | After SIGTERM, readiness answers 503 and the process keeps serving for this long, then it closes. 0 to 15000. |
 
-With `APP_ENV=local` the token settings default to a Keycloak on port 8081 (`AUTH_JWKS_URL`, `AUTH_ISSUER` and `AUTH_AUDIENCE` as in `src/config.ts`). Tokens are always verified.
+With `APP_ENV=local` the token settings default to a Keycloak on port 8081 (`AUTH_JWKS_URL`, `AUTH_ISSUER` and `AUTH_AUDIENCE` as in `src/config.ts`). Tokens are always verified. A local run may leave out `TRADING_URL`; once it is set, `KEYCLOAK_URL`, `KEYCLOAK_REALM` and `MARKETS_CLIENT_SECRET` are needed as well. A deployed run needs all of them.
 
 ## Shutdown
 
@@ -95,7 +104,7 @@ npm run build
 APP_ENV=local npm start
 ```
 
-The data stays in memory and a tenant is registered the first time the service sees it, so a token with an organization claim and a role group works at once. Funding is answered by a fake: set `FAKE_FUNDING_MODE=insufficient` or `unknown` to see a refused or an undecided opening. Tokens are always verified: point `AUTH_JWKS_URL`, `AUTH_ISSUER` and `AUTH_AUDIENCE` at the identity provider or at a key set of your own.
+The data stays in memory and a tenant is registered the first time the service sees it, so a token with an organization claim and a role group works at once. Without `TRADING_URL` funding is answered by a fake: set `FAKE_FUNDING_MODE=insufficient` or `unknown` to see a refused or an undecided opening. To call a real trading service set `TRADING_URL`, `KEYCLOAK_URL`, `KEYCLOAK_REALM` and `MARKETS_CLIENT_SECRET`. Tokens are always verified: point `AUTH_JWKS_URL`, `AUTH_ISSUER` and `AUTH_AUDIENCE` at the identity provider or at a key set of your own.
 
 ## Tests
 
@@ -105,7 +114,7 @@ npm run typecheck
 npm test
 ```
 
-The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too. `npm test -- --coverage` writes the coverage report and enforces 80 %.
+The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too, and the funding request is checked against `contracts/outgoing/trading-market-funding.openapi.yaml`. The trading client and its token provider are tested without a network: `fetch` is replaced and the waits run on fake timers. `npm test -- --coverage` writes the coverage report and enforces 80 %.
 
 The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does).
 
@@ -115,11 +124,11 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 |---|---|
 | `src/domain` | The market and its rules, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
-| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
+| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
-| `contracts` | The OpenAPI and AsyncAPI contracts |
+| `contracts` | The OpenAPI and AsyncAPI contracts, and what markets expects of trading |
 | `helm` | Chart: Deployment, Service, ConfigMap, smoke test |
 
 The linter keeps dependencies pointing inward.
@@ -128,11 +137,12 @@ The linter keeps dependencies pointing inward.
 
 A pull request runs the shared pipeline: lint, type check, tests and the chart. A merge to `main` builds the image and does not deploy yet.
 
-The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expects the Secret `markets-env` for secret settings.
+The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expects the Secret `markets-env` for secret settings (`MARKETS_CLIENT_SECRET`).
 
 ## What it needs
 
-- **The identity provider**: the signing keys of the tokens.
+- **The identity provider**: the signing keys of the tokens, and the client `markets` (a service account) whose client-credentials token goes to trading.
+- **Trading**: `POST /v1/internal/market-funding` on its internal port, as the outgoing contract describes.
 - **The API gateway**, which routes the prefix `/v1/markets` (the health paths are not routed).
 
 ## Follow-ups
@@ -140,5 +150,7 @@ The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expect
 Still to come:
 
 - Delivery of the chart into the cluster.
+- The Keycloak client `markets` with its service account, and its secret in `markets-env`.
+- Trading's funding endpoint, which the outgoing contract describes; until it answers, an opening in a cluster stays `opening` or goes back to `draft`.
 - The bounds of a market's funding amount (`MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX`) are not final.
 - `AUTH_ISSUER` is empty in `helm/values-prod.yaml` and needs the identity provider's public address before a deploy.

@@ -6,6 +6,7 @@ The contracts are written first and the code follows them. Tests fail when the t
 |---|---|
 | `openapi.yaml` | OpenAPI 3.1: every HTTP endpoint, the bearer JWT scheme, `application/problem+json` errors and their codes, cursor pagination, the answers of opening a market (200, 202, 409, 502, 503) |
 | `asyncapi.yaml` | AsyncAPI 3.0: the three events the service publishes (MarketOpened, MarketClosed, MarketResolved) and the one it consumes (TenantCreated of the tenants service) |
+| `outgoing/trading-market-funding.openapi.yaml` | OpenAPI 3.1: the funding endpoint of trading that markets calls to open a market, with its idempotency rules and what markets does with each answer |
 
 ## For the authors of consuming services
 

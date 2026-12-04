@@ -14,10 +14,12 @@ service:
 
 podAnnotations: {}
 
-# Secret settings arrive as environment variables from this Secret. The pipeline creates it; the chart renders without it.
+# Secret settings arrive as environment variables from this Secret: MARKETS_CLIENT_SECRET, the secret of the identity
+# provider's client `markets`. The pipeline creates it; the chart renders without it.
 existingSecret: markets-env
 
-# Non-secret settings, rendered into a ConfigMap. PORT is rendered by the chart from service.port.
+# Non-secret settings, rendered into a ConfigMap. PORT is rendered by the chart from service.port and TRADING_URL from
+# trading.host and trading.port.
 env:
   APP_ENV: production
   # The issuer is the local default; values-prod.yaml empties it.
@@ -32,8 +34,24 @@ env:
   # sees the older events.
   STREAM_MAX_AGE_DAYS: "30"
   OPENING_RETRY_INTERVAL_MS: "5000"
+  # The client `markets` asks the identity provider for the token that trading expects. Its secret is in the Secret.
+  KEYCLOAK_URL: http://identity:8080
+  KEYCLOAK_REALM: chance
+  MARKETS_CLIENT_ID: markets
+  # One funding call: each attempt ends after FUNDING_TIMEOUT_MS, up to FUNDING_RETRIES repeats with growing waits,
+  # and FUNDING_CIRCUIT_FAILURES failures in a row stop the calls for FUNDING_CIRCUIT_HALF_OPEN_MS. The longest call
+  # has to fit in the 60 second lease of a pending opening; a start with settings that do not fit is refused.
+  FUNDING_TIMEOUT_MS: "3000"
+  FUNDING_RETRIES: "2"
+  FUNDING_CIRCUIT_FAILURES: "5"
+  FUNDING_CIRCUIT_HALF_OPEN_MS: "10000"
   # Readiness answers 503 for this long after SIGTERM, then the process closes. It has to fit in the 30 second grace period.
   SHUTDOWN_DELAY_MS: "5000"
+
+# Trading's internal service: the port that serves /v1/internal/market-funding, not the public one the gateway routes.
+trading:
+  host: trading
+  port: 8081
 
 resources:
   requests:

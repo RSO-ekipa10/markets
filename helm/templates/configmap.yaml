@@ -6,6 +6,7 @@ metadata:
     {{- include "markets.labels" . | nindent 4 }}
 data:
   PORT: {{ .Values.service.port | quote }}
+  TRADING_URL: {{ include "markets.tradingUrl" . | quote }}
   {{- range $key, $value := .Values.env }}
   {{ $key }}: {{ $value | quote }}
   {{- end }}

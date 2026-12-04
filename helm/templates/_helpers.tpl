@@ -2,6 +2,10 @@
 {{- .Release.Name | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "markets.tradingUrl" -}}
+{{- printf "http://%s:%v" .Values.trading.host .Values.trading.port -}}
+{{- end -}}
+
 {{- define "markets.selectorLabels" -}}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}

@@ -7,7 +7,9 @@ import { OutboxRelay } from "./adapters/outbox/relay.js";
 import { RuntimeSettingsHolder } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
 import { randomIds, systemClock } from "./adapters/system.js";
-import { ConfigError, loadConfig, runtimeSettingsOf } from "./config.js";
+import { ClientCredentialsTokenProvider } from "./adapters/trading/token-provider.js";
+import { TradingFundingClient } from "./adapters/trading/trading-funding-client.js";
+import { ConfigError, keycloakTokenUrl, loadConfig, runtimeSettingsOf, worstFundingCallMs } from "./config.js";
 import { createLogger } from "./logger.js";
 import { createShutdown, registerShutdownSignals } from "./shutdown.js";
 import { CloseMarket } from "./usecases/close-market.js";
@@ -16,6 +18,7 @@ import { FinishOpening } from "./usecases/finish-opening.js";
 import { GetMarket } from "./usecases/get-market.js";
 import { ListMarkets } from "./usecases/list-markets.js";
 import { OpenMarket } from "./usecases/open-market.js";
+import type { FundingClient } from "./usecases/ports.js";
 import { ResolveMarket } from "./usecases/resolve-market.js";
 import { RetryOpening } from "./usecases/retry-opening.js";
 import { buildApp } from "./web/app.js";
@@ -45,8 +48,16 @@ async function main(): Promise<void> {
   const streamMaxAge = streamMaxAgeMs(config.streamMaxAgeDays);
   logger.warn({}, "Publishing events in memory: they are only logged");
   const publisher = new MemoryEventPublisher(logger);
-  logger.warn({ mode: config.fakeFundingMode }, "Using a fake funding client");
-  const funding = new FakeFundingClient(config.fakeFundingMode);
+  let funding: FundingClient;
+  if (config.trading && config.keycloak) {
+    const { keycloak } = config;
+    const tokens = new ClientCredentialsTokenProvider({ tokenUrl: keycloakTokenUrl(keycloak), clientId: keycloak.clientId, clientSecret: keycloak.clientSecret });
+    funding = new TradingFundingClient({ baseUrl: config.trading.baseUrl, tokens, policy: config.funding, logger });
+    logger.info({ trading: config.trading.baseUrl }, "Funding openings through trading");
+  } else {
+    logger.warn({ mode: config.fakeFundingMode }, "Using a fake funding client");
+    funding = new FakeFundingClient(config.fakeFundingMode);
+  }
 
   // A request and the retry worker settle an opening through the same FinishOpening (DM-19).
   const finishOpening = new FinishOpening({ ...deps, funding });
@@ -75,7 +86,14 @@ async function main(): Promise<void> {
 
   // The relay publishes the outbox; the worker settles openings whose funding call had no answer.
   const relay = new OutboxRelay({ store, publisher, clock: systemClock, logger, pollMs: config.outboxPollMs, streamMaxAgeMs: streamMaxAge });
-  const openingRetry = new OpeningRetryWorker({ store, retry: retryOpening, clock: systemClock, logger, intervalMs: config.openingRetryIntervalMs });
+  const openingRetry = new OpeningRetryWorker({
+    store,
+    retry: retryOpening,
+    clock: systemClock,
+    logger,
+    intervalMs: config.openingRetryIntervalMs,
+    worstCallMs: worstFundingCallMs(config.funding),
+  });
 
   await app.listen({ port: config.port, host: "0.0.0.0" });
   relay.start();

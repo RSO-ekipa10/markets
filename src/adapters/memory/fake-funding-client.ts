@@ -1,42 +1,42 @@
 import type { FakeFundingMode } from "../../config.js";
 import type { FundingClient, FundingRequest, FundingResult } from "../../usecases/ports.js";
 
+const funded = (): FundingResult => ({ kind: "funded" });
+
+const ANSWERS: Record<FakeFundingMode, () => FundingResult> = {
+  funded,
+  insufficient: () => ({ kind: "insufficient_credits" }),
+  // A timeout: the market stays opening and the retry worker keeps trying.
+  unknown: () => ({ kind: "unknown", reason: "FAKE_FUNDING_MODE=unknown" }),
+};
+
 /**
- * The funding client of local runs and of the use-case tests. Results put in with `enqueue` answer first, one per call;
- * after that the mode decides: funded, insufficient credits, or unknown (a timeout: the market stays opening and the
- * retry worker keeps trying). It never throws.
+ * Stands in for trading in local runs and in the use-case tests, and never throws. A result put in with `enqueue`
+ * answers the next call; with none queued the mode decides.
  *
- * It repeats what trading does: a key that was answered "funded" is answered "funded" again, whatever is queued. An
- * answer that took nothing is not remembered, so a market that went back to draft can be opened again after a top-up.
+ * Like trading, it answers a key it has already funded with "funded" again, queue or not. Answers that took no credits
+ * are forgotten, so a market that went back to draft can be opened once more after a top-up.
  */
 export class FakeFundingClient implements FundingClient {
   /** Every call in order, with the idempotency key it carried. */
   readonly calls: Array<{ request: FundingRequest; idempotencyKey: string }> = [];
-  private readonly queued: FundingResult[] = [];
-  private readonly fundedKeys = new Set<string>();
+  private readonly pending: FundingResult[] = [];
+  private readonly settledKeys = new Set<string>();
 
   constructor(public mode: FakeFundingMode = "funded") {}
 
   enqueue(...results: FundingResult[]): void {
-    this.queued.push(...results);
+    this.pending.push(...results);
   }
 
   fund(request: FundingRequest, idempotencyKey: string): Promise<FundingResult> {
-    this.calls.push({ request: { ...request }, idempotencyKey });
-    if (this.fundedKeys.has(idempotencyKey)) return Promise.resolve({ kind: "funded" });
-    const result = this.queued.shift() ?? this.answerByMode();
-    if (result.kind === "funded") this.fundedKeys.add(idempotencyKey);
-    return Promise.resolve(result);
+    this.calls.push({ idempotencyKey, request: { ...request } });
+    return Promise.resolve(this.settledKeys.has(idempotencyKey) ? funded() : this.take(idempotencyKey));
   }
 
-  private answerByMode(): FundingResult {
-    switch (this.mode) {
-      case "funded":
-        return { kind: "funded" };
-      case "insufficient":
-        return { kind: "insufficient_credits" };
-      case "unknown":
-        return { kind: "unknown", reason: "FAKE_FUNDING_MODE=unknown" };
-    }
+  private take(idempotencyKey: string): FundingResult {
+    const answer = this.pending.shift() ?? ANSWERS[this.mode]();
+    if (answer.kind === "funded") this.settledKeys.add(idempotencyKey);
+    return answer;
   }
 }

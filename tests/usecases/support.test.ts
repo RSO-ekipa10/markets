@@ -102,7 +102,7 @@ describe("cursor pagination", () => {
   it("refuses a bad limit or a crafted cursor with a validation error", async () => {
     await expect(readPage({ limit: 0 }, fetchRows, (id) => id)).rejects.toThrow(ValidationFailed);
     await expect(readPage({ limit: MAX_PAGE_SIZE + 1 }, fetchRows, (id) => id)).rejects.toThrow(ValidationFailed);
-    for (const bad of ["%%%", Buffer.from("[1]").toString("base64url"), Buffer.from('{"k":"1; DROP"}').toString("base64url"), Buffer.from("{}").toString("base64url")]) {
+    for (const bad of ["%%%", Buffer.from("[1]").toString("base64url"), Buffer.from('{"k":"not-an-id"}').toString("base64url"), Buffer.from("{}").toString("base64url")]) {
       expect(() => decodeCursor(bad), bad).toThrow(ValidationFailed);
     }
     expect(decodeCursor(undefined)).toBeNull();

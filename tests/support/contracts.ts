@@ -9,6 +9,8 @@ const read = (file: string): Record<string, any> =>
 
 export const openapi = read("openapi.yaml");
 export const asyncapi = read("asyncapi.yaml");
+/** What markets expects of trading's funding endpoint (contracts/outgoing). */
+export const tradingFunding = read("outgoing/trading-market-funding.openapi.yaml");
 
 // OpenAPI 3.1 schemas are JSON Schema 2020-12.
 const openapiAjv = new Ajv2020({ strict: false, allErrors: true });
@@ -36,4 +38,10 @@ export function responseErrors(path: string, method: string, status: number, bod
 export function eventErrors(schemaName: string, event: unknown): string[] {
   const validate = asyncapiAjv.compile({ components: asyncapi["components"], $ref: `#/components/schemas/${schemaName}` });
   return validate(event) ? [] : describeErrors(validate.errors);
+}
+
+/** Errors of a value against a schema of the funding contract, for example "MarketFundingRequest"; empty = valid. */
+export function fundingErrors(schemaName: string, value: unknown): string[] {
+  const validate = openapiAjv.compile({ components: tradingFunding["components"], $ref: `#/components/schemas/${schemaName}` });
+  return validate(value) ? [] : describeErrors(validate.errors);
 }

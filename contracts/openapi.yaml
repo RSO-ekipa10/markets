@@ -1,0 +1,458 @@
+openapi: 3.1.0
+info:
+  title: Chance markets API
+  version: 0.1.0
+  description: |
+    Prediction markets of one tenant: tenant admins create a market, and members of the tenant list and read the
+    markets they may see.
+
+    - Every endpoint except the health probes needs a bearer JWT issued by the identity provider.
+    - The tenant of the caller comes only from the token (claim `organization`), never from the request. A market of
+      another tenant answers `404`, exactly like a market that does not exist.
+    - Roles: `trader` and `tenant-admin` of the token's tenant. A `platform-admin` sees no tenant's data and gets
+      `403` on every markets endpoint, and so does a token without a tenant or without either role.
+    - Traders see open, closed and resolved markets only: a draft or opening market is left out of their list and
+      answers `404`; a trader asking `status=draft` or `status=opening` gets `403`.
+    - Token contract v2: the token names exactly one organization (the tenant). The tenant role of the caller is the
+      organization's group in `organization.<alias>.groups`, `/tenant-admin` or `/trader`; `platform-admin` stays a
+      realm role. A `trader` or `tenant-admin` in the realm roles counts for nothing.
+    - Errors are RFC 9457 `application/problem+json` with a stable `code`; the problem `type` is
+      `urn:chance:problem:<code with dashes>`, for example `urn:chance:problem:tenant-not-ready`.
+    - A token that is wrong is answered `401`. Every authenticated endpoint may answer `503` with `Retry-After`: the
+      identity provider's signing keys cannot be fetched (`identity_provider_unavailable`), or the caller's tenant is
+      still being set up in this service (`tenant_not_ready`).
+    - Every API answer carries `Cache-Control: private, no-store` and `X-Correlation-Id` (the caller's own, when it sent
+      a valid one).
+    - Every change of a market raises its `version` by one (DM-04).
+servers:
+  - url: http://localhost:8080
+    description: Local run
+tags:
+  - name: Markets
+    description: Prediction markets of the caller's tenant
+  - name: Health
+    description: Kubernetes probes
+security:
+  - bearerAuth: []
+
+paths:
+  /v1/markets:
+    get:
+      tags: [Markets]
+      operationId: listMarkets
+      summary: List the tenant's markets
+      description: |
+        Trader or tenant admin. Newest first (the ids are UUIDv7). Without `status`, a tenant admin gets every
+        market and a trader the open, closed and resolved ones. Cursor pagination.
+      parameters:
+        - $ref: '#/components/parameters/Status'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: One page of markets
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      tags: [Markets]
+      operationId: createMarket
+      summary: Create a draft market
+      description: |
+        Tenant admin only. The market starts as `draft` at version 1; the caller becomes its creator. `closeTime` must
+        be later than now plus the configured lead (default 5 minutes) and at most 366 days ahead. `fundingAmount` is a
+        whole number of credits within the configured bounds (default 100 to 100000). Unknown fields are refused.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMarketRequest'
+      responses:
+        '201':
+          description: Market created
+          headers:
+            Location:
+              description: Path of the new market, `/v1/markets/{id}`
+              schema:
+                type: string
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Market'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/markets/{id}:
+    get:
+      tags: [Markets]
+      operationId: getMarket
+      summary: One market
+      description: Trader or tenant admin. A trader gets `404` for a market that is draft or opening.
+      parameters:
+        - $ref: '#/components/parameters/MarketId'
+      responses:
+        '200':
+          description: The market
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Market'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /health/startup:
+    get:
+      tags: [Health]
+      operationId: healthStartup
+      summary: Startup probe
+      description: Answers once the service listens.
+      security: []
+      responses:
+        '200':
+          description: Started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /health/ready:
+    get:
+      tags: [Health]
+      operationId: healthReady
+      summary: Readiness probe
+      description: |
+        Pings the service's own store only; the identity provider is not checked. Answers 503 from the moment the
+        process gets SIGTERM until it exits, so the load balancer stops sending requests before the server closes.
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '503':
+          description: The store does not answer (`not_ready`), or the service is shutting down (`shutting_down`)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /health/live:
+    get:
+      tags: [Health]
+      operationId: healthLive
+      summary: Liveness probe
+      description: Process only. It never touches the store.
+      security: []
+      responses:
+        '200':
+          description: Alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT from the identity provider, verified against its JWKS (issuer, audience, signature and a required `exp`).
+        Token contract v2: the tenant is the single organization alias in the `organization` claim (the tenant id, a
+        UUID); the tenant role is that organization's group, `/tenant-admin` or `/trader`, in
+        `organization.<alias>.groups`; `platform-admin` is a realm role.
+
+  headers:
+    CacheControl:
+      description: Always `private, no-store`
+      schema:
+        type: string
+        const: private, no-store
+
+  parameters:
+    MarketId:
+      name: id
+      in: path
+      required: true
+      description: Market id (UUID). A market of another tenant answers 404.
+      schema:
+        type: string
+        format: uuid
+    Status:
+      name: status
+      in: query
+      required: false
+      description: Only markets in this status. Traders may ask for `open`, `closed` and `resolved` only (else 403).
+      schema:
+        $ref: '#/components/schemas/MarketStatus'
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Page size
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque cursor from `nextCursor` of the previous page
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 512
+
+  responses:
+    BadRequest:
+      description: The request is invalid (code `validation_failed`); `errors` names the fields
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: The bearer token is missing or invalid
+      headers:
+        WWW-Authenticate:
+          description: Bearer challenge
+          schema:
+            type: string
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: |
+        The token lacks the required role, is a platform admin's, has no tenant, or (traders) asks for draft or
+        opening markets (code `forbidden`)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: |
+        No such market in the caller's tenant (code `not_found`); also a draft or opening market for a trader
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ServiceUnavailable:
+      description: |
+        Try again after the time in `Retry-After`. The code says why:
+        - `identity_provider_unavailable`: the signing keys of the identity provider cannot be fetched, so the token
+          cannot be checked. The token is not necessarily wrong; a wrong one (expired, bad signature, wrong issuer or
+          audience, unknown key id, malformed) is answered `401`.
+        - `tenant_not_ready`: the caller's tenant is still being set up in this service.
+      headers:
+        Retry-After:
+          description: Seconds to wait before the request is repeated
+          schema:
+            type: integer
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+
+  schemas:
+    MarketStatus:
+      type: string
+      enum: [draft, opening, open, closed, resolved]
+    Outcome:
+      type: string
+      enum: ['YES', 'NO']
+    Problem:
+      type: object
+      description: RFC 9457 problem details
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          description: URI reference that identifies the problem type
+          examples: ['urn:chance:problem:tenant-not-ready']
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+          description: The request path
+        code:
+          type: string
+          description: Machine-readable problem code
+          examples: [validation_failed, not_found, tenant_not_ready]
+        errors:
+          type: array
+          description: Invalid fields of a 400 answer
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field:
+                type: string
+              message:
+                type: string
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [up]
+    Market:
+      type: object
+      required:
+        - id
+        - tenantId
+        - question
+        - description
+        - closeTime
+        - startingPrice
+        - fundingAmount
+        - status
+        - outcome
+        - version
+        - createdBy
+        - createdAt
+        - updatedAt
+        - openedAt
+        - closedAt
+        - closedBy
+        - resolvedAt
+        - resolvedBy
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: UUIDv7
+        tenantId:
+          type: string
+          format: uuid
+        question:
+          type: string
+          minLength: 10
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 2000
+        closeTime:
+          type: string
+          format: date-time
+        startingPrice:
+          type: number
+          minimum: 0.01
+          maximum: 0.99
+          description: Starting price of YES, two decimals; NO starts at 1 - startingPrice
+        fundingAmount:
+          type: integer
+          minimum: 1
+          description: Credits the creator pays to fund the market (1 credit, the unit of payments' amount)
+        status:
+          $ref: '#/components/schemas/MarketStatus'
+        outcome:
+          description: Set exactly when the market is resolved
+          oneOf:
+            - $ref: '#/components/schemas/Outcome'
+            - type: 'null'
+        version:
+          type: integer
+          minimum: 1
+          description: 1 at creation, +1 on every change of status (DM-04)
+        createdBy:
+          type: string
+          description: Subject of the tenant admin who created the market
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        openedAt:
+          type: [string, 'null']
+          format: date-time
+        closedAt:
+          type: [string, 'null']
+          format: date-time
+        closedBy:
+          type: [string, 'null']
+          description: Subject of the tenant admin who closed the market
+        resolvedAt:
+          type: [string, 'null']
+          format: date-time
+        resolvedBy:
+          type: [string, 'null']
+    MarketPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Market'
+        nextCursor:
+          type: [string, 'null']
+          description: Null on the last page
+    CreateMarketRequest:
+      type: object
+      additionalProperties: false
+      required: [question, closeTime, startingPrice, fundingAmount]
+      properties:
+        question:
+          type: string
+          minLength: 10
+          maxLength: 200
+          description: 10 to 200 characters after trimming, no control characters
+        description:
+          type: string
+          maxLength: 2000
+          default: ''
+          description: Up to 2000 characters after trimming; tabs and line breaks allowed
+        closeTime:
+          type: string
+          format: date-time
+          description: RFC 3339 with a time zone; later than now plus the configured lead, at most 366 days ahead
+        startingPrice:
+          type: number
+          minimum: 0.01
+          maximum: 0.99
+          description: Starting price of YES with at most two decimals
+          examples: [0.35]
+        fundingAmount:
+          type: integer
+          minimum: 1
+          description: Whole credits within the configured bounds (default 100 to 100000)
+          examples: [1000]

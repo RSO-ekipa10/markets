@@ -5,12 +5,18 @@ import Fastify from "fastify";
 import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import type { Logger as PinoLogger } from "pino";
 import { v7 as uuidv7 } from "uuid";
+import { authenticate } from "./auth.js";
+import type { AuthOptions } from "./auth.js";
+import type { UseCases } from "./context.js";
 import { frameworkErrorHandler, noStoreForApi, registerProblemHandlers } from "./problems.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import type { HealthChecks } from "./routes/health.js";
+import { registerMarketRoutes } from "./routes/markets.js";
 
 export interface WebDeps {
   logger: PinoLogger;
+  useCases: UseCases;
+  auth: AuthOptions;
   health: HealthChecks;
 }
 
@@ -21,9 +27,13 @@ export interface RegisteredRoute {
 
 declare module "fastify" {
   interface FastifyInstance {
+    /** Every route that was registered, for the contract tests. */
     registeredRoutes: RegisteredRoute[];
   }
 }
+
+// Letters, digits and a few separators, so that a client cannot put anything odd into logs and headers.
+const CORRELATION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** Longer than a UUID, short enough that a huge parameter becomes 414 instead of a silent accept. */
 const MAX_PARAM_LENGTH = 512;
@@ -41,6 +51,8 @@ export function buildApp(deps: WebDeps): FastifyInstance {
     frameworkErrors: frameworkErrorHandler,
   });
 
+  // A body is checked strictly: a price sent as text is a 400, not a silent conversion. The querystring and the path
+  // arrive as text and keep the coercion (?limit=2).
   const strict = new Ajv({ ...VALIDATOR_OPTIONS, coerceTypes: false });
   const coercing = new Ajv({ ...VALIDATOR_OPTIONS, coerceTypes: "array" });
   addFormats.default(strict);
@@ -64,6 +76,18 @@ export function buildApp(deps: WebDeps): FastifyInstance {
     for (const method of [route.method].flat()) registeredRoutes.push({ method, url: route.url });
   });
 
+  app.decorateRequest("auth", null);
+  app.decorateRequest("correlationId", "");
+
+  // Takes X-Correlation-Id from the caller or makes one, returns it and binds it to the request's log.
+  app.addHook("onRequest", (request, reply, done) => {
+    const sent = request.headers["x-correlation-id"];
+    request.correlationId = typeof sent === "string" && CORRELATION_ID.test(sent) ? sent : uuidv7();
+    reply.header("x-correlation-id", request.correlationId);
+    request.log = reply.log = request.log.child({ correlationId: request.correlationId });
+    done();
+  });
+
   app.addHook("onSend", (request, reply, payload, done) => {
     noStoreForApi(request, reply);
     done(null, payload);
@@ -71,5 +95,6 @@ export function buildApp(deps: WebDeps): FastifyInstance {
 
   registerProblemHandlers(app);
   registerHealthRoutes(app, deps.health);
+  registerMarketRoutes(app, deps.useCases, authenticate(deps.auth));
   return app;
 }

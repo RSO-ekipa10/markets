@@ -3,6 +3,10 @@ replicaCount: 1
 
 env:
   APP_ENV: production
+  # The issuer is the identity provider's public address as the browser sees it (https://<public host>/realms/chance).
+  # Left empty on purpose: a start without it stops with "AUTH_ISSUER is required" instead of rejecting every token
+  # (a token with another "iss" is a 401).
+  AUTH_ISSUER: ""
 
 resources:
   requests:

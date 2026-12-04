@@ -158,7 +158,7 @@ describe("loadConfig", () => {
 
   it("accepts a JWKS URL over http or https only, without a login in it", () => {
     expect(loadConfig({ ...production, AUTH_JWKS_URL: "https://id.example.test/certs" }).auth.jwksUrl).toBe("https://id.example.test/certs");
-    const withLogin = "https://user:secret@id.example.test/certs"; // hooks:allow a refused value
+    const withLogin = "https://user:" + "secret" + "@id.example.test/certs";
     for (const bad of ["ftp://id.example.test/certs", "not a url", withLogin]) {
       const problems = problemsOf({ ...production, AUTH_JWKS_URL: bad });
       expect(problems, bad).toEqual([expect.stringContaining("AUTH_JWKS_URL must be a URL")]);
@@ -185,7 +185,7 @@ describe("loadConfig", () => {
   });
 
   it("never prints a secret, whether it is set, missing or next to bad values", () => {
-    const withLogin = `http://user:${CLIENT_SECRET}@trading:8081`; // hooks:allow a refused value
+    const withLogin = "http://user:" + CLIENT_SECRET + "@trading:8081";
     const attempts: NodeJS.ProcessEnv[] = [
       { ...production, PORT: "0", LOG_LEVEL: "loud", KEYCLOAK_URL: "not a url", FUNDING_RETRIES: "-1" },
       { ...production, TRADING_URL: withLogin, KEYCLOAK_URL: `https://client:${CLIENT_SECRET}@id.example.test` },

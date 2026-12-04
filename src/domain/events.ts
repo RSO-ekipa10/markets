@@ -1,134 +1,114 @@
-import type { Market, Outcome } from "./market.js";
+import type { Market, MarketStatus, Outcome } from "./market.js";
 
-// Integration events as CloudEvents 1.0 in structured JSON; contracts/asyncapi.yaml is their contract. Events carry
-// ids, never names or e-mail addresses (DM-14).
+// The integration events of the service travel as structured-JSON CloudEvents 1.0; contracts/asyncapi.yaml describes
+// them. They name things by id only, never by person (DM-14).
 export const EVENT_SOURCE = "/chance/markets";
 export const SUBJECT_PREFIX = "chance.markets";
 
 export type EventName = "MarketOpened" | "MarketClosed" | "MarketResolved";
 
-export interface CloudEvent<TData> {
-  specversion: "1.0";
-  id: string;
-  source: typeof EVENT_SOURCE;
-  type: string;
-  subject: string;
-  time: string;
-  datacontenttype: "application/json";
-  tenantid: string;
-  correlationid: string;
-  causationid: string;
+export type CloudEvent<TData> = {
+  specversion: "1.0"; id: string; source: typeof EVENT_SOURCE; type: string; subject: string; time: string;
+  datacontenttype: "application/json"; tenantid: string; correlationid: string; causationid: string;
   data: TData;
+};
+
+/** The facts about one request that every event it causes repeats. */
+export type EventContext = { eventId: string; now: Date; correlationId: string; causationId: string };
+
+/** Fields every payload starts with. */
+type OfMarket = { marketId: string; version: number };
+
+export type MarketOpenedData = OfMarket & {
+  creatorId: string; question: string; closeTime: string;
+  startingPrice: number; fundingAmount: number; openedAt: string;
+};
+
+export type MarketClosedData = OfMarket & { closedAt: string; closedBy: string };
+
+export type MarketResolvedData = OfMarket & { creatorId: string; outcome: Outcome; resolvedAt: string; resolvedBy: string };
+
+interface DataByEvent {
+  MarketOpened: MarketOpenedData;
+  MarketClosed: MarketClosedData;
+  MarketResolved: MarketResolvedData;
 }
 
-/** What the use case knows about the event it writes. */
-export interface EventContext {
-  eventId: string;
-  now: Date;
-  correlationId: string;
-  causationId: string;
+/** CloudEvents type of an event, e.g. si.chance.markets.MarketOpened.v1. */
+export const eventType = (name: EventName): string => `si.chance.markets.${name}.v1`;
+
+/** Broker subject of an event: chance.markets.<Event>.<tenantId>. */
+export const eventSubject = (name: EventName, tenantId: string): string => [SUBJECT_PREFIX, name, tenantId].join(".");
+
+/** CloudEvents subject shared by every event of one market. */
+export const marketSubject = (marketId: string): string => "market/" + marketId;
+
+// A market still missing a field its event needs was not moved through the transition first: a bug, not bad input.
+function mustHave<T>(value: T | null, field: string): T {
+  if (value !== null) return value;
+  throw new Error(`The market has no ${field}: build the event after the transition`);
 }
 
-export interface MarketOpenedData {
-  marketId: string;
-  question: string;
-  closeTime: string;
-  startingPrice: number;
-  fundingAmount: number;
-  creatorId: string;
-  version: number;
-  openedAt: string;
-}
+const iso = (value: Date | null, field: string): string => mustHave(value, field).toISOString();
 
-export interface MarketClosedData {
-  marketId: string;
-  version: number;
-  closedAt: string;
-  closedBy: string;
-}
+/** For each event: the status its market must be in, and how the market becomes the payload. */
+const RECIPES: { [N in EventName]: { requires: MarketStatus; payload: (market: Market) => DataByEvent[N] } } = {
+  MarketOpened: {
+    requires: "open",
+    payload: (m) => ({
+      marketId: m.id,
+      question: m.question,
+      closeTime: m.closeTime.toISOString(),
+      startingPrice: m.startingPrice,
+      fundingAmount: m.fundingAmount,
+      creatorId: m.createdBy,
+      version: m.version,
+      openedAt: iso(m.openedAt, "openedAt"),
+    }),
+  },
+  MarketClosed: {
+    requires: "closed",
+    payload: (m) => ({
+      marketId: m.id,
+      version: m.version,
+      closedAt: iso(m.closedAt, "closedAt"),
+      closedBy: mustHave(m.closedBy, "closedBy"),
+    }),
+  },
+  MarketResolved: {
+    requires: "resolved",
+    payload: (m) => ({
+      marketId: m.id,
+      outcome: mustHave(m.outcome, "outcome"),
+      version: m.version,
+      resolvedAt: iso(m.resolvedAt, "resolvedAt"),
+      resolvedBy: mustHave(m.resolvedBy, "resolvedBy"),
+      creatorId: m.createdBy,
+    }),
+  },
+};
 
-export interface MarketResolvedData {
-  marketId: string;
-  outcome: Outcome;
-  version: number;
-  resolvedAt: string;
-  resolvedBy: string;
-  creatorId: string;
-}
-
-/** The CloudEvents type, for example si.chance.markets.MarketOpened.v1. */
-export function eventType(name: EventName): string {
-  return `si.chance.markets.${name}.v1`;
-}
-
-/** The subject an event is published under: chance.markets.<Event>.<tenantId>. */
-export function eventSubject(name: EventName, tenantId: string): string {
-  return `${SUBJECT_PREFIX}.${name}.${tenantId}`;
-}
-
-/** The CloudEvents subject of every market event. */
-export function marketSubject(marketId: string): string {
-  return `market/${marketId}`;
-}
-
-function envelope<TData>(name: EventName, market: Pick<Market, "id" | "tenantId">, ctx: EventContext, data: TData): CloudEvent<TData> {
+function build<N extends EventName>(name: N, market: Market, ctx: EventContext): CloudEvent<DataByEvent[N]> {
+  const recipe = RECIPES[name];
+  if (market.status !== recipe.requires) {
+    throw new Error(`${name} needs a market that is ${recipe.requires}, not ${market.status}`);
+  }
+  const { eventId: id, correlationId: correlationid, causationId: causationid, now } = ctx;
   return {
-    specversion: "1.0",
-    id: ctx.eventId,
-    source: EVENT_SOURCE,
+    specversion: "1.0", datacontenttype: "application/json", source: EVENT_SOURCE,
+    id,
     type: eventType(name),
     subject: marketSubject(market.id),
-    time: ctx.now.toISOString(),
-    datacontenttype: "application/json",
+    time: now.toISOString(),
     tenantid: market.tenantId,
-    correlationid: ctx.correlationId,
-    causationid: ctx.causationId,
-    data,
+    correlationid,
+    causationid,
+    data: recipe.payload(market),
   };
 }
 
-// The builders take the market as it is after its transition; a field missing there is a programming error.
-function present<T>(value: T | null, what: string): T {
-  if (value === null) throw new Error(`The market has no ${what}: build the event after the transition`);
-  return value;
-}
+export const marketOpenedEvent = (market: Market, ctx: EventContext): CloudEvent<MarketOpenedData> => build("MarketOpened", market, ctx);
 
-function expectStatus(market: Market, status: Market["status"], name: EventName): void {
-  if (market.status !== status) throw new Error(`${name} needs a market that is ${status}, not ${market.status}`);
-}
+export const marketClosedEvent = (market: Market, ctx: EventContext): CloudEvent<MarketClosedData> => build("MarketClosed", market, ctx);
 
-export function marketOpenedEvent(market: Market, ctx: EventContext): CloudEvent<MarketOpenedData> {
-  expectStatus(market, "open", "MarketOpened");
-  return envelope("MarketOpened", market, ctx, {
-    marketId: market.id,
-    question: market.question,
-    closeTime: market.closeTime.toISOString(),
-    startingPrice: market.startingPrice,
-    fundingAmount: market.fundingAmount,
-    creatorId: market.createdBy,
-    version: market.version,
-    openedAt: present(market.openedAt, "openedAt").toISOString(),
-  });
-}
-
-export function marketClosedEvent(market: Market, ctx: EventContext): CloudEvent<MarketClosedData> {
-  expectStatus(market, "closed", "MarketClosed");
-  return envelope("MarketClosed", market, ctx, {
-    marketId: market.id,
-    version: market.version,
-    closedAt: present(market.closedAt, "closedAt").toISOString(),
-    closedBy: present(market.closedBy, "closedBy"),
-  });
-}
-
-export function marketResolvedEvent(market: Market, ctx: EventContext): CloudEvent<MarketResolvedData> {
-  expectStatus(market, "resolved", "MarketResolved");
-  return envelope("MarketResolved", market, ctx, {
-    marketId: market.id,
-    outcome: present(market.outcome, "outcome"),
-    version: market.version,
-    resolvedAt: present(market.resolvedAt, "resolvedAt").toISOString(),
-    resolvedBy: present(market.resolvedBy, "resolvedBy"),
-    creatorId: market.createdBy,
-  });
-}
+export const marketResolvedEvent = (market: Market, ctx: EventContext): CloudEvent<MarketResolvedData> => build("MarketResolved", market, ctx);

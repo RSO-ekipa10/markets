@@ -1,59 +1,26 @@
 import { marketClosedEvent } from "../domain/events.js";
 import { closeMarket } from "../domain/market.js";
 import type { Market } from "../domain/market.js";
-import { NotFound, TenantNotReady, guardDomain, invalidState } from "./errors.js";
-import type { TenantRepositories, UseCaseDeps } from "./ports.js";
-import { eventContext, outboxMessage, requireTenantAdmin } from "./support.js";
+import { guardDomain } from "./errors.js";
+import type { UseCaseDeps } from "./ports.js";
+import { eventContext } from "./support.js";
+import { runAdminTransition } from "./transition.js";
 import type { CloseMarketUseCase, MarketInput } from "./use-cases.js";
 
-/** Who closes a market and which request it belongs to; they end up in the market and in the event. */
-export interface CloseOrigin {
-  /** The subject of the admin who closes it. */
-  closedBy: string;
-  correlationId: string;
-  causationId: string;
-}
-
-/**
- * The close itself: the transition (open -> closed, version + 1), the update that matches only the status and version
- * that were read, and the MarketClosed event in the outbox (REL-01). Run it inside the tenant's transaction so that the
- * change and the event commit together. Null when the stored market no longer matches `market`: someone changed it first.
- */
-export async function closeInTransaction(
-  deps: { ids: UseCaseDeps["ids"] },
-  repositories: TenantRepositories,
-  market: Market,
-  origin: CloseOrigin,
-  now: Date,
-): Promise<Market | null> {
-  const next = guardDomain(() => closeMarket(market, origin.closedBy, now));
-  const event = marketClosedEvent(next, eventContext(deps, origin, now));
-  if (!(await repositories.markets.update(next, { status: market.status, version: market.version }))) return null;
-  await repositories.outbox.add(outboxMessage("MarketClosed", event, market.id, now));
-  return next;
-}
-
-/** open -> closed by any admin of the tenant. Of two concurrent closes one wins; the other gets a 409. */
+/** open -> closed by any admin of the tenant. When two closes race, the first wins and the second is told 409. */
 export class CloseMarket implements CloseMarketUseCase {
   constructor(private readonly deps: UseCaseDeps) {}
 
-  async execute(input: MarketInput): Promise<Market> {
-    const { store, clock, logger } = this.deps;
-    const { actor, marketId } = input;
-    requireTenantAdmin(actor.role);
-    const tenant = await store.forTenant(actor.tenantId);
-    if (!tenant) throw new TenantNotReady();
-    const market = await tenant.repositories.markets.findById(marketId);
-    if (!market) throw new NotFound();
-
-    const now = clock.now();
-    const origin: CloseOrigin = { closedBy: actor.userId, correlationId: actor.correlationId, causationId: actor.causationId };
-    const closed = await tenant.transaction((repositories) => closeInTransaction(this.deps, repositories, market, origin, now));
-    if (!closed) {
-      const current = await tenant.repositories.markets.findById(marketId);
-      throw invalidState(`The market was changed by another request${current ? ` and is now ${current.status}` : ""}`);
-    }
-    logger.info({ tenantId: actor.tenantId, marketId, correlationId: actor.correlationId, version: closed.version }, "Market closed");
-    return closed;
+  execute(input: MarketInput): Promise<Market> {
+    const { actor } = input;
+    return runAdminTransition(this.deps, input, (market, now) => {
+      const next = guardDomain(() => closeMarket(market, actor.userId, now));
+      return {
+        next,
+        eventName: "MarketClosed",
+        event: marketClosedEvent(next, eventContext(this.deps, actor, now)),
+        logMessage: "Market closed",
+      };
+    });
   }
 }

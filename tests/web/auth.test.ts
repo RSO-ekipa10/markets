@@ -20,6 +20,9 @@ const endpoints = () =>
     ["GET", "/v1/markets", "/v1/markets", undefined],
     ["GET", `/v1/markets/${SOME_ID}`, "/v1/markets/{id}", undefined],
     ["POST", "/v1/markets", "/v1/markets", validMarket(h)],
+    ["POST", `/v1/markets/${SOME_ID}/open`, "/v1/markets/{id}/open", undefined],
+    ["POST", `/v1/markets/${SOME_ID}/close`, "/v1/markets/{id}/close", undefined],
+    ["POST", `/v1/markets/${SOME_ID}/resolve`, "/v1/markets/{id}/resolve", { outcome: "YES" }],
   ] as const;
 
 describe("authentication (401)", () => {
@@ -163,14 +166,17 @@ describe("roles and tenants (403)", () => {
     expect((await call(h, "GET", "/v1/markets?limit=0&nonsense=1", { token: asPlatformAdmin() })).status).toBe(403);
     expect((await call(h, "GET", "/v1/markets/not-a-uuid", { token: asPlatformAdmin() })).status).toBe(403);
     expect((await call(h, "POST", "/v1/markets", { token: asTrader(), body: { nonsense: true } })).status).toBe(403);
+    expect((await call(h, "POST", "/v1/markets/not-a-uuid/resolve", { token: asTrader(), body: { outcome: "MAYBE" } })).status).toBe(403);
   });
 
   it("lets a trader read and nothing else", async () => {
     const trader = asTrader();
     expect((await call(h, "GET", "/v1/markets", { token: trader })).status).toBe(200);
-    const answer = await call(h, "POST", "/v1/markets", { token: trader, body: validMarket(h) });
-    expect(answer.status).toBe(403);
-    expectContract("/v1/markets", "POST", answer);
+    for (const [method, url, path, body] of endpoints().filter(([method]) => method === "POST")) {
+      const answer = await call(h, method, url, { token: trader, ...(body === undefined ? {} : { body }) });
+      expect(answer.status, url).toBe(403);
+      expectContract(path, method, answer);
+    }
   });
 
   it("gives a token with both groups of the organization no tenant role at all (exactly one is allowed)", async () => {

@@ -39,6 +39,8 @@ const STATUS_BY_KIND: Record<UseCaseErrorKind, number> = {
   validation: 400,
   forbidden: 403,
   not_found: 404,
+  conflict: 409,
+  bad_gateway: 502,
   unavailable: 503,
 };
 

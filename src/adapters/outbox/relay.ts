@@ -1,0 +1,155 @@
+import type { Clock, EventPublisher, Logger, OutboxRow, SharedRepositories, Store } from "../../usecases/ports.js";
+import { Poller, growingDelay } from "../poller.js";
+import { inboxRetentionFor } from "../retention.js";
+
+export interface RelayOptions {
+  readonly store: Store;
+  readonly publisher: EventPublisher;
+  readonly clock: Clock;
+  readonly logger: Logger;
+  /** Wait between polls when the outbox is empty. */
+  readonly pollMs: number;
+  /** The broker's max age in milliseconds (STREAM_MAX_AGE_DAYS): a published row is kept this long. */
+  readonly streamMaxAgeMs: number;
+  /** Rows claimed per transaction. Default 50. */
+  readonly batchSize?: number;
+  /** Upper bound of the wait after failures. Default 30 s. */
+  readonly maxBackoffMs?: number;
+  /** How long an inbox entry is kept. Default: the max age and a day (DM-06). */
+  readonly inboxRetentionMs?: number;
+  /** Old rows and entries are deleted at most this often. Default 1 hour. */
+  readonly purgeEveryMs?: number;
+}
+
+export interface RunResult {
+  readonly published: number;
+  readonly failed: boolean;
+}
+
+const DEFAULTS = { batchSize: 50, maxBackoffMs: 30_000, purgeEveryMs: 3_600_000 } as const;
+
+/**
+ * The outbox relay (REL-01, ADR-031). Each poll claims a batch of unsent rows inside one transaction, publishes them
+ * in order and marks them, so the events of a tenant keep their order even while two replicas overlap. The first
+ * failure ends the batch, counts an attempt on that row and makes the relay back off. Delivery is at least once:
+ * the event id is the deduplication id on the broker and in every consumer. Between polls it also removes published
+ * rows and old inbox entries, at most once per purge interval.
+ */
+export class OutboxRelay {
+  private readonly poller = new Poller(() => this.cycle());
+  private readonly limits: {
+    batch: number;
+    backoffCap: number;
+    keepOutbox: number;
+    keepInbox: number;
+    purgeGap: number;
+  };
+  private failureStreak = 0;
+  private purgedAt: number | null = null;
+
+  constructor(private readonly options: RelayOptions) {
+    const { streamMaxAgeMs } = options;
+    this.limits = {
+      batch: options.batchSize ?? DEFAULTS.batchSize,
+      backoffCap: options.maxBackoffMs ?? DEFAULTS.maxBackoffMs,
+      keepOutbox: streamMaxAgeMs,
+      keepInbox: options.inboxRetentionMs ?? inboxRetentionFor(streamMaxAgeMs),
+      purgeGap: options.purgeEveryMs ?? DEFAULTS.purgeEveryMs,
+    };
+  }
+
+  /** One poll: claims a batch inside a transaction and publishes it until the first failure. */
+  runOnce(): Promise<RunResult> {
+    return this.options.store.transaction(async (repositories) => {
+      const batch = await repositories.outbox.claimBatch(this.limits.batch);
+      let sent = 0;
+      for (const row of batch) {
+        const delivered = await this.deliver(repositories, row);
+        if (!delivered) break;
+        sent += 1;
+      }
+      return { published: sent, failed: sent < batch.length };
+    });
+  }
+
+  /**
+   * Deletes published outbox rows and old inbox entries, unless the last attempt is less than purgeEveryMs ago (the
+   * first call always runs). Returns how many outbox rows went. The attempt counts even when it fails, so a store
+   * that is down is not asked at every poll; when the inbox purge fails, the outbox purge before it still stands.
+   */
+  async purgeIfDue(): Promise<number> {
+    const now = this.options.clock.now().getTime();
+    const { keepOutbox, keepInbox, purgeGap } = this.limits;
+    if (this.purgedAt !== null && now - this.purgedAt < purgeGap) return 0;
+    this.purgedAt = now;
+    const { outbox, inbox } = this.options.store.repositories;
+
+    const fromOutbox = await outbox.purgePublished(new Date(now - keepOutbox));
+    this.reportDeleted(fromOutbox, "Deleted published events from the outbox");
+    this.reportDeleted(await inbox.purge(new Date(now - keepInbox)), "Deleted old entries of the inbox");
+    return fromOutbox;
+  }
+
+  /** Starts polling in the background until stop(). */
+  start(): void {
+    this.poller.start();
+  }
+
+  /** Stops polling and waits for the poll in progress. */
+  stop(): Promise<void> {
+    return this.poller.stop();
+  }
+
+  /** Publishes one row and records the result on it. False when the broker refused it. */
+  private async deliver({ outbox }: SharedRepositories, row: OutboxRow): Promise<boolean> {
+    try {
+      await this.options.publisher.publish(row.subject, row.payload, row.id);
+    } catch (refusal) {
+      await outbox.markFailed(row.id, refusal instanceof Error ? refusal.message : String(refusal));
+      this.options.logger.warn({ eventId: row.id, subject: row.subject, attempts: row.attempts + 1, err: refusal }, "Publishing an event failed");
+      return false;
+    }
+    await outbox.markPublished(row.id, this.options.clock.now());
+    return true;
+  }
+
+  /** One round of the loop: a poll, then housekeeping. Returns the wait before the next round. */
+  private async cycle(): Promise<number> {
+    const wait = await this.pollSafely();
+    if (!this.poller.stopping) await this.purgeSafely();
+    return wait;
+  }
+
+  private async pollSafely(): Promise<number> {
+    let result: RunResult;
+    try {
+      result = await this.runOnce();
+    } catch (trouble) {
+      this.options.logger.error({ err: trouble }, "The outbox relay could not read the outbox");
+      return this.backOff();
+    }
+    if (result.failed) return this.backOff();
+    this.failureStreak = 0;
+    // A full batch means more is probably waiting.
+    return result.published >= this.limits.batch ? 0 : this.options.pollMs;
+  }
+
+  private async purgeSafely(): Promise<void> {
+    try {
+      await this.purgeIfDue();
+    } catch (trouble) {
+      this.options.logger.warn({ err: trouble }, "The outbox relay could not delete old published events or inbox entries");
+    }
+  }
+
+  private reportDeleted(count: number, what: string): void {
+    if (count > 0) this.options.logger.info({ purged: count }, what);
+  }
+
+  /** Counts a failure and gives the wait: exponential, capped, with jitter between half and the whole. */
+  private backOff(): number {
+    this.failureStreak += 1;
+    const ceiling = growingDelay(this.options.pollMs, this.failureStreak, this.limits.backoffCap);
+    return Math.round(ceiling * (0.5 + Math.random() / 2));
+  }
+}

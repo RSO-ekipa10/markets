@@ -1,0 +1,177 @@
+openapi: 3.1.0
+info:
+  title: Chance trading, market funding as seen from markets
+  version: 0.1.0
+  description: |
+    Trading's internal funding endpoint, written from the point of view of the caller. Whenever markets opens a market
+    (DM-19) it asks trading to deduct the funding from the credits of the market's creator. Trading implements what this
+    document says.
+
+    - The only client is markets, service to service. It authenticates with a bearer token from the identity
+      provider's client-credentials grant (client `markets`), and the gateway has no route to this endpoint.
+    - The `Idempotency-Key` header carries the market id. When markets never learned how a call ended (timeout, network
+      error, 5xx) it sends the identical request again with the same key, as often as needed. A key that was funded
+      is never charged a second time: the call that did the funding gets `201`, each repeat gets `200`.
+    - Trading remembers a key only once the funding succeeded. Refusals (409 `insufficient_credits`, and also 400,
+      401, 403, 404 and 422) take no credits and leave nothing behind, so the next call with that key and body is
+      judged from scratch. After a top-up, a market that fell back to draft for lack of credits can therefore be
+      opened again under its old key and gets funded.
+    - Authentication is evaluated before the key. For a key that has been funded, every valid token receives `200`.
+      A repeat that reaches trading while the first call for the same key is still in progress gets `409` with code
+      `idempotency_in_progress` (or `503`); markets waits and tries again, and does not read this as a refusal.
+    - How markets reacts to each answer. `200` and `201` open the market. `409` with code `insufficient_credits` sends
+      it back to draft. Any other `4xx` (400, 401, 403, 404, 409 with a different code, 422) also sends it back to
+      draft, as rejected. The exception is a `401` or `403` on a repeat after an unknown outcome: it tells nothing
+      about the first call, so the market stays opening and the call is made again. `408`, `429`, `5xx` and `409`
+      with code `idempotency_in_progress` are made again too, and while they keep coming the outcome is unknown.
+    - `amount` counts whole credits, the same unit as the `amount` of a payment.
+servers:
+  - url: http://trading:8081
+    description: |
+      Address of trading's Kubernetes service inside the cluster. This is not the public port behind the gateway;
+      a network policy selects traffic by port, and the markets chart value `trading.port` must match this one.
+security:
+  - serviceToken: []
+
+paths:
+  /v1/internal/market-funding:
+    post:
+      operationId: fundMarket
+      summary: Deduct a market's funding from its creator's credits
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Id of the market. One key together with one body always stands for one single funding.
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MarketFundingRequest'
+      responses:
+        '201':
+          description: This call took the credits
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketFunding'
+        '200':
+          description: A previous call with this key already funded the market, so no credits were taken again
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketFunding'
+        '400':
+          description: The request is malformed; markets counts it as rejected
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: The token is absent or not valid. Counted as rejected, except on a repeat after an unknown outcome, where markets retries
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The token was not issued to the markets service. Counted as rejected, except on a repeat after an unknown outcome, where markets retries
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: The creator has no account in this tenant; counted as rejected
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: |
+            With code `insufficient_credits` (type `urn:chance:problem:insufficient-credits`) the creator holds less than
+            `amount`; no credits were taken and the key is not remembered.
+            With code `idempotency_in_progress` the earlier call for this key has not finished yet, and markets retries.
+            Any other code on a 409 counts as rejected.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: The key was already seen with a different body (code `idempotency_key_reused`); counted as rejected
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Trading cannot process the funding at the moment; markets tries again with the same key
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+
+components:
+  securitySchemes:
+    serviceToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        A token for the client `markets`, obtained with the OAuth 2.0 client-credentials grant from the identity
+        provider's token endpoint and addressed to trading (audience). markets holds on to it until just before expiry.
+
+  schemas:
+    MarketFundingRequest:
+      type: object
+      additionalProperties: false
+      required: [marketId, tenantId, creatorId, amount]
+      properties:
+        marketId:
+          type: string
+          format: uuid
+          description: Identical to the value of the Idempotency-Key header
+        tenantId:
+          type: string
+          format: uuid
+        creatorId:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Identity provider subject of the user who pays for the market with their credits
+        amount:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+          description: Number of credits to take
+    MarketFunding:
+      type: object
+      required: [marketId, amount]
+      properties:
+        marketId:
+          type: string
+          format: uuid
+        amount:
+          type: integer
+          minimum: 1
+        fundedAt:
+          type: string
+          format: date-time
+    Problem:
+      type: object
+      description: A problem details document as defined by RFC 9457
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          examples: ['urn:chance:problem:insufficient-credits']
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        code:
+          type: string
+          examples: [insufficient_credits]

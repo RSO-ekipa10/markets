@@ -1,92 +1,203 @@
 import type { Market } from "../../domain/market.js";
-import type { InboxEntry, Logger, MarketRepository, SharedRepositories, Store, TenantRepositories, TenantStore } from "../../usecases/ports.js";
+import type {
+  InboxEntry,
+  InboxRepository,
+  Logger,
+  MarketRepository,
+  OutboxRepository,
+  OutboxRow,
+  PendingOpening,
+  PendingOpeningRepository,
+  SharedRepositories,
+  Store,
+  TenantRegistry,
+  TenantRepositories,
+  TenantStore,
+} from "../../usecases/ports.js";
 
-/** Everything the store holds: the tenant registry, the markets, the inbox. */
+/** Everything the store holds: the tenant registry, the markets, the outbox, the inbox and the pending openings. */
 export interface MemorySnapshot {
   tenants: string[];
   markets: Market[];
+  outbox: OutboxRow[];
   inbox: InboxEntry[];
+  pendingOpenings: PendingOpening[];
 }
 
-type State = MemorySnapshot;
-
-/** How a repository reaches the data and runs one operation: on the live data (queued) or on a transaction's draft. */
-interface Access {
-  state: () => State;
-  run: <T>(operation: () => T) => Promise<T>;
+/**
+ * Where a repository runs its operations. On the live data every operation waits its turn behind the running
+ * transaction; inside a transaction it runs at once on that transaction's draft, because the turn is already ours.
+ */
+interface Lane {
+  exec<T>(operation: (data: MemorySnapshot) => T): Promise<T>;
 }
 
-const emptyState = (): State => ({ tenants: [], markets: [], inbox: [] });
+const blankData = (): MemorySnapshot => ({ tenants: [], markets: [], outbox: [], inbox: [], pendingOpenings: [] });
 
-const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const millis = (moment: Date): number => moment.getTime();
+const ascending = (a: string, b: string): number => (a === b ? 0 : a < b ? -1 : 1);
 
-function sharedRepositories({ state, run }: Access): SharedRepositories {
+/** Removes the items that match from the array itself and counts them. */
+function removeFrom<T>(items: T[], matches: (item: T) => boolean): number {
+  let removed = 0;
+  for (let at = items.length - 1; at >= 0; at -= 1) {
+    const item = items[at];
+    if (item !== undefined && matches(item)) {
+      items.splice(at, 1);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+const sameOpening = (tenantId: string, marketId: string) => (row: PendingOpening) => row.tenantId === tenantId && row.marketId === marketId;
+
+function outboxOn(lane: Lane): OutboxRepository {
+  const byId = (data: MemorySnapshot, id: string) => data.outbox.find((row) => row.id === id);
   return {
-    inbox: {
-      // An entry is identified by (consumer, event id); a second one with the same pair changes nothing.
-      record: (entry) =>
-        run(() => {
-          const rows = state().inbox;
-          if (rows.some((row) => row.consumer === entry.consumer && row.eventId === entry.eventId)) return false;
-          rows.push({ ...entry });
-          return true;
-        }),
-      purge: (olderThan) =>
-        run(() => {
-          const rows = state().inbox;
-          const kept = rows.filter((row) => row.processedAt.getTime() >= olderThan.getTime());
-          const purged = rows.length - kept.length;
-          rows.splice(0, rows.length, ...kept);
-          return purged;
-        }),
-    },
-    tenants: {
-      provision: (tenantId) =>
-        run(() => {
-          const registered = state().tenants;
-          if (!registered.includes(tenantId)) registered.push(tenantId);
-        }),
-      isRegistered: (tenantId) => run(() => state().tenants.includes(tenantId)),
-    },
+    add: (message) =>
+      lane.exec((data) => {
+        data.outbox.push({ ...message, publishedAt: null, attempts: 0, lastError: null });
+      }),
+    // Transactions run one at a time, so a claim cannot overlap another and needs no hold on the rows.
+    claimBatch: (max) =>
+      lane.exec((data) => {
+        const unsent = data.outbox.filter((row) => row.publishedAt === null);
+        unsent.sort((a, b) => millis(a.createdAt) - millis(b.createdAt));
+        return unsent.slice(0, max).map((row) => structuredClone(row));
+      }),
+    markPublished: (id, when) =>
+      lane.exec((data) => {
+        const row = byId(data, id);
+        if (row) row.publishedAt = when;
+      }),
+    markFailed: (id, reason) =>
+      lane.exec((data) => {
+        const row = byId(data, id);
+        if (!row) return;
+        row.attempts += 1;
+        row.lastError = reason;
+      }),
+    purgePublished: (cutoff) =>
+      lane.exec((data) => removeFrom(data.outbox, (row) => row.publishedAt !== null && millis(row.publishedAt) < millis(cutoff))),
   };
 }
 
-/** The markets of one tenant. Another tenant's markets are invisible, as they are kept apart per tenant. */
-function marketRepository(tenantId: string, { state, run }: Access): MarketRepository {
-  const own = (): Market[] => state().markets.filter((market) => market.tenantId === tenantId);
+function inboxOn(lane: Lane): InboxRepository {
+  return {
+    // An entry is identified by (consumer, event id); writing the same pair twice keeps the first.
+    record: (item) =>
+      lane.exec((data) => {
+        const seen = data.inbox.some((entry) => entry.consumer === item.consumer && entry.eventId === item.eventId);
+        if (!seen) data.inbox.push({ ...item });
+        return !seen;
+      }),
+    purge: (cutoff) => lane.exec((data) => removeFrom(data.inbox, (entry) => millis(entry.processedAt) < millis(cutoff))),
+  };
+}
+
+function registryOn(lane: Lane): TenantRegistry {
+  return {
+    provision: (tenantId) =>
+      lane.exec((data) => {
+        if (!data.tenants.includes(tenantId)) data.tenants.push(tenantId);
+      }),
+    isRegistered: (id) => lane.exec((data) => data.tenants.includes(id)),
+  };
+}
+
+function pendingOpeningsOn(lane: Lane): PendingOpeningRepository {
+  return {
+    add: (row) =>
+      lane.exec((data) => {
+        if (!data.tenants.includes(row.tenantId)) throw new Error(`The tenant ${row.tenantId} is not registered`);
+        if (data.pendingOpenings.some(sameOpening(row.tenantId, row.marketId))) {
+          throw new Error(`The market ${row.marketId} has a pending opening already`);
+        }
+        const { tenantId, marketId, correlationId, causationId } = row;
+        data.pendingOpenings.push({
+          tenantId, marketId, correlationId, causationId,
+          attempts: 0,
+          lastError: null,
+          nextAttemptAt: row.now,
+          createdAt: row.now,
+          leaseUntil: row.leaseUntil,
+        });
+      }),
+    remove: (tenantId, marketId) =>
+      lane.exec((data) => {
+        removeFrom(data.pendingOpenings, sameOpening(tenantId, marketId));
+      }),
+    reschedule: (tenantId, marketId, retryAt, reason) =>
+      lane.exec((data) => {
+        const row = data.pendingOpenings.find(sameOpening(tenantId, marketId));
+        if (!row) return;
+        Object.assign(row, { attempts: row.attempts + 1, nextAttemptAt: retryAt, leaseUntil: null, lastError: reason });
+      }),
+    // Takes the due rows nobody holds at `at`, earliest first, and leases them in the same step.
+    claim: (max, until, at) =>
+      lane.exec((data) => {
+        const free = (row: PendingOpening) => row.leaseUntil === null || millis(row.leaseUntil) <= millis(at);
+        const due = data.pendingOpenings.filter((row) => millis(row.nextAttemptAt) <= millis(at) && free(row));
+        due.sort((a, b) => millis(a.nextAttemptAt) - millis(b.nextAttemptAt) || ascending(a.tenantId + a.marketId, b.tenantId + b.marketId));
+        const taken = due.slice(0, max);
+        taken.forEach((row) => {
+          row.leaseUntil = until;
+        });
+        return taken.map((row) => structuredClone(row));
+      }),
+  };
+}
+
+function sharedOn(lane: Lane): SharedRepositories {
+  return { outbox: outboxOn(lane), inbox: inboxOn(lane), tenants: registryOn(lane), pendingOpenings: pendingOpeningsOn(lane) };
+}
+
+/** One tenant's markets. Markets of other tenants are invisible to it. */
+function marketsOf(tenantId: string, lane: Lane): MarketRepository {
+  const visible = (data: MemorySnapshot): Market[] => data.markets.filter((market) => market.tenantId === tenantId);
   return {
     insert: (market) =>
-      run(() => {
+      lane.exec((data) => {
         if (market.tenantId !== tenantId) throw new Error(`The market belongs to tenant ${market.tenantId}, not to ${tenantId}`);
-        if (state().markets.some((existing) => existing.id === market.id)) throw new Error(`The market ${market.id} exists already`);
-        state().markets.push(structuredClone(market));
+        if (data.markets.some((other) => other.id === market.id)) throw new Error(`The market ${market.id} exists already`);
+        data.markets.push(structuredClone(market));
       }),
-    // Transactions run one by one, so a lock needs no extra work.
-    findById: (id) => run(() => structuredClone(own().find((market) => market.id === id) ?? null)),
-    list: (query) =>
-      run(() =>
-        own()
-          .filter((market) => query.statuses.includes(market.status) && (query.beforeId === null || market.id < query.beforeId))
-          .sort((a, b) => compare(b.id, a.id))
-          .slice(0, query.limit)
-          .map((market) => structuredClone(market)),
-      ),
+    // A lock would need no work here: transactions run one at a time.
+    findById: (id) => lane.exec((data) => structuredClone(visible(data).find((market) => market.id === id) ?? null)),
+    list: ({ statuses, beforeId, limit }) =>
+      lane.exec((data) => {
+        const page = visible(data).filter((market) => statuses.includes(market.status) && (beforeId === null || market.id < beforeId));
+        return page
+          .sort((a, b) => ascending(b.id, a.id))
+          .slice(0, limit)
+          .map((market) => structuredClone(market));
+      }),
+    update: (market, expected) =>
+      lane.exec((data) => {
+        const slot = data.markets.findIndex(
+          (stored) => stored.tenantId === tenantId && stored.id === market.id && stored.status === expected.status && stored.version === expected.version,
+        );
+        if (slot < 0) return false;
+        data.markets[slot] = structuredClone(market);
+        return true;
+      }),
   };
 }
 
 /**
- * In-memory store for unit tests and for local runs without a persistent store. A transaction works on a copy of the data and
- * replaces it on success, so a failed transaction leaves nothing behind. Transactions run one by one, and a call outside
- * a transaction waits for the one in progress, so it never writes into data that is about to be replaced. Do not call
- * the store's own repositories from inside a transaction callback: use the callback's, or the call waits for the
- * transaction that waits for it.
+ * In-memory store for unit tests and for local runs that need no persistence. A transaction works on a copy of the
+ * data and swaps it in on success, so a failed one leaves nothing behind. Transactions run one at a time, and a call
+ * outside a transaction waits for the running one, so it never writes into data that is about to be replaced. Do not
+ * call the store's own repositories from inside a transaction callback; use the callback's, or the call waits for a
+ * transaction that is waiting for it.
  *
- * With `autoProvision` (APP_ENV=local only) a tenant is registered on its first use, so that local development needs no
- * TenantCreated event. Off by default: an unknown tenant answers null (HTTP 503).
+ * With `autoProvision` (APP_ENV=local only) a tenant is registered on first use, so local development needs no
+ * TenantCreated event. Off by default: an unknown tenant gets null (HTTP 503).
  */
 export class MemoryStore implements Store {
-  private state: State = emptyState();
-  private queue: Promise<unknown> = Promise.resolve();
+  private data: MemorySnapshot = blankData();
+  private tail: Promise<unknown> = Promise.resolve();
   private readonly autoProvision: boolean;
   private readonly logger: Logger | undefined;
 
@@ -95,31 +206,23 @@ export class MemoryStore implements Store {
     this.logger = options.logger;
   }
 
-  private readonly live: Access = {
-    state: () => this.state,
-    run: (operation) => this.exclusive(operation),
-  };
+  private readonly queued: Lane = { exec: (operation) => this.serialized(() => operation(this.data)) };
 
-  readonly repositories: SharedRepositories = sharedRepositories(this.live);
+  readonly repositories: SharedRepositories = sharedOn(this.queued);
 
   transaction<T>(work: (repositories: SharedRepositories) => Promise<T>): Promise<T> {
-    return this.inTransaction((access) => work(sharedRepositories(access)));
+    return this.transact((lane) => work(sharedOn(lane)));
   }
 
   async forTenant(tenantId: string): Promise<TenantStore | null> {
-    const registered = await this.exclusive(() => {
-      if (this.state.tenants.includes(tenantId)) return true;
-      if (!this.autoProvision) return false;
-      this.state.tenants.push(tenantId);
-      return "provisioned" as const;
-    });
-    if (registered === false) return null;
-    if (registered === "provisioned") this.logger?.info({ tenantId }, "APP_ENV=local: tenant provisioned on first use");
-    const tenantRepositories = (access: Access): TenantRepositories => ({ ...sharedRepositories(access), markets: marketRepository(tenantId, access) });
+    const standing = await this.enrol(tenantId);
+    if (standing === "unknown") return null;
+    if (standing === "added") this.logger?.info({ tenantId }, "APP_ENV=local: tenant provisioned on first use");
+    const reposOn = (lane: Lane): TenantRepositories => ({ ...sharedOn(lane), markets: marketsOf(tenantId, lane) });
     return {
       tenantId,
-      repositories: tenantRepositories(this.live),
-      transaction: (work) => this.inTransaction((access) => work(tenantRepositories(access))),
+      repositories: reposOn(this.queued),
+      transaction: (work) => this.transact((lane) => work(reposOn(lane))),
     };
   }
 
@@ -129,24 +232,32 @@ export class MemoryStore implements Store {
 
   /** A deep copy of everything stored, for assertions in tests. */
   snapshot(): MemorySnapshot {
-    return structuredClone(this.state);
+    return structuredClone(this.data);
   }
 
-  private inTransaction<T>(work: (access: Access) => Promise<T>): Promise<T> {
-    const run = this.queue.then(async () => {
-      const draft = structuredClone(this.state);
-      // Inside a transaction an operation runs at once (the queue is already ours); a throw becomes a rejection.
-      const result = await work({ state: () => draft, run: <R>(operation: () => R) => new Promise<R>((resolve) => resolve(operation())) });
-      this.state = draft;
-      return result;
+  private enrol(tenantId: string): Promise<"known" | "added" | "unknown"> {
+    return this.serialized(() => {
+      if (this.data.tenants.includes(tenantId)) return "known";
+      if (!this.autoProvision) return "unknown";
+      this.data.tenants.push(tenantId);
+      return "added";
     });
-    this.queue = run.catch(() => undefined);
-    return run;
   }
 
-  private exclusive<T>(operation: () => T): Promise<T> {
-    const run = this.queue.then(operation);
-    this.queue = run.catch(() => undefined);
-    return run;
+  private transact<T>(body: (lane: Lane) => Promise<T>): Promise<T> {
+    return this.serialized(async () => {
+      const draft = structuredClone(this.data);
+      // The turn is already ours here, so operations run at once; a throw becomes a rejection.
+      const inDraft: Lane = { exec: (operation) => new Promise((resolve) => resolve(operation(draft))) };
+      const outcome = await body(inDraft);
+      this.data = draft;
+      return outcome;
+    });
+  }
+
+  private serialized<T>(job: () => T | Promise<T>): Promise<T> {
+    const result = this.tail.then(job);
+    this.tail = result.catch(() => undefined);
+    return result;
   }
 }

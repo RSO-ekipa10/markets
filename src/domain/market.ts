@@ -1,184 +1,277 @@
 import { DomainError } from "./errors.js";
+import type { DomainErrorCode } from "./errors.js";
 
-// The market of one tenant (SVC-MKT). Pure: no clock, no ids, no I/O; the use cases pass them in.
+// A tenant's market (SVC-MKT) as plain data plus the rules that change it. Nothing here reads a clock, makes an id or
+// does I/O: the use cases hand in whatever is needed.
 
 export const MARKET_STATUSES = ["draft", "opening", "open", "closed", "resolved"] as const;
 export type MarketStatus = (typeof MARKET_STATUSES)[number];
 
-/** Traders see open, closed and resolved markets. Draft and opening ones are the tenant admins' work in progress. */
+/** Traders only see markets that are open, closed or resolved; drafts and openings are the admins' work in progress. */
 export const TRADER_VISIBLE_STATUSES: readonly MarketStatus[] = ["open", "closed", "resolved"];
 
 export const OUTCOMES = ["YES", "NO"] as const;
 export type Outcome = (typeof OUTCOMES)[number];
 
-export interface Market {
-  /** UUIDv7, made by the service. */
-  readonly id: string;
-  readonly tenantId: string;
-  readonly question: string;
-  readonly description: string;
-  readonly closeTime: Date;
-  /** Price of YES at the start: two decimals, 0.01 to 0.99. NO starts at 1 - startingPrice. */
-  readonly startingPrice: number;
-  /** Credits the creator pays to open the market: a positive integer. */
-  readonly fundingAmount: number;
-  readonly status: MarketStatus;
-  /** Set exactly when the market is resolved. */
-  readonly outcome: Outcome | null;
-  /** 1 at creation, +1 on every change of status (DM-04). */
-  readonly version: number;
-  /** Subject of the identity provider: the tenant admin who created the market and whose credits fund it. */
-  readonly createdBy: string;
-  readonly createdAt: Date;
-  readonly updatedAt: Date;
-  readonly openedAt: Date | null;
-  readonly closedAt: Date | null;
-  readonly closedBy: string | null;
-  readonly resolvedAt: Date | null;
-  readonly resolvedBy: string | null;
-}
+/** What the creator decided when the market was made. */
+type Terms = Readonly<{
+  question: string; description: string; closeTime: Date;
+  /** Price of YES at the start, 0.01 to 0.99 in cents; NO starts at 1 minus this. */
+  startingPrice: number;
+  /** Credits the creator pays to open the market, a positive whole number. */
+  fundingAmount: number;
+}>;
 
-/** Limits of a new market; they come from the configuration (MARKET_FUNDING_MIN, MARKET_FUNDING_MAX, MARKET_MIN_LEAD_MS). */
-export interface MarketRules {
-  fundingMin: number;
-  fundingMax: number;
-  /** A new market closes later than now plus this. */
+/** Where the market is in its life, and who moved it there. */
+type Progress = Readonly<{
+  status: MarketStatus;
+  /** Present exactly when the market is resolved. */
+  outcome: Outcome | null;
+  /** Starts at 1 and grows by 1 with every status change (DM-04). */
+  version: number;
+  openedAt: Date | null;
+  closedAt: Date | null;
+  closedBy: string | null;
+  resolvedAt: Date | null;
+  resolvedBy: string | null;
+}>;
+
+export type Market = Terms &
+  Progress &
+  Readonly<{
+    /** UUIDv7 made by the service. */
+    id: string;
+    tenantId: string;
+    /** Subject of the identity provider: the tenant admin whose credits fund the market. */
+    createdBy: string;
+    createdAt: Date;
+    updatedAt: Date;
+  }>;
+
+/** The bounds for a new market, taken from MARKET_FUNDING_MIN, MARKET_FUNDING_MAX and MARKET_MIN_LEAD_MS. */
+export type MarketRules = {
+  fundingMin: number; fundingMax: number;
+  /** The close time has to lie further ahead than this. */
   minLeadMs: number;
-}
+};
 
 export const QUESTION_MIN_LENGTH = 10;
 export const QUESTION_MAX_LENGTH = 200;
 export const DESCRIPTION_MAX_LENGTH = 2000;
-/** A new market closes at most this far ahead. */
+/** The furthest a close time may lie ahead of now. */
 export const MAX_CLOSE_AHEAD_MS = 366 * 24 * 3_600_000;
 
-/** Category Cc (NUL included). The store refuses NUL, and none of them belongs in a question. */
-const CONTROL_CHARACTER = /\p{Cc}/u;
-/** Controls except tab and line breaks, which a description may hold. */
-const DESCRIPTION_CONTROL = /[^\P{Cc}\t\n\r]/u;
-/** A lone surrogate is not valid text; a store would refuse it or replace it. */
-const LONE_SURROGATE = /\p{Cs}/u;
-/** RFC 3339 date-time with a zone. The parts are checked again below: Date rolls "02-30" over to March. */
-const DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,9})?(Z|[+-](\d{2}):(\d{2}))$/i;
+// ---------------------------------------------------------------------------------------------------------------
+// Free text
 
-/** Counts code points, like a character count of the store: an emoji is one character, not two. */
-const lengthOf = (text: string): number => [...text].length;
+const ANY_CONTROL = /\p{Cc}/u;
+/** Every control character except tab, line feed and carriage return. */
+const CONTROL_BUT_WHITESPACE = /[^\P{Cc}\t\n\r]/u;
+/** An unpaired surrogate is not text a database accepts. */
+const UNPAIRED_SURROGATE = /\p{Cs}/u;
 
-/** Trimmed, 10 to 200 characters, no control character, no lone surrogate. */
-export function validateQuestion(question: string): string {
-  const trimmed = question.trim();
-  const length = lengthOf(trimmed);
-  if (length < QUESTION_MIN_LENGTH || length > QUESTION_MAX_LENGTH) {
-    throw new DomainError("invalid_question", `question must have ${QUESTION_MIN_LENGTH} to ${QUESTION_MAX_LENGTH} characters`, "question");
-  }
-  if (CONTROL_CHARACTER.test(trimmed) || LONE_SURROGATE.test(trimmed)) {
-    throw new DomainError("invalid_question", "question must be valid text without control characters", "question");
-  }
-  return trimmed;
+interface TextRule {
+  code: DomainErrorCode;
+  field: string;
+  min: number;
+  max: number;
+  banned: RegExp;
+  sizeProblem: string;
+  contentProblem: string;
 }
 
-/** Trimmed, up to 2000 characters; tabs and line breaks are fine, other controls are not. */
-export function validateDescription(description: string | undefined): string {
-  const trimmed = (description ?? "").trim();
-  if (lengthOf(trimmed) > DESCRIPTION_MAX_LENGTH) {
-    throw new DomainError("invalid_description", `description must have at most ${DESCRIPTION_MAX_LENGTH} characters`, "description");
-  }
-  if (DESCRIPTION_CONTROL.test(trimmed) || LONE_SURROGATE.test(trimmed)) {
-    throw new DomainError("invalid_description", "description must be valid text without control characters", "description");
-  }
-  return trimmed;
+const QUESTION_RULE: TextRule = {
+  code: "invalid_question",
+  field: "question",
+  min: QUESTION_MIN_LENGTH,
+  max: QUESTION_MAX_LENGTH,
+  banned: ANY_CONTROL,
+  sizeProblem: `question needs between ${QUESTION_MIN_LENGTH} and ${QUESTION_MAX_LENGTH} characters`,
+  contentProblem: "question has to be plain text without control characters",
+};
+
+const DESCRIPTION_RULE: TextRule = {
+  code: "invalid_description",
+  field: "description",
+  min: 0,
+  max: DESCRIPTION_MAX_LENGTH,
+  banned: CONTROL_BUT_WHITESPACE,
+  sizeProblem: `description can have at most ${DESCRIPTION_MAX_LENGTH} characters`,
+  contentProblem: "description has to be plain text without control characters",
+};
+
+/** Trims the text and counts it by code points, so an emoji is one character as in the database. */
+function cleanText(raw: string, rule: TextRule): string {
+  const text = raw.trim();
+  const size = Array.from(text).length;
+  if (size < rule.min || size > rule.max) throw new DomainError(rule.code, rule.sizeProblem, rule.field);
+  if (rule.banned.test(text) || UNPAIRED_SURROGATE.test(text)) throw new DomainError(rule.code, rule.contentProblem, rule.field);
+  return text;
 }
 
-function daysInMonth(year: number, month: number): number {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+export const validateQuestion = (question: string): string => cleanText(question, QUESTION_RULE);
+
+export const validateDescription = (description: string | undefined): string => cleanText(description ?? "", DESCRIPTION_RULE);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Time
+
+/** An RFC 3339 date-time with a zone; the digits are range-checked separately because Date turns 02-30 into March. */
+const RFC_3339 =
+  /^(?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})T(?<hour>\d{2}):(?<minute>\d{2}):(?<second>\d{2})(?:\.\d{1,9})?(?:Z|[+-](?<offH>\d{2}):(?<offM>\d{2}))$/i;
+
+const isLeapYear = (year: number): boolean => (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+
+function lengthOfMonth(year: number, month: number): number {
+  if (month === 2) return isLeapYear(year) ? 29 : 28;
+  return [4, 6, 9, 11].includes(month) ? 30 : 31;
 }
 
-/** Reads an RFC 3339 date-time with a zone ("2026-12-01T12:00:00Z"); null when it is none or not a real date. */
-export function parseDateTime(text: string): Date | null {
-  const match = DATE_TIME.exec(text);
-  if (!match) return null;
-  const [year, month, day, hour, minute, second] = match.slice(1, 7).map(Number) as [number, number, number, number, number, number];
-  const offsetHours = match[9] === undefined ? 0 : Number(match[9]);
-  const offsetMinutes = match[10] === undefined ? 0 : Number(match[10]);
-  const real =
-    month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month) && hour <= 23 && minute <= 59 && second <= 59 && offsetHours <= 23 && offsetMinutes <= 59;
-  if (!real) return null;
-  const at = new Date(text);
-  return Number.isNaN(at.getTime()) ? null : at;
+/** Reads an RFC 3339 date-time with a zone, such as "2026-12-01T12:00:00Z". Null for anything else or a day that does not exist. */
+export function parseDateTime(input: string): Date | null {
+  const parts = RFC_3339.exec(input)?.groups;
+  if (parts === undefined) return null;
+  const num = (name: string): number => Number(parts[name] ?? 0);
+  const year = num("year");
+  const month = num("month");
+  const inRange =
+    month >= 1 &&
+    month <= 12 &&
+    num("day") >= 1 &&
+    num("day") <= lengthOfMonth(year, month) &&
+    num("hour") < 24 &&
+    num("minute") < 60 &&
+    num("second") < 60 &&
+    num("offH") < 24 &&
+    num("offM") < 60;
+  if (!inRange) return null;
+  const parsed = new Date(input);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-/** Later than now + minLeadMs and at most 366 days ahead. */
-export function validateCloseTime(closeTime: string, now: Date, minLeadMs: number): Date {
-  const at = parseDateTime(closeTime);
-  if (!at) throw new DomainError("invalid_close_time", "closeTime must be an ISO 8601 date-time with a time zone", "closeTime");
-  if (at.getTime() <= now.getTime() + minLeadMs) {
-    throw new DomainError("invalid_close_time", `closeTime must be more than ${Math.ceil(minLeadMs / 60_000)} minutes from now`, "closeTime");
+/** More than minLeadMs after now and at most 366 days after it. */
+export function validateCloseTime(text: string, now: Date, minLeadMs: number): Date {
+  const closesAt = parseDateTime(text);
+  if (closesAt === null) throw new DomainError("invalid_close_time", "closeTime has to be an ISO 8601 date-time that includes a time zone", "closeTime");
+  const ahead = closesAt.getTime() - now.getTime();
+  if (ahead <= minLeadMs) {
+    throw new DomainError("invalid_close_time", `closeTime has to lie more than ${Math.ceil(minLeadMs / 60_000)} minutes ahead`, "closeTime");
   }
-  if (at.getTime() > now.getTime() + MAX_CLOSE_AHEAD_MS) {
-    throw new DomainError("invalid_close_time", "closeTime must be at most 366 days from now", "closeTime");
-  }
-  return at;
+  if (ahead > MAX_CLOSE_AHEAD_MS) throw new DomainError("invalid_close_time", "closeTime cannot be more than 366 days ahead", "closeTime");
+  return closesAt;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Money
 
 /**
- * A YES price from 0.01 to 0.99 with at most two decimals. Exact: cents / 100 is the same double as the parsed JSON
- * literal, so 0.29 passes and 0.295 or 0.29000001 do not.
+ * A YES price between 0.01 and 0.99 with no more than two decimals. The test is exact: cents / 100 gives back the very
+ * double the JSON literal parsed to, so 0.29 passes while 0.295 and 0.29000001 fail.
  */
-export function validateStartingPrice(price: unknown): number {
-  if (typeof price === "number" && Number.isFinite(price)) {
-    const cents = Math.round(price * 100);
-    if (cents / 100 === price && cents >= 1 && cents <= 99) return price;
+export function validateStartingPrice(value: unknown): number {
+  const cents = typeof value === "number" ? Math.round(value * 100) : Number.NaN;
+  if (typeof value === "number" && cents >= 1 && cents <= 99 && cents / 100 === value) return value;
+  throw new DomainError("invalid_starting_price", "startingPrice has to be between 0.01 and 0.99 with at most two decimals", "startingPrice");
+}
+
+/** What NO starts at: 1 - startingPrice, computed in cents so no floating point dust is left. */
+export function noStartingPrice(yesPrice: number): number {
+  const yesCents = Math.round(yesPrice * 100);
+  return (100 - yesCents) / 100;
+}
+
+/** A whole number of credits inside the configured bounds. */
+export function validateFundingAmount(amount: unknown, { fundingMin, fundingMax }: MarketRules): number {
+  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < fundingMin || amount > fundingMax) {
+    throw new DomainError("invalid_funding_amount", `fundingAmount has to be a whole number between ${fundingMin} and ${fundingMax}`, "fundingAmount");
   }
-  throw new DomainError("invalid_starting_price", "startingPrice must be a number from 0.01 to 0.99 with at most two decimals", "startingPrice");
+  return amount;
 }
 
-/** NO's starting price, 1 - startingPrice, without the floating point remainder. */
-export function noStartingPrice(startingPrice: number): number {
-  return (100 - Math.round(startingPrice * 100)) / 100;
+// ---------------------------------------------------------------------------------------------------------------
+// Enumerations
+
+const memberOf = <T extends string>(allowed: readonly T[], value: unknown): value is T => allowed.some((candidate) => candidate === value);
+
+export const isOutcome = (value: unknown): value is Outcome => memberOf(OUTCOMES, value);
+
+export const isMarketStatus = (value: unknown): value is MarketStatus => memberOf(MARKET_STATUSES, value);
+
+export function parseOutcome(candidate: unknown): Outcome {
+  if (isOutcome(candidate)) return candidate;
+  throw new DomainError("invalid_outcome", `outcome has to be ${OUTCOMES.join(" or ")}`, "outcome");
 }
 
-/** Whole credits within the configured bounds. */
-export function validateFundingAmount(amount: unknown, rules: MarketRules): number {
-  if (typeof amount === "number" && Number.isSafeInteger(amount) && amount >= rules.fundingMin && amount <= rules.fundingMax) return amount;
-  throw new DomainError("invalid_funding_amount", `fundingAmount must be an integer from ${rules.fundingMin} to ${rules.fundingMax}`, "fundingAmount");
-}
+// ---------------------------------------------------------------------------------------------------------------
+// Creating
 
-export function isMarketStatus(value: unknown): value is MarketStatus {
-  return typeof value === "string" && (MARKET_STATUSES as readonly string[]).includes(value);
-}
+export type NewMarketInput = {
+  id: string; tenantId: string; createdBy: string; now: Date;
+  question: string; description?: string | undefined; closeTime: string;
+  startingPrice: number; fundingAmount: number;
+};
 
-export interface NewMarketInput {
-  id: string;
-  tenantId: string;
-  question: string;
-  description?: string | undefined;
-  closeTime: string;
-  startingPrice: number;
-  fundingAmount: number;
-  createdBy: string;
-  now: Date;
-}
-
-/** A draft at version 1. Every field is validated; the first violation is thrown. */
-export function newMarket(input: NewMarketInput, rules: MarketRules): Market {
+/** Checks the fields the creator chose, in the order of the request body, so the first problem found is the one reported. */
+function checkTerms(raw: NewMarketInput, rules: MarketRules): Terms {
   return {
-    id: input.id,
-    tenantId: input.tenantId,
-    question: validateQuestion(input.question),
-    description: validateDescription(input.description),
-    closeTime: validateCloseTime(input.closeTime, input.now, rules.minLeadMs),
-    startingPrice: validateStartingPrice(input.startingPrice),
-    fundingAmount: validateFundingAmount(input.fundingAmount, rules),
-    status: "draft",
-    outcome: null,
-    version: 1,
-    createdBy: input.createdBy,
-    createdAt: input.now,
-    updatedAt: input.now,
-    openedAt: null,
-    closedAt: null,
-    closedBy: null,
-    resolvedAt: null,
-    resolvedBy: null,
+    question: validateQuestion(raw.question),
+    description: validateDescription(raw.description),
+    closeTime: validateCloseTime(raw.closeTime, raw.now, rules.minLeadMs),
+    startingPrice: validateStartingPrice(raw.startingPrice),
+    fundingAmount: validateFundingAmount(raw.fundingAmount, rules),
   };
+}
+
+/** Where every market begins: a draft that has not been opened, closed or resolved. */
+const BEGINNING: Progress = {
+  status: "draft", outcome: null, version: 1,
+  openedAt: null, closedAt: null, closedBy: null, resolvedAt: null, resolvedBy: null,
+};
+
+/** A draft at version 1, or the first rule the input breaks. */
+export function newMarket(input: NewMarketInput, rules: MarketRules): Market {
+  const { id, tenantId, createdBy, now } = input;
+  return { ...checkTerms(input, rules), ...BEGINNING, id, tenantId, createdBy, createdAt: now, updatedAt: now };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Moving a market through its life (DM-19)
+//
+// draft -> opening -> open -> closed -> resolved, plus opening -> draft when the funding did not go through. Any other
+// move is refused with invalid_transition, which the web layer reports as a 409.
+
+const MOVES: ReadonlyArray<readonly [from: MarketStatus, to: MarketStatus]> = [
+  ["draft", "opening"],
+  ["opening", "open"],
+  ["opening", "draft"],
+  ["open", "closed"],
+  ["closed", "resolved"],
+];
+
+export const canTransition = (from: MarketStatus, to: MarketStatus): boolean => MOVES.some(([source, target]) => source === from && target === to);
+
+/** The one place a status changes: checks the move, then bumps the version and the update time. */
+function advance(market: Market, to: MarketStatus, now: Date, patch: Partial<Progress> = {}): Market {
+  if (!canTransition(market.status, to)) {
+    throw new DomainError("invalid_transition", `A ${market.status} market cannot become ${to}`, "status");
+  }
+  return { ...market, ...patch, status: to, version: market.version + 1, updatedAt: now };
+}
+
+/** draft -> opening, just before trading is asked for the credits. */
+export const beginOpening = (market: Market, now: Date): Market => advance(market, "opening", now);
+
+/** opening -> open once the credits were taken. */
+export const completeOpening = (market: Market, now: Date): Market => advance(market, "open", now, { openedAt: now });
+
+/** opening -> draft when nothing was taken; the creator may open again. */
+export const revertOpening = (market: Market, now: Date): Market => advance(market, "draft", now);
+
+/** open -> closed. */
+export const closeMarket = (market: Market, closedBy: string, now: Date): Market => advance(market, "closed", now, { closedAt: now, closedBy });
+
+/** closed -> resolved. The outcome is checked before the move, so a bad one is reported first. */
+export function resolveMarket(market: Market, proposed: Outcome, resolvedBy: string, now: Date): Market {
+  const outcome = parseOutcome(proposed);
+  return advance(market, "resolved", now, { outcome, resolvedAt: now, resolvedBy });
 }

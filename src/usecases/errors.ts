@@ -1,94 +1,136 @@
 import { DomainError } from "../domain/errors.js";
+import type { DomainErrorCode } from "../domain/errors.js";
 
-// Errors of the use cases, free of HTTP: src/web alone turns them into status codes (validation 400, forbidden 403,
-// not_found 404, unavailable 503 with Retry-After).
-export type UseCaseErrorKind = "validation" | "forbidden" | "not_found" | "unavailable";
+// What a use case can fail with. Nothing here knows about HTTP: src/web alone maps a kind to a status (validation 400,
+// forbidden 403, not_found 404, conflict 409, bad_gateway 502, unavailable 503 with Retry-After).
+export type UseCaseErrorKind = "validation" | "forbidden" | "not_found" | "conflict" | "bad_gateway" | "unavailable";
 
-/** A field of a rejected request and what is wrong with it. */
+/** One rejected request field and the reason. */
 export interface FieldError {
   field: string;
   message: string;
 }
 
+/** What the base error needs to know besides its message. */
+type Descriptor = { kind: UseCaseErrorKind; code: string; fields?: readonly FieldError[]; cause?: unknown };
+
 export class UseCaseError extends Error {
-  constructor(
-    readonly kind: UseCaseErrorKind,
-    /** Stable machine-readable code, for example "tenant_not_ready". */
-    readonly code: string,
-    message: string,
-    readonly fields: readonly FieldError[] = [],
-    options?: ErrorOptions,
-  ) {
-    super(message, options);
+  readonly kind: UseCaseErrorKind;
+  /** Stable machine-readable code, e.g. "tenant_not_ready". */
+  readonly code: string;
+  readonly fields: readonly FieldError[];
+
+  constructor(descriptor: Descriptor, message: string) {
+    super(message, descriptor.cause === undefined ? undefined : { cause: descriptor.cause });
     this.name = new.target.name;
+    this.kind = descriptor.kind;
+    this.code = descriptor.code;
+    this.fields = descriptor.fields ?? [];
   }
 
-  /** Members the problem details carry besides the standard ones (RFC 9457 extension members); none by default. */
+  /** Extra members for the problem details (RFC 9457 extensions); a plain error has none. */
   get extensions(): Readonly<Record<string, unknown>> {
     return {};
   }
 }
 
+/** The request body or query broke a rule; `fields` says which. */
 export class ValidationFailed extends UseCaseError {
-  constructor(fields: readonly FieldError[], message = "The request is invalid") {
-    super("validation", "validation_failed", message, fields);
+  constructor(fields: readonly FieldError[], message = "Some fields of the request are not acceptable") {
+    super({ kind: "validation", code: "validation_failed", fields }, message);
   }
 }
 
-/** The caller's role does not allow the action. */
+/** The role of the caller does not permit this. */
 export class Forbidden extends UseCaseError {
   constructor(message: string) {
-    super("forbidden", "forbidden", message);
+    super({ kind: "forbidden", code: "forbidden" }, message);
   }
 }
 
-/** No such market in the caller's tenant; also the answer for a market a trader may not see yet. */
+/** There is no such market for this tenant. A trader gets the same answer for a market that is not visible yet. */
 export class NotFound extends UseCaseError {
-  constructor(message = "No such market") {
-    super("not_found", "not_found", message);
+  constructor(message = "There is no such market") {
+    super({ kind: "not_found", code: "not_found" }, message);
   }
 }
 
-/** Worth retrying after `retryAfterSeconds` (HTTP 503 with Retry-After). */
+/** The request is well formed but clashes with the current state of the market. */
+export class Conflict extends UseCaseError {
+  constructor(code: string, message: string) {
+    super({ kind: "conflict", code }, message);
+  }
+}
+
+/** A conflict with the code invalid_state. */
+export const invalidState = (message: string): Conflict => new Conflict("invalid_state", message);
+
+/** The creator cannot pay the funding; the market went back to draft. */
+export class InsufficientCredits extends UseCaseError {
+  constructor(message = "The creator has too few credits to fund this market, so it went back to draft") {
+    super({ kind: "conflict", code: "insufficient_credits" }, message);
+  }
+}
+
+/** Trading turned the funding request down for a reason other than credits; nothing was taken and the market is a draft again. */
+export class FundingRejected extends UseCaseError {
+  readonly upstreamStatus: number;
+
+  constructor(upstreamStatus: number, message = "Trading refused the funding request, so the market went back to draft") {
+    super({ kind: "bad_gateway", code: "funding_rejected" }, message);
+    this.upstreamStatus = upstreamStatus;
+  }
+}
+
+/** A failure that is worth retrying after a while (503 with Retry-After). */
 export class Unavailable extends UseCaseError {
-  constructor(
-    code: string,
-    message: string,
-    readonly retryAfterSeconds: number,
-  ) {
-    super("unavailable", code, message);
+  readonly retryAfterSeconds: number;
+
+  constructor(code: string, message: string, retryAfterSeconds: number) {
+    super({ kind: "unavailable", code }, message);
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
-/** Seconds a client waits when its tenant's schema does not exist yet. */
+/** Trading could not be reached and nothing was sent; the market is a draft again. */
+export class TradingUnavailable extends Unavailable {
+  constructor(retryAfterSeconds: number) {
+    super("trading_unavailable", "Trading cannot be reached and the funding was not sent, so the market went back to draft", retryAfterSeconds);
+  }
+}
+
+/** How long a client waits while the tenant's schema is still being created. */
 export const TENANT_NOT_READY_RETRY_AFTER_SECONDS = 5;
 
-/** The tenant has not been registered in this service yet, so it has no schema. */
+/** The tenant has no schema in this service yet. */
 export class TenantNotReady extends Unavailable {
   constructor(retryAfterSeconds = TENANT_NOT_READY_RETRY_AFTER_SECONDS) {
-    super("tenant_not_ready", "The tenant is being set up in this service; try again shortly", retryAfterSeconds);
+    super("tenant_not_ready", "This tenant is still being set up here; please try again in a moment", retryAfterSeconds);
   }
 }
 
-/** Turns a rule violation of the domain into the error a caller can act on. */
-export function fromDomainError(error: DomainError): UseCaseError {
-  switch (error.code) {
-    case "invalid_question":
-    case "invalid_description":
-    case "invalid_close_time":
-    case "invalid_starting_price":
-    case "invalid_funding_amount":
-    case "invalid_tenant_id":
-      return new ValidationFailed([{ field: error.field ?? "request", message: error.message }]);
-  }
-}
+// Every domain code has an entry, so a new code cannot be added without deciding what callers see for it.
+const validation = (error: DomainError): UseCaseError => new ValidationFailed([{ field: error.field ?? "request", message: error.message }]);
 
-/** Runs domain code and reports its rule violations as use-case errors. */
-export function guardDomain<T>(fn: () => T): T {
+const TRANSLATIONS: Record<DomainErrorCode, (error: DomainError) => UseCaseError> = {
+  invalid_question: validation,
+  invalid_description: validation,
+  invalid_close_time: validation,
+  invalid_starting_price: validation,
+  invalid_funding_amount: validation,
+  invalid_outcome: validation,
+  invalid_tenant_id: validation,
+  invalid_transition: (error) => invalidState(error.message),
+};
+
+/** The error a caller can act on for a violated domain rule. */
+export const fromDomainError = (error: DomainError): UseCaseError => TRANSLATIONS[error.code](error);
+
+/** Runs domain code; a rule it breaks comes out as a use-case error, anything else passes through. */
+export function guardDomain<T>(run: () => T): T {
   try {
-    return fn();
-  } catch (error) {
-    if (error instanceof DomainError) throw fromDomainError(error);
-    throw error;
+    return run();
+  } catch (caught) {
+    throw caught instanceof DomainError ? fromDomainError(caught) : caught;
   }
 }

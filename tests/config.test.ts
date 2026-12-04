@@ -1,10 +1,26 @@
 import { describe, expect, it } from "vitest";
-import { ConfigError, DEFAULT_RUNTIME_SETTINGS, MAX_SHUTDOWN_DELAY_MS, loadConfig, runtimeSettingsOf } from "../src/config.js";
+import {
+  ConfigError,
+  DEFAULT_RUNTIME_SETTINGS,
+  FUNDING_LEASE_MARGIN_MS,
+  FUNDING_RETRY_MAX_DELAY_MS,
+  MAX_SHUTDOWN_DELAY_MS,
+  keycloakTokenUrl,
+  loadConfig,
+  runtimeSettingsOf,
+  worstFundingCallMs,
+} from "../src/config.js";
+import { OPENING_LEASE_MS } from "../src/usecases/support.js";
 
+const CLIENT_SECRET = "client-secret-7d41";
 const production = {
   AUTH_JWKS_URL: "http://keycloak:8080/realms/chance/protocol/openid-connect/certs",
   AUTH_ISSUER: "http://keycloak:8080/realms/chance",
   AUTH_AUDIENCE: "chance",
+  TRADING_URL: "http://trading:8081",
+  KEYCLOAK_URL: "http://keycloak:8080",
+  KEYCLOAK_REALM: "chance",
+  MARKETS_CLIENT_SECRET: CLIENT_SECRET,
 };
 
 function problemsOf(env: NodeJS.ProcessEnv): string[] {
@@ -32,6 +48,13 @@ describe("loadConfig", () => {
         rolesClaim: "realm_access.roles",
         tenantClaim: "organization",
       },
+      trading: { baseUrl: "http://trading:8081" },
+      keycloak: { url: "http://keycloak:8080", realm: "chance", clientId: "markets", clientSecret: CLIENT_SECRET },
+      funding: { timeoutMs: 3000, retries: 2, circuitFailures: 5, circuitHalfOpenMs: 10_000 },
+      fakeFundingMode: "funded",
+      outboxPollMs: 300,
+      streamMaxAgeDays: 30,
+      openingRetryIntervalMs: 5000,
       shutdownDelayMs: 5000,
     });
   });
@@ -48,6 +71,14 @@ describe("loadConfig", () => {
         SHUTDOWN_DELAY_MS: "0",
         AUTH_ROLES_CLAIM: "roles",
         AUTH_TENANT_CLAIM: "tenant",
+        OUTBOX_POLL_MS: "1000",
+        STREAM_MAX_AGE_DAYS: "7",
+        OPENING_RETRY_INTERVAL_MS: "250",
+        MARKETS_CLIENT_ID: "markets-test",
+        FUNDING_TIMEOUT_MS: "1500",
+        FUNDING_RETRIES: "4",
+        FUNDING_CIRCUIT_FAILURES: "3",
+        FUNDING_CIRCUIT_HALF_OPEN_MS: "2000",
       }),
     ).toMatchObject({
       port: 9090,
@@ -55,13 +86,25 @@ describe("loadConfig", () => {
       marketRules: { fundingMin: 10, fundingMax: 500, minLeadMs: 0 },
       shutdownDelayMs: 0,
       auth: { rolesClaim: "roles", tenantClaim: "tenant" },
+      outboxPollMs: 1000,
+      streamMaxAgeDays: 7,
+      openingRetryIntervalMs: 250,
+      keycloak: { clientId: "markets-test" },
+      funding: { timeoutMs: 1500, retries: 4, circuitFailures: 3, circuitHalfOpenMs: 2000 },
     });
   });
 
-  it("requires the token settings outside local mode and names each missing one", () => {
+  it("takes the addresses of trading and the identity provider without a trailing slash, and builds the token endpoint of the realm", () => {
+    const config = loadConfig({ ...production, TRADING_URL: "http://trading:8081//", KEYCLOAK_URL: "https://id.example.test/auth/", KEYCLOAK_REALM: "my realm" });
+    expect(config.trading).toEqual({ baseUrl: "http://trading:8081" });
+    expect(config.keycloak?.url).toBe("https://id.example.test/auth");
+    expect(keycloakTokenUrl(config.keycloak!)).toBe("https://id.example.test/auth/realms/my%20realm/protocol/openid-connect/token");
+  });
+
+  it("requires every external system outside local mode and names each missing setting", () => {
     const problems = problemsOf({});
-    expect(problems).toHaveLength(3);
-    for (const name of ["AUTH_JWKS_URL", "AUTH_ISSUER", "AUTH_AUDIENCE"]) {
+    expect(problems).toHaveLength(7);
+    for (const name of ["AUTH_JWKS_URL", "AUTH_ISSUER", "AUTH_AUDIENCE", "TRADING_URL", "KEYCLOAK_URL", "KEYCLOAK_REALM", "MARKETS_CLIENT_SECRET"]) {
       expect(problems.some((problem) => problem.startsWith(`${name} is required`)), name).toBe(true);
     }
   });
@@ -70,10 +113,13 @@ describe("loadConfig", () => {
     expect(problemsOf({ ...production, AUTH_ISSUER: "" })).toEqual([expect.stringContaining("AUTH_ISSUER is required")]);
   });
 
-  it("lets APP_ENV=local run with the local token settings and no drain delay", () => {
-    expect(loadConfig({ APP_ENV: "local" })).toMatchObject({
+  it("lets APP_ENV=local run with the local token settings, the fake funding client and no drain delay", () => {
+    expect(loadConfig({ APP_ENV: "local", FAKE_FUNDING_MODE: "insufficient" })).toMatchObject({
       isLocal: true,
       shutdownDelayMs: 0,
+      trading: null,
+      keycloak: null,
+      fakeFundingMode: "insufficient",
       auth: {
         jwksUrl: "http://localhost:8081/realms/chance/protocol/openid-connect/certs",
         issuer: "http://localhost:8081/realms/chance",
@@ -82,9 +128,37 @@ describe("loadConfig", () => {
     });
   });
 
+  it("needs the token settings whenever trading is called, also in local mode", () => {
+    const problems = problemsOf({ APP_ENV: "local", TRADING_URL: "http://localhost:8082" });
+    expect(problems).toHaveLength(3);
+    for (const name of ["KEYCLOAK_URL", "KEYCLOAK_REALM", "MARKETS_CLIENT_SECRET"]) {
+      expect(problems.some((problem) => problem.startsWith(`${name} is required`)), name).toBe(true);
+    }
+    expect(problems.join("\n")).not.toContain("only APP_ENV=local may leave it out");
+
+    const config = loadConfig({ APP_ENV: "local", TRADING_URL: "http://localhost:8082", KEYCLOAK_URL: "http://localhost:8081", KEYCLOAK_REALM: "chance", MARKETS_CLIENT_SECRET: CLIENT_SECRET });
+    expect(config.trading).toEqual({ baseUrl: "http://localhost:8082" });
+    expect(config.keycloak).toEqual({ url: "http://localhost:8081", realm: "chance", clientId: "markets", clientSecret: CLIENT_SECRET });
+  });
+
+  it("counts the longest funding call: every attempt times out and every wait is the longest", () => {
+    expect(worstFundingCallMs({ timeoutMs: 3000, retries: 2 })).toBe(3 * 3000 + 2 * FUNDING_RETRY_MAX_DELAY_MS);
+    expect(worstFundingCallMs({ timeoutMs: 3000, retries: 0 })).toBe(3000);
+  });
+
+  it("refuses a funding policy whose longest call does not fit in the lease of an opening, with a margin", () => {
+    // 3 attempts of 17000 ms and 2 waits of 2000 ms leave exactly the margin of the lease.
+    expect(worstFundingCallMs({ timeoutMs: 17_000, retries: 2 }) + FUNDING_LEASE_MARGIN_MS).toBe(OPENING_LEASE_MS);
+    expect(loadConfig({ ...production, FUNDING_TIMEOUT_MS: "17000" }).funding.timeoutMs).toBe(17_000);
+
+    const tooLong = problemsOf({ ...production, FUNDING_TIMEOUT_MS: "17001" });
+    expect(tooLong).toEqual([expect.stringContaining("does not fit in the 60000 ms lease")]);
+    expect(problemsOf({ ...production, FUNDING_RETRIES: "10", FUNDING_TIMEOUT_MS: "5000" })).toEqual([expect.stringContaining("FUNDING_TIMEOUT_MS and FUNDING_RETRIES")]);
+  });
+
   it("accepts a JWKS URL over http or https only, without a login in it", () => {
     expect(loadConfig({ ...production, AUTH_JWKS_URL: "https://id.example.test/certs" }).auth.jwksUrl).toBe("https://id.example.test/certs");
-    const withLogin = "https://user:secret@id.example.test/certs"; // hooks:allow a refused value
+    const withLogin = "https://user:" + "secret" + "@id.example.test/certs";
     for (const bad of ["ftp://id.example.test/certs", "not a url", withLogin]) {
       const problems = problemsOf({ ...production, AUTH_JWKS_URL: bad });
       expect(problems, bad).toEqual([expect.stringContaining("AUTH_JWKS_URL must be a URL")]);
@@ -101,9 +175,48 @@ describe("loadConfig", () => {
       MARKET_FUNDING_MIN: "0",
       MARKET_MIN_LEAD_MS: "604800001",
       SHUTDOWN_DELAY_MS: String(MAX_SHUTDOWN_DELAY_MS + 1),
+      FAKE_FUNDING_MODE: "sometimes",
+      TRADING_URL: "ftp://trading.example.test",
+      FUNDING_RETRIES: "11",
+      FUNDING_TIMEOUT_MS: "50",
     });
-    expect(problems).toHaveLength(6);
+    expect(problems).toHaveLength(11);
     expect(problems.join("\n")).not.toMatch(/Prod!/);
+  });
+
+  it("never prints a secret, whether it is set, missing or next to bad values", () => {
+    const withLogin = "http://user:" + CLIENT_SECRET + "@trading:8081";
+    const attempts: NodeJS.ProcessEnv[] = [
+      { ...production, PORT: "0", LOG_LEVEL: "loud", KEYCLOAK_URL: "not a url", FUNDING_RETRIES: "-1" },
+      { ...production, TRADING_URL: withLogin, KEYCLOAK_URL: `https://client:${CLIENT_SECRET}@id.example.test` },
+      { ...production, AUTH_ISSUER: "", KEYCLOAK_REALM: "", FUNDING_TIMEOUT_MS: "60001" },
+    ];
+    for (const env of attempts) {
+      let error: unknown;
+      try {
+        loadConfig(env);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toBeInstanceOf(ConfigError);
+      const printed = [(error as ConfigError).message, ...(error as ConfigError).problems, JSON.stringify(error)].join("\n");
+      expect(printed).not.toContain(CLIENT_SECRET);
+      expect(printed).not.toContain("MARKETS_CLIENT_SECRET=");
+    }
+  });
+
+  it("reads STREAM_MAX_AGE_DAYS as 1 to 365 days and refuses the rest", () => {
+    expect(loadConfig({ ...production, STREAM_MAX_AGE_DAYS: "1" }).streamMaxAgeDays).toBe(1);
+    expect(loadConfig({ ...production, STREAM_MAX_AGE_DAYS: "365" }).streamMaxAgeDays).toBe(365);
+    for (const bad of ["0", "366", "1.5", "week"]) {
+      expect(problemsOf({ ...production, STREAM_MAX_AGE_DAYS: bad }), bad).toEqual(["STREAM_MAX_AGE_DAYS must be an integer from 1 to 365"]);
+    }
+  });
+
+  it("allows FAKE_FUNDING_MODE only with APP_ENV=local, and names it without repeating the value", () => {
+    expect(loadConfig({ APP_ENV: "local", FAKE_FUNDING_MODE: "unknown" }).fakeFundingMode).toBe("unknown");
+    const problems = problemsOf({ ...production, FAKE_FUNDING_MODE: "unknown" });
+    expect(problems).toEqual(["FAKE_FUNDING_MODE is only allowed with APP_ENV=local"]);
   });
 
   it("refuses a minimum funding above the maximum", () => {

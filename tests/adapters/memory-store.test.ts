@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { MemoryStore } from "../../src/adapters/memory/memory-store.js";
-import { newMarket } from "../../src/domain/market.js";
+import type { CloudEvent } from "../../src/domain/events.js";
+import { beginOpening, newMarket } from "../../src/domain/market.js";
 import type { Market, MarketStatus } from "../../src/domain/market.js";
-import type { TenantStore } from "../../src/usecases/ports.js";
+import type { OutboxMessage, TenantStore } from "../../src/usecases/ports.js";
 import { RecordingLogger, TENANT_A, TENANT_B } from "../support/fakes.js";
 
 const NOW = new Date("2026-11-01T10:00:00.000Z");
@@ -126,6 +127,35 @@ describe("MemoryStore, markets", () => {
   });
 });
 
+describe("MemoryStore, conditional update", () => {
+  it("stores the market only while it still has the expected status and version", async () => {
+    const store = new MemoryStore();
+    const tenant = await tenantOf(store);
+    const draft = market(1);
+    await tenant.repositories.markets.insert(draft);
+    const opening = beginOpening(draft, at(5));
+
+    expect(await tenant.repositories.markets.update(opening, { status: "draft", version: 2 })).toBe(false);
+    expect(await tenant.repositories.markets.update(opening, { status: "open", version: 1 })).toBe(false);
+    expect((await tenant.repositories.markets.findById(draft.id))?.status).toBe("draft");
+
+    expect(await tenant.repositories.markets.update(opening, { status: "draft", version: 1 })).toBe(true);
+    expect(await tenant.repositories.markets.findById(draft.id)).toEqual(opening);
+    // The same update again no longer matches: the stored market has moved on.
+    expect(await tenant.repositories.markets.update(opening, { status: "draft", version: 1 })).toBe(false);
+  });
+
+  it("does not touch a market of another tenant", async () => {
+    const store = new MemoryStore();
+    const tenantA = await tenantOf(store, TENANT_A);
+    const tenantB = await tenantOf(store, TENANT_B);
+    const draft = market(1);
+    await tenantA.repositories.markets.insert(draft);
+    expect(await tenantB.repositories.markets.update(beginOpening(draft, at(1)), { status: "draft", version: 1 })).toBe(false);
+    expect((await tenantA.repositories.markets.findById(draft.id))?.status).toBe("draft");
+  });
+});
+
 describe("MemoryStore, transactions", () => {
   it("commits what the callback wrote, and leaves nothing behind when it fails", async () => {
     const store = new MemoryStore();
@@ -219,5 +249,131 @@ describe("MemoryStore, inbox", () => {
 
     expect(await store.repositories.inbox.purge(at(25))).toBe(2);
     expect(store.snapshot().inbox.map((row) => `${row.consumer}/${row.eventId}`)).toEqual(["tenant-created/e2"]);
+  });
+});
+
+const message = (id: string, seconds: number): OutboxMessage => ({
+  id,
+  aggregateId: "m-1",
+  subject: "chance.markets.MarketOpened.t",
+  type: "si.chance.markets.MarketOpened.v1",
+  payload: { id } as CloudEvent<unknown>,
+  createdAt: at(seconds),
+});
+
+describe("MemoryStore, outbox", () => {
+  it("hands out unpublished rows oldest first, up to the limit, as copies", async () => {
+    const store = new MemoryStore();
+    const { outbox } = store.repositories;
+    await outbox.add(message("late", 30));
+    await outbox.add(message("early", 10));
+    await outbox.add(message("middle", 20));
+
+    const batch = await outbox.claimBatch(2);
+    expect(batch.map((row) => row.id)).toEqual(["early", "middle"]);
+    expect(batch[0]).toMatchObject({ publishedAt: null, attempts: 0, lastError: null });
+    batch[0]!.attempts = 99;
+    expect((await outbox.claimBatch(1))[0]?.attempts).toBe(0);
+  });
+
+  it("leaves a published row out of the next claim and counts failures", async () => {
+    const store = new MemoryStore();
+    const { outbox } = store.repositories;
+    await outbox.add(message("a", 1));
+    await outbox.add(message("b", 2));
+    await outbox.markPublished("a", at(5));
+    await outbox.markFailed("b", "broker down");
+    await outbox.markFailed("b", "broker down again");
+    await outbox.markPublished("unknown", at(5));
+    await outbox.markFailed("unknown", "x");
+
+    const rows = await outbox.claimBatch(10);
+    expect(rows).toEqual([expect.objectContaining({ id: "b", attempts: 2, lastError: "broker down again" })]);
+  });
+
+  it("purges published rows older than the cut-off and never an unpublished one", async () => {
+    const store = new MemoryStore();
+    const { outbox } = store.repositories;
+    for (const [id, seconds] of [["old", 1], ["new", 2], ["unsent", 3]] as const) await outbox.add(message(id, seconds));
+    await outbox.markPublished("old", at(10));
+    await outbox.markPublished("new", at(100));
+
+    expect(await outbox.purgePublished(at(50))).toBe(1);
+    expect(store.snapshot().outbox.map((row) => row.id)).toEqual(["new", "unsent"]);
+  });
+
+  it("writes in a transaction together with the market, or not at all", async () => {
+    const store = new MemoryStore();
+    const tenant = await tenantOf(store);
+    await expect(
+      tenant.transaction(async (repositories) => {
+        await repositories.markets.insert(market(1));
+        await repositories.outbox.add(message("lost", 1));
+        throw new Error("rollback");
+      }),
+    ).rejects.toThrow("rollback");
+    expect(store.snapshot()).toMatchObject({ markets: [], outbox: [] });
+  });
+});
+
+describe("MemoryStore, pending openings", () => {
+  const row = (marketId: string, overrides: Partial<{ now: Date; leaseUntil: Date }> = {}) => ({
+    tenantId: TENANT_A,
+    marketId,
+    correlationId: "corr",
+    causationId: "req",
+    now: at(0),
+    leaseUntil: at(60),
+    ...overrides,
+  });
+
+  it("adds a row due now and leased, once per market, for a registered tenant only", async () => {
+    const store = new MemoryStore();
+    const { pendingOpenings } = store.repositories;
+    await expect(pendingOpenings.add(row("m-1"))).rejects.toThrow(/not registered/);
+    await store.repositories.tenants.provision(TENANT_A, NOW);
+    await pendingOpenings.add(row("m-1"));
+    await expect(pendingOpenings.add(row("m-1"))).rejects.toThrow(/pending opening already/);
+
+    expect(store.snapshot().pendingOpenings).toEqual([
+      { tenantId: TENANT_A, marketId: "m-1", correlationId: "corr", causationId: "req", attempts: 0, nextAttemptAt: at(0), leaseUntil: at(60), lastError: null, createdAt: at(0) },
+    ]);
+  });
+
+  it("reschedules a row with one more attempt, its lease cleared and the error kept; an unknown row is ignored", async () => {
+    const store = new MemoryStore();
+    await store.repositories.tenants.provision(TENANT_A, NOW);
+    await store.repositories.pendingOpenings.add(row("m-1"));
+    await store.repositories.pendingOpenings.reschedule(TENANT_A, "m-1", at(30), "timeout");
+    await store.repositories.pendingOpenings.reschedule(TENANT_A, "unknown", at(30), "timeout");
+
+    expect(store.snapshot().pendingOpenings).toEqual([expect.objectContaining({ attempts: 1, nextAttemptAt: at(30), leaseUntil: null, lastError: "timeout" })]);
+  });
+
+  it("claims due rows that nobody holds, earliest due first, leases them and leaves the rest", async () => {
+    const store = new MemoryStore();
+    await store.repositories.tenants.provision(TENANT_A, NOW);
+    const { pendingOpenings } = store.repositories;
+    await pendingOpenings.add(row("held", { now: at(0), leaseUntil: at(100) }));
+    await pendingOpenings.add(row("later", { now: at(20), leaseUntil: at(20) }));
+    await pendingOpenings.add(row("first", { now: at(5), leaseUntil: at(5) }));
+    await pendingOpenings.add(row("second", { now: at(6), leaseUntil: at(6) }));
+
+    const claimed = await pendingOpenings.claim(2, at(160), at(10));
+    expect(claimed.map((claim) => claim.marketId)).toEqual(["first", "second"]);
+    expect(claimed.every((claim) => claim.leaseUntil?.getTime() === at(160).getTime())).toBe(true);
+    // Leased now, so a second claim at the same time finds nothing; "later" is not due yet.
+    expect(await pendingOpenings.claim(5, at(160), at(10))).toEqual([]);
+    // After the lease of "held" ends it comes back, and so does "later" once it is due.
+    expect((await pendingOpenings.claim(5, at(300), at(110))).map((claim) => claim.marketId).sort()).toEqual(["held", "later"]);
+  });
+
+  it("removes a row, and an absent row is no error", async () => {
+    const store = new MemoryStore();
+    await store.repositories.tenants.provision(TENANT_A, NOW);
+    await store.repositories.pendingOpenings.add(row("m-1"));
+    await store.repositories.pendingOpenings.remove(TENANT_A, "m-1");
+    await store.repositories.pendingOpenings.remove(TENANT_A, "m-1");
+    expect(store.snapshot().pendingOpenings).toEqual([]);
   });
 });

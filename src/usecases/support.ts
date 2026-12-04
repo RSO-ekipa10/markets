@@ -1,77 +1,129 @@
+import { eventSubject } from "../domain/events.js";
+import type { CloudEvent, EventContext, EventName } from "../domain/events.js";
 import { MARKET_STATUSES, TRADER_VISIBLE_STATUSES } from "../domain/market.js";
 import type { MarketStatus } from "../domain/market.js";
-import { Forbidden, ValidationFailed } from "./errors.js";
-import type { MarketRole } from "./ports.js";
+import { Forbidden, TenantNotReady, ValidationFailed } from "./errors.js";
+import type { Caller, IdGenerator, MarketRole, OutboxMessage, Store, TenantStore } from "./ports.js";
+
+// ---------------------------------------------------------------------------------------------------------------
+// Names shared by the use cases and the workers
 
 export const DEFAULT_PAGE_SIZE = 20;
 export const MAX_PAGE_SIZE = 100;
 
-/** The inbox consumer name of the TenantCreated handler. */
+/** Inbox name under which the TenantCreated handler records its events. */
 export const TENANT_CREATED_CONSUMER = "tenant-created";
 
-/** Whether a role may see a market in this status: traders see open, closed and resolved markets only. */
-export function canSee(role: MarketRole, status: MarketStatus): boolean {
-  return role === "tenant-admin" || TRADER_VISIBLE_STATUSES.includes(status);
+// Opening saga (DM-19): a worker claims PENDING_OPENING_BATCH rows per tick and leases them for OPENING_LEASE_MS; the
+// request that starts an opening leases its own row for just as long.
+export const OPENING_LEASE_MS = 60_000;
+export const PENDING_OPENING_BATCH = 5;
+/** The longest pause between two funding calls whose outcome stayed unknown. */
+export const OPENING_MAX_RETRY_DELAY_MS = 300_000;
+
+/**
+ * Pause before the next funding call of a market whose last outcome is unknown. `attempts` counts the unknown outcomes
+ * so far, this one included: 2 s, 4 s, 8 s, ... capped at 300 s. It never gives up, since the idempotency key makes
+ * a repeat harmless and the credits may already be gone.
+ */
+export function openingRetryDelayMs(attempts: number): number {
+  const doublings = Math.min(Math.max(attempts, 1), 30);
+  return Math.min(1000 * 2 ** doublings, OPENING_MAX_RETRY_DELAY_MS);
+}
+
+/** A market is funded under its own id, for the request as for every retry. */
+export const fundingIdempotencyKey = (marketId: string): string => marketId;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Events and the outbox
+
+/** The context of the next event of a request: a fresh event id plus the ids that tie it to the request. */
+export function eventContext(source: { ids: IdGenerator }, via: Pick<Caller, "correlationId" | "causationId">, at: Date): EventContext {
+  const { correlationId, causationId } = via;
+  return { eventId: source.ids.newId(), now: at, correlationId, causationId };
+}
+
+/** The outbox row of an event: stored under the event's own id so a broker can drop duplicates. */
+export function outboxMessage(name: EventName, event: CloudEvent<unknown>, aggregateId: string, at: Date): OutboxMessage {
+  const { id, type } = event;
+  return { id, type, aggregateId, payload: event, createdAt: at, subject: eventSubject(name, event.tenantid) };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Who may do and see what
+
+/** Admins see every market; traders only those that are open, closed or resolved. */
+export function canSee(role: MarketRole, marketStatus: MarketStatus): boolean {
+  return role === "tenant-admin" ? true : TRADER_VISIBLE_STATUSES.includes(marketStatus);
 }
 
 /**
- * The statuses a list returns: the requested one, or every status the role may see. A trader who asks for draft or
- * opening is refused (403), so the filter cannot be used to learn about hidden markets.
+ * Statuses a list covers: the one asked for, or everything the role may see. A trader asking for draft or opening gets
+ * a 403, so the filter cannot be used to find out about hidden markets.
  */
-export function visibleStatuses(role: MarketRole, requested: MarketStatus | undefined): MarketStatus[] {
-  if (requested === undefined) return role === "tenant-admin" ? [...MARKET_STATUSES] : [...TRADER_VISIBLE_STATUSES];
-  if (!canSee(role, requested)) throw new Forbidden(`A trader cannot list ${requested} markets`);
-  return [requested];
+export function visibleStatuses(role: MarketRole, wanted: MarketStatus | undefined): MarketStatus[] {
+  if (wanted === undefined) return MARKET_STATUSES.filter((one) => canSee(role, one));
+  if (canSee(role, wanted)) return [wanted];
+  throw new Forbidden(`Traders cannot list ${wanted} markets`);
 }
 
-/** Writing is for tenant admins only. */
+/** Creating, opening, closing and resolving are for tenant admins. */
 export function requireTenantAdmin(role: MarketRole): void {
-  if (role !== "tenant-admin") throw new Forbidden("The tenant-admin role is required");
+  if (role === "tenant-admin") return;
+  throw new Forbidden("Only a tenant admin may do this (role tenant-admin is required)");
 }
 
-// A cursor is opaque to clients: base64url of {"k": the id of the last market of the page}. The list is ordered by id
-// (newest first), so the id alone is the position. A client can craft one and the id goes to the store as a query value,
-// so it is checked completely: a bad cursor is a 400, never a store error.
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export function encodeCursor(lastId: string): string {
-  return Buffer.from(JSON.stringify({ k: lastId }), "utf8").toString("base64url");
+/** The caller's tenant store, or TenantNotReady while the tenant has no schema here. */
+export async function requireTenantStore(store: Store, tenantId: string): Promise<TenantStore> {
+  const tenantStore = await store.forTenant(tenantId);
+  if (tenantStore === null) throw new TenantNotReady();
+  return tenantStore;
 }
 
-export function decodeCursor(cursor: string | undefined): string | null {
-  if (cursor === undefined) return null;
+// ---------------------------------------------------------------------------------------------------------------
+// Paging
+//
+// A cursor is opaque to clients: base64url of {"k": id of the last market on the page}. Lists run newest first by id,
+// so that id is the whole position. Clients can forge a cursor and its id ends up as a query value, hence the strict
+// check: a bad cursor is a 400, never a store error.
+
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const encodeCursor = (lastId: string): string => Buffer.from(JSON.stringify({ k: lastId }), "utf8").toString("base64url");
+
+function cursorKey(cursor: string): string | null {
   try {
-    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as { k?: unknown };
-    if (typeof parsed.k === "string" && UUID_PATTERN.test(parsed.k)) return parsed.k.toLowerCase();
+    const { k } = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as { k?: unknown };
+    return typeof k === "string" && UUID_SHAPE.test(k) ? k.toLowerCase() : null;
   } catch {
-    // Falls through to the validation error below.
+    return null;
   }
+}
+
+export function decodeCursor(token: string | undefined): string | null {
+  if (token === undefined) return null;
+  const key = cursorKey(token);
+  if (key !== null) return key;
   throw new ValidationFailed([{ field: "cursor", message: "The cursor is not valid" }]);
 }
 
-export interface PageInput {
-  limit?: number | undefined;
-  cursor?: string | undefined;
-}
+export type PageInput = { limit?: number | undefined; cursor?: string | undefined };
 
-export interface PageOf<T> {
-  items: T[];
-  nextCursor: string | null;
-}
+export type PageOf<T> = { items: T[]; nextCursor: string | null };
 
-/** Reads one page by asking for one row more than the limit; that row tells whether another page follows. */
+/** Fetches one row beyond the page size; its presence is what says that another page follows. */
 export async function readPage<T>(
-  input: PageInput,
-  fetchRows: (limit: number, beforeId: string | null) => Promise<T[]>,
+  paging: PageInput,
+  load: (limit: number, beforeId: string | null) => Promise<T[]>,
   idOf: (row: T) => string,
 ): Promise<PageOf<T>> {
-  const limit = input.limit ?? DEFAULT_PAGE_SIZE;
-  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) {
-    throw new ValidationFailed([{ field: "limit", message: `limit must be an integer from 1 to ${MAX_PAGE_SIZE}` }]);
+  const size = paging.limit ?? DEFAULT_PAGE_SIZE;
+  if (!Number.isInteger(size) || size < 1 || size > MAX_PAGE_SIZE) {
+    throw new ValidationFailed([{ field: "limit", message: `limit has to be a whole number between 1 and ${MAX_PAGE_SIZE}` }]);
   }
-  const rows = await fetchRows(limit + 1, decodeCursor(input.cursor));
-  const items = rows.slice(0, limit);
-  const last = items[items.length - 1];
-  const nextCursor = rows.length > limit && last !== undefined ? encodeCursor(idOf(last)) : null;
-  return { items, nextCursor };
+  const rows = await load(size + 1, decodeCursor(paging.cursor));
+  const items = rows.slice(0, size);
+  const lastItem = items.at(-1);
+  const hasMore = rows.length > size && lastItem !== undefined;
+  return { items, nextCursor: hasMore ? encodeCursor(idOf(lastItem)) : null };
 }

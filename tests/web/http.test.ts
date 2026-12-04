@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { TENANT_A } from "../support/fakes.js";
-import { asAdmin, asTrader, call, createHarness, expectContract } from "../support/harness.js";
+import { asAdmin, asTrader, call, createHarness, expectContract, openedMarket } from "../support/harness.js";
 import type { Harness } from "../support/harness.js";
 
 let h: Harness;
@@ -21,6 +21,18 @@ describe("Cache-Control (INF-02)", () => {
     expect(answer.headers["cache-control"]).toBe(NO_STORE);
     // The detail is a fixed text; Fastify's own message repeats the whole URL.
     expect(answer.body).toMatchObject({ code: "uri_too_long", detail: "A path parameter is too long" });
+  });
+
+  it("keeps the answers of open, close and resolve, and their refusals, out of every cache", async () => {
+    const market = await openedMarket(h);
+    const answers = [
+      await call(h, "POST", `/v1/markets/${market["id"]}/open`),
+      await call(h, "POST", `/v1/markets/${market["id"]}/close`),
+      await call(h, "POST", `/v1/markets/${market["id"]}/resolve`, { body: { outcome: "YES" } }),
+      await call(h, "POST", `/v1/markets/${market["id"]}/close`),
+    ];
+    expect(answers.map((answer) => answer.status)).toEqual([409, 200, 200, 409]);
+    for (const answer of answers) expect(answer.headers["cache-control"]).toBe(NO_STORE);
   });
 
   it("is left off the health probes, which carry no tenant data", async () => {

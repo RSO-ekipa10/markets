@@ -1,61 +1,117 @@
 import type { Market, MarketStatus } from "../domain/market.js";
 import type { TenantCreatedNotice } from "../domain/tenant.js";
-import type { Actor } from "./ports.js";
+import type { Actor, PendingOpening } from "./ports.js";
 import type { PageInput, PageOf } from "./support.js";
 
-// The use cases as their callers see them. Each one is a class in its own file
-// (src/usecases/<name>.ts) that implements an interface below; the composition root wires the classes, and the callers
-// depend on these interfaces only. Errors are those of ./errors.ts.
+// What callers see of the use cases: one `execute` each. The classes behind them live next to this file, the
+// composition root wires them, and callers depend on these types alone. The errors are those in ./errors.ts.
 
-export interface CreateMarketInput {
+export interface UseCase<Input, Output> {
+  execute(input: Input): Promise<Output>;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Reading and creating
+
+export type MarketInput = { actor: Actor; marketId: string };
+
+/** Errors: NotFound (for a trader also a draft or opening market), TenantNotReady. */
+export type GetMarketUseCase = UseCase<MarketInput, Market>;
+
+export type ListMarketsInput = PageInput & { actor: Actor; status?: MarketStatus | undefined };
+
+/** Newest first; a trader gets open, closed and resolved markets only. Errors: Forbidden (a trader asking for draft or opening), ValidationFailed, TenantNotReady. */
+export type ListMarketsUseCase = UseCase<ListMarketsInput, PageOf<Market>>;
+
+export type CreateMarketInput = {
   actor: Actor;
-  question: string;
-  description?: string | undefined;
-  /** RFC 3339 date-time with a time zone. */
+  question: string; description?: string | undefined;
+  /** RFC 3339 date-time with a zone. */
   closeTime: string;
-  startingPrice: number;
-  fundingAmount: number;
-}
+  startingPrice: number; fundingAmount: number;
+};
 
-/** Tenant admin only. Stores a draft market, version 1. Errors: Forbidden, ValidationFailed, TenantNotReady. */
-export interface CreateMarketUseCase {
-  execute(input: CreateMarketInput): Promise<Market>;
-}
+/** Tenant admins only; stores a draft at version 1. Errors: Forbidden, ValidationFailed, TenantNotReady. */
+export type CreateMarketUseCase = UseCase<CreateMarketInput, Market>;
 
-export interface ListMarketsInput extends PageInput {
-  actor: Actor;
-  status?: MarketStatus | undefined;
-}
+// ---------------------------------------------------------------------------------------------------------------
+// Moving a market along
 
-/** Newest first. Traders see open, closed and resolved only. Errors: Forbidden (a trader asking draft or opening), ValidationFailed, TenantNotReady. */
-export interface ListMarketsUseCase {
-  execute(input: ListMarketsInput): Promise<PageOf<Market>>;
-}
+export type OpenMarketResult = {
+  market: Market;
+  /** "open" means funded (HTTP 200); "opening" means the funding outcome is unknown and is retried in the background (HTTP 202). */
+  state: Extract<MarketStatus, "open" | "opening">;
+};
 
-export interface MarketInput {
-  actor: Actor;
-  marketId: string;
-}
+/**
+ * The opening saga (DM-19), run by the creator, who has to be a tenant admin. A market already opening answers
+ * "opening" and triggers no further funding call. Errors: Forbidden, NotFound, Conflict invalid_state,
+ * InsufficientCredits, FundingRejected, TradingUnavailable, TenantNotReady.
+ */
+export type OpenMarketUseCase = UseCase<MarketInput, OpenMarketResult>;
 
-/** Errors: NotFound (also a draft or opening market for a trader), TenantNotReady. */
-export interface GetMarketUseCase {
-  execute(input: MarketInput): Promise<Market>;
-}
+/** open -> closed by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, TenantNotReady. */
+export type CloseMarketUseCase = UseCase<MarketInput, Market>;
 
-/** "duplicate": the event id was in the inbox already, nothing changed. */
+export type ResolveMarketInput = MarketInput & {
+  /** "YES" or "NO"; the domain looks at it once more. */
+  outcome: string;
+};
+
+/** closed -> resolved by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, ValidationFailed, TenantNotReady. */
+export type ResolveMarketUseCase = UseCase<ResolveMarketInput, Market>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// The funding half of the opening saga
+
+export type FinishOpeningInput = {
+  tenantId: string; marketId: string; correlationId: string; causationId: string;
+  /** Unknown outcomes so far: 0 for a request, the row's own count for the worker. */
+  attempts: number;
+  /**
+   * True only for the request that wrote the pending row a moment ago (OpenMarket). No earlier call exists then, so
+   * "nothing was sent" proves nothing was taken. False for the worker, whose row may follow a call with a lost
+   * answer, even at 0 attempts (a request that died in the middle of its call).
+   */
+  firstCall: boolean;
+};
+
+/** An outcome that still has a market to show, with whatever else it needs to say. */
+type OfMarket<Kind extends string, Extra extends object = object> = { kind: Kind; market: Market } & Extra;
+
+/** The result of one funding call on a market that was "opening". It is returned, never thrown; OpenMarket makes the HTTP answer of it. */
+export type FinishOpeningOutcome =
+  | OfMarket<"opened">
+  | OfMarket<"insufficient_credits">
+  | OfMarket<"rejected", { status: number }>
+  | OfMarket<"not_sent", { retryAfterSeconds: number }>
+  /** Still opening, with its pending row rescheduled. */
+  | OfMarket<"unknown">
+  /** Not opening any more because another call settled it first; the pending row was removed. */
+  | OfMarket<"settled_before">
+  /** The market or its tenant no longer exists; the pending row was removed. */
+  | { kind: "missing" };
+
+/** A funding call plus the transaction that settles the market; shared by OpenMarket and RetryOpening. */
+export type FinishOpeningUseCase = UseCase<FinishOpeningInput, FinishOpeningOutcome>;
+
+/** What the opening-retry worker runs for one claimed pending opening. */
+export type RetryOpeningUseCase = UseCase<PendingOpening, FinishOpeningOutcome>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Tenants
+
+/** "duplicate" means the event id was in the inbox already and nothing changed. */
 export type ProvisionTenantResult = "provisioned" | "duplicate";
 
 /**
- * TenantCreated: in one transaction, record the event in the inbox (a duplicate commits and changes nothing), create
- * and migrate the tenant's schema and register the tenant.
+ * Handles TenantCreated: in one transaction record the event in the inbox (a duplicate commits and changes nothing),
+ * create and migrate the tenant's schema, and register the tenant.
  */
-export interface ProvisionTenantUseCase {
-  execute(notice: TenantCreatedNotice): Promise<ProvisionTenantResult>;
-}
+export type ProvisionTenantUseCase = UseCase<TenantCreatedNotice, ProvisionTenantResult>;
 
-/** What the web layer needs (src/web/context.ts). */
-export interface MarketUseCases {
-  createMarket: CreateMarketUseCase;
-  listMarkets: ListMarketsUseCase;
-  getMarket: GetMarketUseCase;
-}
+/** The use cases the web layer needs (src/web/context.ts). */
+export type MarketUseCases = {
+  createMarket: CreateMarketUseCase; listMarkets: ListMarketsUseCase; getMarket: GetMarketUseCase;
+  openMarket: OpenMarketUseCase; closeMarket: CloseMarketUseCase; resolveMarket: ResolveMarketUseCase;
+};

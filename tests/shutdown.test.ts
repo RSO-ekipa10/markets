@@ -16,6 +16,14 @@ function recordingSteps(overrides: Partial<ShutdownSteps> = {}) {
       calls.push("closeServer");
       return Promise.resolve();
     },
+    stopOpeningRetry: () => {
+      calls.push("stopOpeningRetry");
+      return Promise.resolve();
+    },
+    stopRelay: () => {
+      calls.push("stopRelay");
+      return Promise.resolve();
+    },
     ...overrides,
   };
   return { calls, steps };
@@ -38,7 +46,7 @@ describe("createShutdown", () => {
     expect(calls).toEqual(["drain"]);
     await vi.advanceTimersByTimeAsync(1);
     await done;
-    expect(calls).toEqual(["drain", "closeServer"]);
+    expect(calls).toEqual(["drain", "closeServer", "stopOpeningRetry", "stopRelay"]);
     expect(exit).toHaveBeenCalledExactlyOnceWith(0);
   });
 
@@ -66,10 +74,11 @@ describe("createShutdown", () => {
   });
 
   it("exits with 1 and skips the remaining steps when a step fails", async () => {
-    const { steps } = recordingSteps({ closeServer: () => Promise.reject(new Error("stuck")) });
+    const { calls, steps } = recordingSteps({ closeServer: () => Promise.reject(new Error("stuck")) });
     const exit = vi.fn();
     await createShutdown(steps, { logger: silent, delayMs: 0, exit })("SIGTERM");
     expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+    expect(calls).toEqual(["drain"]);
   });
 
   it("exits with 1 when the steps take longer than the delay plus the timeout", async () => {

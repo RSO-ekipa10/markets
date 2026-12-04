@@ -2,15 +2,22 @@ import type { OutgoingHttpHeaders } from "node:http";
 import { Writable } from "node:stream";
 import type { JWTVerifyGetKey } from "jose";
 import { expect } from "vitest";
+import { FakeFundingClient } from "../../src/adapters/memory/fake-funding-client.js";
 import { MemoryStore } from "../../src/adapters/memory/memory-store.js";
 import { RuntimeSettingsHolder } from "../../src/adapters/runtime-config.js";
 import { DEFAULT_RUNTIME_SETTINGS } from "../../src/config.js";
+import type { FakeFundingMode } from "../../src/config.js";
 import { createLogger } from "../../src/logger.js";
+import { CloseMarket } from "../../src/usecases/close-market.js";
 import { CreateMarket } from "../../src/usecases/create-market.js";
+import { FinishOpening } from "../../src/usecases/finish-opening.js";
 import { GetMarket } from "../../src/usecases/get-market.js";
 import { ListMarkets } from "../../src/usecases/list-markets.js";
+import { OpenMarket } from "../../src/usecases/open-market.js";
 import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
-import type { MarketUseCases, ProvisionTenantUseCase } from "../../src/usecases/use-cases.js";
+import { ResolveMarket } from "../../src/usecases/resolve-market.js";
+import { RetryOpening } from "../../src/usecases/retry-opening.js";
+import type { FinishOpeningUseCase, MarketUseCases, ProvisionTenantUseCase, RetryOpeningUseCase } from "../../src/usecases/use-cases.js";
 import { buildApp } from "../../src/web/app.js";
 import { responseErrors } from "./contracts.js";
 import { RecordingLogger, SequentialIds, TENANT_A, TENANT_B, TestClock, closeTimeIn } from "./fakes.js";
@@ -20,6 +27,8 @@ import type { TokenOptions } from "./tokens.js";
 export interface CoreOptions {
   /** The store registers an unknown tenant on its first use (APP_ENV=local); default false: it answers tenant_not_ready. */
   autoProvision?: boolean;
+  /** How the fake funding client answers; default "funded". */
+  fundingMode?: FakeFundingMode;
 }
 
 /**
@@ -33,15 +42,21 @@ export function createCore(options: CoreOptions = {}) {
   const clock = new TestClock();
   const ids = new SequentialIds();
   const rules = new RuntimeSettingsHolder(DEFAULT_RUNTIME_SETTINGS);
+  const funding = new FakeFundingClient(options.fundingMode ?? "funded");
   const deps = { store, clock, ids, logger };
   const provisionTenant: ProvisionTenantUseCase = new ProvisionTenant({ store, clock, logger });
+  const finishOpening: FinishOpeningUseCase = new FinishOpening({ ...deps, funding });
+  const retryOpening: RetryOpeningUseCase = new RetryOpening(finishOpening, logger);
   const useCases: MarketUseCases & { provisionTenant: ProvisionTenantUseCase } = {
     createMarket: new CreateMarket(deps, rules),
     listMarkets: new ListMarkets(store),
     getMarket: new GetMarket(store),
+    openMarket: new OpenMarket(deps, finishOpening),
+    closeMarket: new CloseMarket(deps),
+    resolveMarket: new ResolveMarket(deps),
     provisionTenant,
   };
-  return { store, clock, ids, logger, rules, useCases };
+  return { store, clock, ids, logger, rules, funding, finishOpening, retryOpening, useCases };
 }
 
 export type Core = ReturnType<typeof createCore>;
@@ -158,5 +173,21 @@ export async function draftMarket(h: Harness, token: TokenOptions = asAdmin(), o
   h.core.clock.tick();
   const answer = await call(h, "POST", "/v1/markets", { token, body: validMarket(h, overrides) });
   expect(answer.status, JSON.stringify(answer.body)).toBe(201);
+  return answer.body ?? {};
+}
+
+/** A market that was created and funded through the API, so it is open. */
+export async function openedMarket(h: Harness, token: TokenOptions = asAdmin(), overrides: Record<string, unknown> = {}): Promise<Record<string, any>> {
+  const draft = await draftMarket(h, token, overrides);
+  const answer = await call(h, "POST", `/v1/markets/${draft["id"]}/open`, { token });
+  expect(answer.status, JSON.stringify(answer.body)).toBe(200);
+  return answer.body ?? {};
+}
+
+/** A market that is closed. */
+export async function closedMarket(h: Harness, token: TokenOptions = asAdmin()): Promise<Record<string, any>> {
+  const open = await openedMarket(h, token);
+  const answer = await call(h, "POST", `/v1/markets/${open["id"]}/close`, { token });
+  expect(answer.status, JSON.stringify(answer.body)).toBe(200);
   return answer.body ?? {};
 }

@@ -1,129 +1,235 @@
+import type { CloudEvent } from "../domain/events.js";
 import type { Market, MarketRules, MarketStatus } from "../domain/market.js";
 
-// Ports: everything a use case needs from the outside world. Adapters implement them (ADR-001).
+// The edge of the use cases: what they ask of the outside world. Adapters supply the implementations (ADR-001).
 
-/** Who is acting and which request it is. */
-export interface Caller {
-  userId: string;
-  correlationId: string;
-  /** The id of the request that caused the work. */
-  causationId: string;
-}
+// ---------------------------------------------------------------------------------------------------------------
+// Platform services
 
-/** The two roles of a tenant that may use markets. A platform admin is refused by the web layer before any use case. */
-export type MarketRole = "trader" | "tenant-admin";
+type Done = Promise<void>;
 
-/** A caller of a tenant's market endpoints: the tenant and the role come only from the token. */
-export interface Actor extends Caller {
-  /** The tenant of the token, a UUID in lower case. */
-  tenantId: string;
-  role: MarketRole;
-}
+export type Clock = { now(): Date };
 
-// Markets: kept in the tenant's own schema.
-
-export interface MarketListQuery {
-  /** Only markets with one of these statuses; never empty. */
-  statuses: readonly MarketStatus[];
-  /** Rows to return (the use case asks for one more than the page size). */
-  limit: number;
-  /** Only markets whose id is lower than this one (the last id of the previous page); null for the first page. */
-  beforeId: string | null;
-}
-
-export interface MarketRepository {
-  insert(market: Market): Promise<void>;
-  /** With lock, the market is locked against other writers until the end of the transaction. */
-  findById(id: string, options?: { lock: boolean }): Promise<Market | null>;
-  /** Newest first: ordered by id descending (UUIDv7 ids grow with the creation time). */
-  list(query: MarketListQuery): Promise<Market[]>;
-}
-
-// Shared data: the inbox and the tenant registry.
-
-export interface InboxEntry {
-  /** One consumer per kind of event, for example "tenant-created". */
-  consumer: string;
-  eventId: string;
-  eventType: string;
-  processedAt: Date;
-}
-
-/** Ids of consumed events, stored in the transaction of the change they caused: a redelivery changes nothing. */
-export interface InboxRepository {
-  /** Insert-if-absent: true when the entry is new, false when the event was processed before. */
-  record(entry: InboxEntry): Promise<boolean>;
-  /** Deletes the entries processed before `olderThan` (DM-06). Returns how many went. */
-  purge(olderThan: Date): Promise<number>;
-}
-
-/** The tenants this service has a schema for. */
-export interface TenantRegistry {
-  /**
-   * Creates the tenant's schema if it is missing, applies every tenant migration it lacks and registers the tenant.
-   * Idempotent. Call it inside a transaction: when that rolls back, no schema and no registration are left behind.
-   */
-  provision(tenantId: string, now: Date): Promise<void>;
-  isRegistered(tenantId: string): Promise<boolean>;
-}
-
-export interface SharedRepositories {
-  inbox: InboxRepository;
-  tenants: TenantRegistry;
-}
-
-/** The repositories of one tenant: its own schema's data and the shared data, in the same transaction. */
-export interface TenantRepositories extends SharedRepositories {
-  markets: MarketRepository;
-}
-
-export interface TenantStore {
-  readonly tenantId: string;
-  /** Repositories outside a transaction: each call is on its own. */
-  readonly repositories: TenantRepositories;
-  /** Everything the callback does through the given repositories commits together or not at all. */
-  transaction<T>(work: (repositories: TenantRepositories) => Promise<T>): Promise<T>;
-}
-
-export interface Store {
-  /** The shared data outside a transaction: each call is on its own. */
-  readonly repositories: SharedRepositories;
-  /** A transaction on the shared data. */
-  transaction<T>(work: (repositories: SharedRepositories) => Promise<T>): Promise<T>;
-  /**
-   * The store of a registered tenant, or null while the tenant has no schema yet: the use case then answers
-   * TenantNotReady (503). An adapter may remember registered tenants, because a registration is never undone.
-   */
-  forTenant(tenantId: string): Promise<TenantStore | null>;
-  /** Cheap check that the store answers (readiness). */
-  ping(): Promise<void>;
-}
-
-export interface Clock {
-  now(): Date;
-}
-
-export interface IdGenerator {
-  /** A UUIDv7. */
+export type IdGenerator = {
+  /** A fresh UUIDv7. */
   newId(): string;
-}
+};
 
-/** The limits of new markets, read on every request. */
-export interface MarketRulesSource {
-  current(): MarketRules;
-}
+/** One log call: structured fields first, then an optional sentence. */
+type LogCall = (fields: object, message?: string) => void;
 
-/** What shutdown, the web layer and the use cases log through. */
-export interface Logger {
-  info(fields: object, message?: string): void;
-  warn(fields: object, message?: string): void;
-  error(fields: object, message?: string): void;
-}
+/** Where the use cases, the web layer and shutdown write their log lines. */
+export interface Logger { info: LogCall; warn: LogCall; error: LogCall }
 
-/** What the use cases of the requests need. */
-export interface UseCaseDeps {
-  store: Store;
-  clock: Clock;
-  ids: IdGenerator;
-  logger: Logger;
-}
+/** The limits for new markets; asked again on each request so a changed setting applies at once. */
+export type MarketRulesSource = { current(): MarketRules };
+
+/** Hands one event to the broker on behalf of the outbox relay. */
+export type EventPublisher = {
+  publish(subject: string, event: CloudEvent<unknown>, messageId: string): Done;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Callers
+
+export type Caller = {
+  userId: string; correlationId: string;
+  /** Id of the request that set the work going; events carry it as "causationid". */
+  causationId: string;
+};
+
+/** Roles that can reach the market endpoints. The web layer turns a platform admin away before a use case runs. */
+export type MarketRole = "tenant-admin" | "trader";
+
+/** Someone calling a tenant's market endpoints. Tenant and role are read from the token and nowhere else. */
+export type Actor = Caller & { tenantId: string /* lower-case UUID of the token's tenant */; role: MarketRole };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Trading: funding a market
+
+/** `creatorId` is the market's creator, whose credits pay; `amount` is its fundingAmount. */
+export type FundingRequest = { marketId: string; tenantId: string; creatorId: string; amount: number };
+
+/**
+ * How one funding call ended. A client never throws; each way it can fail is a member here, and the use case decides
+ * what that means for the market.
+ */
+export type FundingResult =
+  /** Credits were taken. Repeating the call with the same Idempotency-Key answers the same. */
+  | { kind: "funded" }
+  /** The creator cannot pay and nothing was taken. */
+  | { kind: "insufficient_credits" }
+  /**
+   * A 4xx for any other reason; this call took nothing. On a repeat FinishOpening does not trust a 401 or 403,
+   * because those say nothing about an earlier call whose answer was lost.
+   */
+  | { kind: "rejected"; status: number; detail: string }
+  /**
+   * The call went nowhere (no service token, or the client declined to call). After a repeat an earlier call might
+   * have funded the market, so FinishOpening leaves it opening then.
+   */
+  | { kind: "not_sent"; reason: string; retryAfterSeconds: number }
+  /** A timeout, a network error or a 5xx: trading may or may not have taken the credits. */
+  | { kind: "unknown"; reason: string };
+
+export type FundingClient = {
+  /** Calls with the same idempotency key are one and the same funding. */
+  fund(call: FundingRequest, key: string): Promise<FundingResult>;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Storage of one tenant: markets
+
+export type MarketListQuery = {
+  /** Markets in any of these statuses; the list is never empty. */
+  statuses: readonly MarketStatus[];
+  /** How many rows to return; the use case asks for one more than a page holds. */
+  limit: number;
+  /** Only ids below this one (the last id of the page before); null on the first page. */
+  beforeId: string | null;
+};
+
+export type MarketRepository = {
+  insert(market: Market): Done;
+  /** With `lock`, no other writer touches the row until the transaction ends. */
+  findById(id: string, options?: LockOption): Promise<Market | null>;
+  /** Newest first, by id descending; UUIDv7 ids grow with time. */
+  list(filter: MarketListQuery): Promise<Market[]>;
+  /**
+   * Writes `market`, a domain transition's result, only when the stored row still has the expected status and version.
+   * With several writers racing, exactly one wins; false means the row had already changed.
+   */
+  update(market: Market, expected: Pick<Market, "status" | "version">): Promise<boolean>;
+};
+
+export type LockOption = { lock: boolean };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Storage shared by all tenants: outbox, inbox, registry, pending openings
+
+export type OutboxMessage = {
+  /** The event's id, which a broker also uses to drop duplicates. */
+  id: string;
+  aggregateId: string; subject: string; type: string;
+  /** The complete CloudEvent. */
+  payload: CloudEvent<unknown>;
+  createdAt: Date;
+};
+
+export type OutboxRow = OutboxMessage & { publishedAt: Date | null; attempts: number; lastError: string | null };
+
+export type OutboxRepository = {
+  add(message: OutboxMessage): Done;
+  /**
+   * The oldest unpublished rows, held until the transaction ends. Only one instance publishes at a time so a tenant's
+   * events keep their order across replicas: while another transaction holds the claim this call returns nothing.
+   * Use inside a transaction.
+   */
+  claimBatch(max: number): Promise<OutboxRow[]>;
+  markPublished(id: string, when: Date): Done;
+  markFailed(id: string, reason: string): Done;
+  /** Removes rows published before `olderThan`, however many; rows never published stay. Returns how many were removed. */
+  purgePublished(cutoff: Date): Promise<number>;
+};
+
+export type InboxEntry = {
+  /** One consumer per kind of event, e.g. "tenant-created". */
+  consumer: string;
+  eventId: string; eventType: string; processedAt: Date;
+};
+
+/** Ids of events already handled, written in the same transaction as their effect, so a redelivery does nothing. */
+export type InboxRepository = {
+  /** Writes the entry unless present: true if it was new, false if the event was handled earlier. */
+  record(item: InboxEntry): Promise<boolean>;
+  /** Removes entries processed before `olderThan` (DM-06) and returns how many. */
+  purge(cutoff: Date): Promise<number>;
+};
+
+/** Which tenants have a schema here. */
+export type TenantRegistry = {
+  /**
+   * Makes the tenant's schema if absent, applies the tenant migrations it misses and registers the tenant. Repeating
+   * it changes nothing. Use inside a transaction so a rollback leaves neither schema nor registration.
+   */
+  provision(tenantId: string, now: Date): Done;
+  isRegistered(id: string): Promise<boolean>;
+};
+
+/** A market stuck in "opening" until trading's funding answer is settled. */
+/** The ids that tie a pending opening to the request that began it; a retry's event repeats them. */
+type OpeningTrail = { tenantId: string; marketId: string; correlationId: string; causationId: string };
+
+export type PendingOpening = OpeningTrail & {
+  /** How many funding calls ended unknown. */
+  attempts: number;
+  nextAttemptAt: Date;
+  /** Some instance owns the row until then; null if none does. */
+  leaseUntil: Date | null;
+  lastError: string | null;
+  createdAt: Date;
+};
+
+export type NewPendingOpening = OpeningTrail & { now: Date; leaseUntil: Date };
+
+export type PendingOpeningRepository = {
+  /**
+   * Records a market that has just become "opening": zero attempts, due `now`, leased until `leaseUntil` because the
+   * requesting call makes the first funding call itself. If it dies, the lease lapses and the retry worker takes over.
+   * Write it in the transaction that changes the market's status.
+   */
+  add(row: NewPendingOpening): Done;
+  /** The opening is settled, either open or back in draft. Fine if the row is already gone. */
+  remove(tenantId: string, marketId: string): Done;
+  /** Still unknown: counts one more attempt, due at `retryAt`, frees the lease and keeps the error. */
+  reschedule(tenantId: string, marketId: string, retryAt: Date, reason: string): Done;
+  /**
+   * Picks up to `limit` rows due at `now` and not leased then, earliest due first, and leases them until `leaseUntil`
+   * in the same step so two instances never hold one row. Not for use inside a transaction.
+   */
+  claim(max: number, until: Date, at: Date): Promise<PendingOpening[]>;
+};
+
+export type SharedRepositories = {
+  outbox: OutboxRepository; inbox: InboxRepository;
+  tenants: TenantRegistry; pendingOpenings: PendingOpeningRepository;
+};
+
+/** One tenant's schema data together with the shared data, usable in a single transaction. */
+export type TenantRepositories = SharedRepositories & { markets: MarketRepository };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Stores
+
+/** Runs `work` in one transaction: what it does through the repositories it is given commits together or not at all. */
+type InTransaction<R> = <T>(work: (repositories: R) => Promise<T>) => Promise<T>;
+
+export type TenantStore = {
+  readonly tenantId: string;
+  /** Standalone repositories: every call is its own transaction. */
+  readonly repositories: TenantRepositories;
+  readonly transaction: InTransaction<TenantRepositories>;
+};
+
+export type Store = {
+  /** Shared data, each call on its own. */
+  readonly repositories: SharedRepositories;
+  /** A transaction over the shared data. */
+  readonly transaction: InTransaction<SharedRepositories>;
+  /**
+   * The store of a registered tenant, or null while it has no schema; a use case then answers TenantNotReady (503).
+   * Adapters may cache registered tenants because a registration is never undone.
+   */
+  forTenant(id: string): Promise<TenantStore | null>;
+  /** A cheap round trip to show the store is answering (readiness). */
+  ping(): Done;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// What the use cases are constructed with
+
+/** The services every use case of a request needs. */
+export type UseCaseDeps = { store: Store; clock: Clock; ids: IdGenerator; logger: Logger };
+
+/** The opening saga calls trading as well. */
+export type OpeningDeps = UseCaseDeps & { funding: FundingClient };

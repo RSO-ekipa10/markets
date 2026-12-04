@@ -13,7 +13,7 @@ export default defineConfig({
       provider: "v8",
       include: ["src/**/*.ts"],
       // The adapters of external systems are covered by the integration tests.
-      exclude: ["src/main.ts", "src/usecases/ports.ts", "src/adapters/postgres/**"],
+      exclude: ["src/main.ts", "src/usecases/ports.ts", "src/adapters/postgres/**", "src/adapters/nats/**"],
       reporter: ["text", "lcov", "json-summary"],
       reportsDirectory: "coverage",
       thresholds: { lines: 80, functions: 80, statements: 80 },

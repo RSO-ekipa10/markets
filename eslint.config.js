@@ -3,7 +3,7 @@ import { defineConfig } from "eslint/config";
 import tseslint from "typescript-eslint";
 
 // Dependencies point inward. Domain stays free of frameworks; use cases stay free of adapters and web.
-const frameworks = ["fastify", "jose", "uuid", "pino", "cockatiel", "pg"];
+const frameworks = ["fastify", "jose", "uuid", "pino", "cockatiel", "pg", "@nats-io/jetstream", "@nats-io/transport-node"];
 const outer = (layers) => layers.flatMap((layer) => [`**/${layer}/**`, `../${layer}`, `../../${layer}`]);
 
 export default defineConfig(

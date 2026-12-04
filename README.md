@@ -37,7 +37,7 @@ Contract: [`contracts/asyncapi.yaml`](contracts/asyncapi.yaml) (AsyncAPI 3.0), w
 | `MarketClosed` | A tenant admin closed the market |
 | `MarketResolved` | A tenant admin resolved the market as YES or NO |
 
-Events are CloudEvents 1.0 (type `si.chance.markets.<Name>.v1`, subject `chance.markets.<Name>.<tenantId>`) and carry the market's `version`. A change and its event are stored in one transaction (an outbox), so neither exists without the other. A relay publishes the stored events in the order they were written, at least once. Here it hands them to a publisher that keeps them in memory and logs them.
+Events are CloudEvents 1.0 (type `si.chance.markets.<Name>.v1`, subject `chance.markets.<Name>.<tenantId>`) and carry the market's `version`. A change and its event are stored in one transaction (an outbox), so neither exists without the other. A relay publishes the stored events in the order they were written, at least once, to the JetStream stream `MARKETS` (subjects `chance.markets.>`, file storage, messages kept for `STREAM_MAX_AGE_DAYS`). The event id is the `Nats-Msg-Id`, so the broker drops a repeat within two minutes. The stream is created or brought to the configured max age at every connect, and a broker that is down only delays the events. Without `NATS_URL` (`APP_ENV=local`) the events are logged and not published.
 
 ## Opening a market (saga, DM-19)
 
@@ -68,8 +68,9 @@ Settings are read once at startup. A bad value stops the process and names every
 | `MARKET_MIN_LEAD_MS` | `300000` | How far ahead of now a new market's close time must lie (0 to one week). |
 | `DATABASE_URL` | required (local: none) | PostgreSQL connection string with its login, `postgres://` or `postgresql://`. It comes from the Secret and never from `env`; it is not printed. Only `APP_ENV=local` may leave it out, and the data then stays in memory. |
 | `DATABASE_POOL_MAX` | `5` | Most connections the service opens to the database, 1 to 50. |
+| `NATS_URL` | required (local: none) | The NATS server, `nats://` or `tls://`, for example `nats://nats:4222`. Only `APP_ENV=local` may leave it out; the events are then only logged. |
 | `OUTBOX_POLL_MS` | `300` | How often the relay looks for unpublished events, 50 to 60000. |
-| `STREAM_MAX_AGE_DAYS` | `30` | How long published events are kept, 1 to 365 days. The outbox keeps published rows as long and the inbox a day longer. |
+| `STREAM_MAX_AGE_DAYS` | `30` | How long the stream `MARKETS` keeps events, 1 to 365 days. The outbox keeps published rows as long and the inbox a day longer. |
 | `OPENING_RETRY_INTERVAL_MS` | `5000` | How often the retry worker looks for due openings, 100 to 600000. |
 | `TRADING_URL` | required | Base URL of trading's internal API, for example `http://trading:8081`. The chart renders it from `trading.host` and `trading.port` and refuses it in `env`. Without it a local run uses the fake funding client. |
 | `KEYCLOAK_URL` | required with trading | Base URL of the identity provider, for the token sent to trading. |
@@ -92,6 +93,7 @@ On SIGTERM (Kubernetes) or SIGINT (a terminal):
 - readiness answers 503 at once, and the process keeps serving for `SHUTDOWN_DELAY_MS` so the load balancer can stop sending requests;
 - the HTTP server then closes, so requests in flight finish;
 - the opening-retry worker and the outbox relay stop after the row or batch in progress;
+- the NATS connection drains and closes;
 - the database connections close;
 - the process exits.
 
@@ -130,7 +132,7 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 |---|---|
 | `src/domain` | The market and its rules, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
-| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
+| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
@@ -149,6 +151,7 @@ The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expect
 ## What it needs
 
 - **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for about a minute.
+- **NATS with JetStream**: the stream `MARKETS` is created by the service itself. A broker that is not reachable at startup is retried at every publish.
 - **The identity provider**: the signing keys of the tokens, and the client `markets` (a service account) whose client-credentials token goes to trading.
 - **Trading**: `POST /v1/internal/market-funding` on its internal port, as the outgoing contract describes.
 - **The API gateway**, which routes the prefix `/v1/markets` (the health paths are not routed).

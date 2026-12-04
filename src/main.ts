@@ -3,6 +3,7 @@ import type pg from "pg";
 import { FakeFundingClient } from "./adapters/memory/fake-funding-client.js";
 import { MemoryEventPublisher } from "./adapters/memory/memory-publisher.js";
 import { MemoryStore } from "./adapters/memory/memory-store.js";
+import { NatsEventPublisher } from "./adapters/nats/nats-event-publisher.js";
 import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
 import { OutboxRelay } from "./adapters/outbox/relay.js";
 import { runMigrations } from "./adapters/postgres/migrate.js";
@@ -22,7 +23,7 @@ import { FinishOpening } from "./usecases/finish-opening.js";
 import { GetMarket } from "./usecases/get-market.js";
 import { ListMarkets } from "./usecases/list-markets.js";
 import { OpenMarket } from "./usecases/open-market.js";
-import type { FundingClient, Logger, Store } from "./usecases/ports.js";
+import type { EventPublisher, FundingClient, Logger, Store } from "./usecases/ports.js";
 import { ResolveMarket } from "./usecases/resolve-market.js";
 import { RetryOpening } from "./usecases/retry-opening.js";
 import { buildApp } from "./web/app.js";
@@ -56,6 +57,20 @@ async function openStore(config: Config, logger: Logger): Promise<{ store: Store
   }
 }
 
+/**
+ * The publisher of the outbox relay: NATS, or, without a NATS address (a local run), one that only logs. The service
+ * starts without the broker; the events wait in the outbox until it answers.
+ */
+function openPublisher(config: Config, logger: Logger, maxAgeMs: number): { publisher: EventPublisher; close: () => Promise<void> } {
+  if (config.natsUrl === null) {
+    logger.warn({}, "NATS_URL is not set: events are only logged");
+    return { publisher: new MemoryEventPublisher(logger), close: () => Promise.resolve() };
+  }
+  const nats = new NatsEventPublisher({ url: config.natsUrl, logger, maxAgeMs });
+  nats.ready().catch((error: unknown) => logger.warn({ err: error }, "NATS is not reachable yet; events wait in the outbox"));
+  return { publisher: nats, close: () => nats.close() };
+}
+
 async function main(): Promise<void> {
   let config;
   try {
@@ -77,8 +92,7 @@ async function main(): Promise<void> {
 
   // One max age for the relay's purge and for everything else that keeps events, so that they agree.
   const streamMaxAge = streamMaxAgeMs(config.streamMaxAgeDays);
-  logger.warn({}, "Publishing events in memory: they are only logged");
-  const publisher = new MemoryEventPublisher(logger);
+  const { publisher, close: closeEvents } = openPublisher(config, logger, streamMaxAge);
   let funding: FundingClient;
   if (config.trading && config.keycloak) {
     const { keycloak } = config;
@@ -139,6 +153,7 @@ async function main(): Promise<void> {
       closeServer: () => app.close(),
       stopOpeningRetry: () => openingRetry.stop(),
       stopRelay: () => relay.stop(),
+      closeEvents,
       closeDatabase: async () => {
         await pool?.end();
       },

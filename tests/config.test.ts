@@ -24,6 +24,7 @@ const production = {
   KEYCLOAK_REALM: "chance",
   MARKETS_CLIENT_SECRET: CLIENT_SECRET,
   DATABASE_URL,
+  NATS_URL: "nats://nats:4222",
 };
 
 function problemsOf(env: NodeJS.ProcessEnv): string[] {
@@ -57,6 +58,7 @@ describe("loadConfig", () => {
       fakeFundingMode: "funded",
       databaseUrl: DATABASE_URL,
       databasePoolMax: 5,
+      natsUrl: "nats://nats:4222",
       outboxPollMs: 300,
       streamMaxAgeDays: 30,
       openingRetryIntervalMs: 5000,
@@ -110,8 +112,8 @@ describe("loadConfig", () => {
 
   it("requires every external system outside local mode and names each missing setting", () => {
     const problems = problemsOf({});
-    expect(problems).toHaveLength(8);
-    for (const name of ["AUTH_JWKS_URL", "AUTH_ISSUER", "AUTH_AUDIENCE", "TRADING_URL", "KEYCLOAK_URL", "KEYCLOAK_REALM", "MARKETS_CLIENT_SECRET", "DATABASE_URL"]) {
+    expect(problems).toHaveLength(9);
+    for (const name of ["AUTH_JWKS_URL", "AUTH_ISSUER", "AUTH_AUDIENCE", "TRADING_URL", "KEYCLOAK_URL", "KEYCLOAK_REALM", "MARKETS_CLIENT_SECRET", "DATABASE_URL", "NATS_URL"]) {
       expect(problems.some((problem) => problem.startsWith(`${name} is required`)), name).toBe(true);
     }
   });
@@ -127,6 +129,7 @@ describe("loadConfig", () => {
       trading: null,
       keycloak: null,
       databaseUrl: null,
+      natsUrl: null,
       fakeFundingMode: "insufficient",
       auth: {
         jwksUrl: "http://localhost:8081/realms/chance/protocol/openid-connect/certs",
@@ -188,8 +191,9 @@ describe("loadConfig", () => {
       FUNDING_RETRIES: "11",
       FUNDING_TIMEOUT_MS: "50",
       DATABASE_URL: "mysql://db",
+      NATS_URL: "http://nats:4222",
     });
-    expect(problems).toHaveLength(12);
+    expect(problems).toHaveLength(13);
     expect(problems.join("\n")).not.toMatch(/Prod!|mysql/);
   });
 
@@ -199,6 +203,14 @@ describe("loadConfig", () => {
       const problems = problemsOf({ ...production, DATABASE_URL: bad });
       expect(problems, bad).toEqual([expect.stringContaining("DATABASE_URL must be a URL starting with postgres:// or postgresql://")]);
       expect(problems.join(", ")).not.toContain(DB_LOGIN_PART);
+    }
+  });
+
+  it("takes a NATS address over nats or tls, without a login, and names the setting when it is anything else", () => {
+    expect(loadConfig({ ...production, NATS_URL: "tls://nats.example.test:4222" }).natsUrl).toBe("tls://nats.example.test:4222");
+    for (const bad of ["not a url", "http://nats:4222", "nats://user:" + DB_LOGIN_PART + "@nats:4222"]) {
+      const problems = problemsOf({ ...production, NATS_URL: bad });
+      expect(problems, bad).toEqual(["NATS_URL must be a URL starting with nats:// or tls://, without a user name or password"]);
     }
   });
 

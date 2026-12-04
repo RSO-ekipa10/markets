@@ -100,6 +100,8 @@ export interface Config {
   databaseUrl: string | null;
   /** The most connections the service opens to the database. */
   databasePoolMax: number;
+  /** The NATS server. Null only in a local run, which then logs its events instead of publishing them. */
+  natsUrl: string | null;
   /** How often the outbox relay polls for unpublished events. */
   outboxPollMs: number;
   /**
@@ -246,6 +248,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 
   const databaseUrl = url("DATABASE_URL", ["postgres:", "postgresql:"], needed("DATABASE_URL", "the connection string of the PostgreSQL database"), true);
 
+  const natsUrl = url("NATS_URL", ["nats:", "tls:"], needed("NATS_URL", "the address of the NATS server"));
+
   const fakeFundingMode = choice("FAKE_FUNDING_MODE", FAKE_FUNDING_MODES, "funded");
   if (!isLocal && text("FAKE_FUNDING_MODE") !== undefined) problems.push("FAKE_FUNDING_MODE is only allowed with APP_ENV=local");
 
@@ -262,6 +266,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     fakeFundingMode,
     databaseUrl,
     databasePoolMax: integer("DATABASE_POOL_MAX", 5, 1, 50),
+    natsUrl,
     outboxPollMs: integer("OUTBOX_POLL_MS", 300, 50, 60_000),
     streamMaxAgeDays: integer("STREAM_MAX_AGE_DAYS", DEFAULT_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS),
     openingRetryIntervalMs: integer("OPENING_RETRY_INTERVAL_MS", 5000, 100, 600_000),

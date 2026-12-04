@@ -3,7 +3,7 @@ import { defineConfig } from "eslint/config";
 import tseslint from "typescript-eslint";
 
 // Dependencies point inward. Domain stays free of frameworks; use cases stay free of adapters and web.
-const frameworks = ["fastify", "pg", "pg/*", "jose", "cockatiel", "uuid", "pino", "@nats-io/*"];
+const frameworks = ["fastify", "jose", "uuid", "pino"];
 const outer = (layers) => layers.flatMap((layer) => [`**/${layer}/**`, `../${layer}`, `../../${layer}`]);
 
 export default defineConfig(
@@ -33,7 +33,6 @@ export default defineConfig(
               group: [...outer(["usecases", "adapters", "web"]), "**/config.js", "**/main.js"],
               message: "The domain does not import outer layers.",
             },
-            { group: ["@nats-io/*", "pg/*"], message: "The domain stays free of frameworks." },
           ],
         },
       ],

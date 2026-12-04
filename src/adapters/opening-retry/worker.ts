@@ -1,119 +1,103 @@
-import type { Clock, Logger, Store } from "../../usecases/ports.js";
+import type { Clock, Logger, PendingOpening, Store } from "../../usecases/ports.js";
 import { OPENING_LEASE_MS, PENDING_OPENING_BATCH } from "../../usecases/support.js";
 import type { RetryOpeningUseCase } from "../../usecases/use-cases.js";
+import { Poller, growingDelay } from "../poller.js";
 
 export interface OpeningRetryWorkerOptions {
-  store: Store;
-  retry: RetryOpeningUseCase;
-  clock: Clock;
-  logger: Logger;
+  readonly store: Store;
+  readonly retry: RetryOpeningUseCase;
+  readonly clock: Clock;
+  readonly logger: Logger;
   /** Wait between polls when nothing is due (OPENING_RETRY_INTERVAL_MS). */
-  intervalMs: number;
+  readonly intervalMs: number;
   /** Rows claimed per poll. Default PENDING_OPENING_BATCH. */
-  batchSize?: number;
+  readonly batchSize?: number;
   /** How long a claimed row belongs to this worker. Default OPENING_LEASE_MS. */
-  leaseMs?: number;
+  readonly leaseMs?: number;
   /**
    * The longest one funding call can take. A row is started only when a whole call still fits in the rest of the lease.
    * Default 0: only the end of the lease itself stops the batch.
    */
-  worstCallMs?: number;
+  readonly worstCallMs?: number;
 }
 
 export interface RunResult {
   /** Rows claimed in this poll. */
-  claimed: number;
+  readonly claimed: number;
 }
 
 /**
- * The background loop of the opening saga (DM-19). Each poll claims the due pending openings, which also leases them,
- * and runs the same retry as the request would, with the same idempotency key. The use case settles the market or
- * reschedules the row; the worker never gives up on one. A row that fails unexpectedly is logged and does not stop the
- * others: its lease ends and it is claimed again. Since another instance may claim a row once its lease ends, a row is
- * started only when a whole funding call still fits in the lease. A shutdown finishes the row in progress and leaves
- * the rest to their leases.
+ * The background loop of the opening saga (DM-19). A poll claims the due pending openings, which leases them, and
+ * runs the same retry a request would run, under the same idempotency key. The use case settles the market or
+ * reschedules the row, so the worker never gives up on one. A row that throws is logged and the others go on; its
+ * lease runs out and it is claimed again. Because another instance may claim a row once its lease is over, a row is
+ * started only if a whole funding call still fits in the lease. On shutdown the row in progress is finished and the
+ * rest wait for their leases.
  */
 export class OpeningRetryWorker {
-  private readonly batchSize: number;
-  private readonly leaseMs: number;
-  private readonly worstCallMs: number;
-  private running: Promise<void> | null = null;
-  private stopping = false;
-  private wake: (() => void) | null = null;
+  private readonly poller = new Poller(() => this.cycle());
+  private readonly limits: { batch: number; lease: number; worstCall: number };
+  private storeFailures = 0;
 
   constructor(private readonly options: OpeningRetryWorkerOptions) {
-    this.batchSize = options.batchSize ?? PENDING_OPENING_BATCH;
-    this.leaseMs = options.leaseMs ?? OPENING_LEASE_MS;
-    this.worstCallMs = options.worstCallMs ?? 0;
+    this.limits = {
+      batch: options.batchSize ?? PENDING_OPENING_BATCH,
+      lease: options.leaseMs ?? OPENING_LEASE_MS,
+      worstCall: options.worstCallMs ?? 0,
+    };
   }
 
-  /** One poll: claims a batch and finishes it row by row. */
+  /** One poll: claims a batch and finishes its rows one after the other. */
   async runOnce(): Promise<RunResult> {
-    const { store, retry, clock, logger } = this.options;
-    const now = clock.now();
-    const leaseEnd = new Date(now.getTime() + this.leaseMs);
-    const rows = await store.repositories.pendingOpenings.claim(this.batchSize, leaseEnd, now);
-    for (const [index, row] of rows.entries()) {
-      if (this.stopping) break;
-      if (clock.now().getTime() + this.worstCallMs >= leaseEnd.getTime()) {
-        logger.warn({ skipped: rows.length - index }, "The lease of the batch ran out; the remaining openings wait for the next claim");
+    const { store, clock, logger } = this.options;
+    const claimedAt = clock.now();
+    const leaseEnd = claimedAt.getTime() + this.limits.lease;
+    const rows = await store.repositories.pendingOpenings.claim(this.limits.batch, new Date(leaseEnd), claimedAt);
+
+    const waiting = [...rows];
+    for (let row = waiting.shift(); row && !this.poller.stopping; row = waiting.shift()) {
+      if (clock.now().getTime() + this.limits.worstCall >= leaseEnd) {
+        logger.warn({ skipped: waiting.length + 1 }, "The lease of the batch ran out; the remaining openings wait for the next claim");
         break;
       }
-      try {
-        await retry.execute(row);
-      } catch (error) {
-        logger.error(
-          { tenantId: row.tenantId, marketId: row.marketId, correlationId: row.correlationId, attempts: row.attempts, err: error },
-          "Finishing an opening failed unexpectedly; it is claimed again when its lease ends",
-        );
-      }
+      await this.attempt(row);
     }
     return { claimed: rows.length };
   }
 
-  /** Starts the polling loop; it runs until stop(). */
+  /** Starts polling in the background until stop(). */
   start(): void {
-    if (this.running) return;
-    this.stopping = false;
-    this.running = this.loop();
+    this.poller.start();
   }
 
-  /** Stops the loop and waits for the row in progress. */
-  async stop(): Promise<void> {
-    this.stopping = true;
-    this.wake?.();
-    await this.running;
-    this.running = null;
-    this.stopping = false;
+  /** Stops polling and waits for the row in progress. */
+  stop(): Promise<void> {
+    return this.poller.stop();
   }
 
-  private async loop(): Promise<void> {
-    let storeFailures = 0;
-    while (!this.stopping) {
-      let delay = this.options.intervalMs;
-      try {
-        const result = await this.runOnce();
-        storeFailures = 0;
-        // A full batch means more is probably due.
-        if (result.claimed >= this.batchSize) delay = 0;
-      } catch (error) {
-        storeFailures += 1;
-        delay = Math.min(30_000, this.options.intervalMs * 2 ** Math.min(storeFailures, 16));
-        this.options.logger.error({ err: error }, "The opening-retry worker could not claim or update pending openings");
-      }
-      if (delay > 0 && !this.stopping) await this.sleep(delay);
+  private async attempt(row: PendingOpening): Promise<void> {
+    try {
+      await this.options.retry.execute(row);
+    } catch (failure) {
+      const { tenantId, marketId, attempts, correlationId } = row;
+      this.options.logger.error(
+        { tenantId, marketId, attempts, correlationId, err: failure },
+        "Finishing an opening failed unexpectedly; it is claimed again when its lease ends",
+      );
     }
   }
 
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      const finish = (): void => {
-        clearTimeout(timer);
-        this.wake = null;
-        resolve();
-      };
-      const timer = setTimeout(finish, ms);
-      this.wake = finish;
-    });
+  /** One round of the loop. Returns the wait before the next one. */
+  private async cycle(): Promise<number> {
+    try {
+      const { claimed } = await this.runOnce();
+      this.storeFailures = 0;
+      // A full batch means more is probably due.
+      return claimed >= this.limits.batch ? 0 : this.options.intervalMs;
+    } catch (error) {
+      this.storeFailures += 1;
+      this.options.logger.error({ err: error }, "The opening-retry worker could not claim or update pending openings");
+      return growingDelay(this.options.intervalMs, this.storeFailures);
+    }
   }
 }

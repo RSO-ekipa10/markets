@@ -1,27 +1,21 @@
-// How long events live. One startup setting, STREAM_MAX_AGE_DAYS, becomes milliseconds once in main.ts and goes to
-// every part that needs it, so they agree.
-export const DAY_MS = 24 * 3_600_000;
+// STREAM_MAX_AGE_DAYS is read once at startup, turned into milliseconds in main.ts and handed to every part that keeps
+// events, so that the relay's purge, the inbox and the broker agree.
+export const DAY_MS = 86_400_000;
 
-/**
- * The default of STREAM_MAX_AGE_DAYS: how long the broker keeps a published event. 30 days, so that a service started
- * later still reads the older events. The bounds are repeated in the chart's values schema.
- */
-export const DEFAULT_STREAM_MAX_AGE_DAYS = 30;
-export const MIN_STREAM_MAX_AGE_DAYS = 1;
-export const MAX_STREAM_MAX_AGE_DAYS = 365;
+/** Days the broker keeps a published event. The bounds are repeated in the chart's values schema. */
+const STREAM_AGE_DAYS = { min: 1, fallback: 30, max: 365 } as const;
+export const MIN_STREAM_MAX_AGE_DAYS = STREAM_AGE_DAYS.min;
+export const DEFAULT_STREAM_MAX_AGE_DAYS = STREAM_AGE_DAYS.fallback;
+export const MAX_STREAM_MAX_AGE_DAYS = STREAM_AGE_DAYS.max;
 
-/** The broker's max age in milliseconds. The relay keeps a published outbox row as long: after that it is of no use. */
-export function streamMaxAgeMs(days: number): number {
-  return days * DAY_MS;
-}
+/** The broker's max age in milliseconds. A published outbox row is of no use after that long, so the relay drops it then. */
+export const streamMaxAgeMs = (days: number): number => days * DAY_MS;
 
-/** Added to the max age for inbox entries, for clock differences and a consumer that was down. */
+/** Extra time for inbox entries: clocks differ, and a consumer may have been down. */
 export const INBOX_MARGIN_MS = DAY_MS;
 
 /**
- * How long an inbox entry is kept (DM-06): the max age and a day. Every Chance service runs with the same
- * STREAM_MAX_AGE_DAYS, so a redelivery cannot come later, and an older entry never matches an event again.
+ * How long an inbox entry stays (DM-06): the broker's max age plus the margin. All Chance services share one
+ * STREAM_MAX_AGE_DAYS, so no redelivery can arrive after that, and an older entry can never match again.
  */
-export function inboxRetentionFor(maxAgeMs: number): number {
-  return maxAgeMs + INBOX_MARGIN_MS;
-}
+export const inboxRetentionFor = (maxAgeMs: number): number => maxAgeMs + INBOX_MARGIN_MS;

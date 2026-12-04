@@ -5,66 +5,72 @@ export const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 export interface ShutdownSteps {
   /** Readiness answers 503 from here. The process still serves requests. */
-  drain(): void;
-  /** Stop accepting connections and finish the requests already in flight. */
-  closeServer(): Promise<void>;
+  readonly drain: () => void;
+  /** Stops accepting connections and finishes the requests already in flight. */
+  readonly closeServer: () => Promise<void>;
   /** Stops the opening-retry worker: it finishes the row in progress, and the others come back when their lease ends. */
-  stopOpeningRetry(): Promise<void>;
+  readonly stopOpeningRetry: () => Promise<void>;
   /** Stops the outbox relay: it finishes the batch it is publishing. */
-  stopRelay(): Promise<void>;
+  readonly stopRelay: () => Promise<void>;
 }
 
 export interface ShutdownOptions {
-  logger: Logger;
-  delayMs: number;
-  timeoutMs?: number;
-  exit: (code: number) => void;
+  readonly logger: Logger;
+  /** How long the process keeps serving after readiness flipped. */
+  readonly delayMs: number;
+  /** Time allowed for the steps after that delay. Default SHUTDOWN_TIMEOUT_MS. */
+  readonly timeoutMs?: number;
+  readonly exit: (code: number) => void;
 }
 
-/**
- * Listeners stay registered: a second signal must not fall through to Node's default, which would exit at once.
- */
-export function registerShutdownSignals(
-  shutdown: (signal: string) => Promise<void>,
-  target: { on(signal: "SIGTERM" | "SIGINT", listener: () => void): unknown } = process,
-): void {
-  target.on("SIGTERM", () => void shutdown("SIGTERM"));
-  target.on("SIGINT", () => void shutdown("SIGINT"));
+/** Both signals go to the same handler. The listeners are never removed: a second signal must not reach Node's default action, which ends the process at once. */
+type SignalSource = { on(signal: "SIGTERM" | "SIGINT", listener: () => void): unknown };
+
+export function registerShutdownSignals(handler: (signal: string) => Promise<void>, source: SignalSource = process): void {
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    source.on(signal, () => void handler(signal));
+  }
 }
 
+const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
- * SIGTERM or SIGINT. Readiness flips to 503 and the process keeps working for delayMs so the load balancer can stop
- * sending traffic. Then the server closes, and after it the retry worker and the relay stop: a request in flight may
- * still write what they read. A second signal is ignored. A step that fails, or a stuck one, exits 1 and the later
- * steps do not run.
+ * Handles the first SIGTERM or SIGINT; later ones are ignored. Readiness flips to 503 and the process keeps serving for
+ * delayMs so the load balancer can stop sending traffic. Then it runs, in this order, the server close, the retry worker
+ * stop and the relay stop: a request in flight may still write what those two read. A failing step, or one that
+ * hangs past the timeout, exits with 1 and the steps after it do not run.
  */
-export function createShutdown(steps: ShutdownSteps, options: ShutdownOptions): (signal: string) => Promise<void> {
-  const { logger, delayMs, exit } = options;
-  const timeoutMs = options.timeoutMs ?? SHUTDOWN_TIMEOUT_MS;
-  let started = false;
+export function createShutdown(steps: ShutdownSteps, settings: ShutdownOptions): (signal: string) => Promise<void> {
+  const { logger, delayMs, exit } = settings;
+  const budgetMs = delayMs + (settings.timeoutMs ?? SHUTDOWN_TIMEOUT_MS);
+  let underway = false;
 
   return async (signal) => {
-    if (started) return;
-    started = true;
-    steps.drain();
-    logger.info({ signal, delayMs }, "Shutting down: the readiness probe now answers 503");
-    const hardExit = setTimeout(() => {
+    if (underway) return;
+    underway = true;
+
+    const watchdog = setTimeout(() => {
       logger.error({}, "Shutdown took too long; exiting");
       exit(1);
-    }, delayMs + timeoutMs);
-    hardExit.unref();
+    }, budgetMs);
+    watchdog.unref();
+    const end = (code: number): void => {
+      clearTimeout(watchdog);
+      exit(code);
+    };
+
+    steps.drain();
+    logger.info({ signal, delayMs }, "Shutting down: the readiness probe now answers 503");
     try {
-      if (delayMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      if (delayMs > 0) await wait(delayMs);
       await steps.closeServer();
       await steps.stopOpeningRetry();
       await steps.stopRelay();
-      logger.info({}, "Stopped");
-      clearTimeout(hardExit);
-      exit(0);
     } catch (error) {
       logger.error({ err: error }, "Shutdown failed");
-      clearTimeout(hardExit);
-      exit(1);
+      return end(1);
     }
+    logger.info({}, "Stopped");
+    end(0);
   };
 }

@@ -1,3 +1,4 @@
+import { DEFAULT_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AGE_DAYS } from "./adapters/retention.js";
 import type { MarketRules } from "./domain/market.js";
 
 // Settings are read once at startup. A bad value stops the process and names every problem; the value itself is never printed.
@@ -10,6 +11,10 @@ export const MAX_SHUTDOWN_DELAY_MS = 15_000;
 export const FUNDING_AMOUNT_LIMIT = 1_000_000;
 /** The longest MARKET_MIN_LEAD_MS: one week. */
 export const MAX_MIN_LEAD_MS = 7 * 24 * 3_600_000;
+
+/** How the fake funding client answers (local runs only). */
+export const FAKE_FUNDING_MODES = ["funded", "insufficient", "unknown"] as const;
+export type FakeFundingMode = (typeof FAKE_FUNDING_MODES)[number];
 
 export class ConfigError extends Error {
   constructor(readonly problems: readonly string[]) {
@@ -40,6 +45,17 @@ export interface Config {
   logLevel: string;
   marketRules: MarketRules;
   auth: AuthConfig;
+  /** How the fake funding client answers; only APP_ENV=local may set it. */
+  fakeFundingMode: FakeFundingMode;
+  /** How often the outbox relay polls for unpublished events. */
+  outboxPollMs: number;
+  /**
+   * How long the broker keeps published events (STREAM_MAX_AGE_DAYS, 1 to 365 days, default 30). main.ts turns it into
+   * one number for everything that needs it, so they agree.
+   */
+  streamMaxAgeDays: number;
+  /** How often the opening-retry worker looks for due pending openings. */
+  openingRetryIntervalMs: number;
   /**
    * After SIGTERM the service first answers 503 on the readiness probe and keeps serving for this long, so that the
    * load balancer stops sending requests; only then does it close the server.
@@ -109,13 +125,13 @@ function readerOf(source: Source, problems: string[]) {
     }
     return { logLevel, marketRules: { fundingMin, fundingMax, minLeadMs } };
   };
-  return { text, integer, url, runtime };
+  return { text, integer, choice, url, runtime };
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const problems: string[] = [];
   const read = readerOf(env, problems);
-  const { text, integer, url } = read;
+  const { text, integer, url, choice } = read;
 
   const appEnv = text("APP_ENV") ?? "production";
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(appEnv)) problems.push("APP_ENV must be lowercase letters, digits and dashes");
@@ -138,6 +154,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     tenantClaim: text("AUTH_TENANT_CLAIM") ?? "organization",
   };
 
+  const fakeFundingMode = choice("FAKE_FUNDING_MODE", FAKE_FUNDING_MODES, "funded");
+  if (!isLocal && text("FAKE_FUNDING_MODE") !== undefined) problems.push("FAKE_FUNDING_MODE is only allowed with APP_ENV=local");
+
   const config: Config = {
     appEnv,
     isLocal,
@@ -145,6 +164,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     logLevel: runtime.logLevel,
     marketRules: runtime.marketRules,
     auth,
+    fakeFundingMode,
+    outboxPollMs: integer("OUTBOX_POLL_MS", 300, 50, 60_000),
+    streamMaxAgeDays: integer("STREAM_MAX_AGE_DAYS", DEFAULT_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS),
+    openingRetryIntervalMs: integer("OPENING_RETRY_INTERVAL_MS", 5000, 100, 600_000),
     // Nobody routes traffic to a local run, so it does not wait.
     shutdownDelayMs: integer("SHUTDOWN_DELAY_MS", isLocal ? 0 : 5000, 0, MAX_SHUTDOWN_DELAY_MS),
   };

@@ -5,7 +5,9 @@ export type DomainErrorCode =
   | "invalid_close_time"
   | "invalid_starting_price"
   | "invalid_funding_amount"
-  | "invalid_tenant_id";
+  | "invalid_outcome"
+  | "invalid_tenant_id"
+  | "invalid_transition";
 
 export class DomainError extends Error {
   constructor(

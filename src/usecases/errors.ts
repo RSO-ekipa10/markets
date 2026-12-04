@@ -1,8 +1,8 @@
 import { DomainError } from "../domain/errors.js";
 
 // Errors of the use cases, free of HTTP: src/web alone turns them into status codes (validation 400, forbidden 403,
-// not_found 404, unavailable 503 with Retry-After).
-export type UseCaseErrorKind = "validation" | "forbidden" | "not_found" | "unavailable";
+// not_found 404, conflict 409, bad_gateway 502, unavailable 503 with Retry-After).
+export type UseCaseErrorKind = "validation" | "forbidden" | "not_found" | "conflict" | "bad_gateway" | "unavailable";
 
 /** A field of a rejected request and what is wrong with it. */
 export interface FieldError {
@@ -49,6 +49,35 @@ export class NotFound extends UseCaseError {
   }
 }
 
+/** The request is fine, but the state of the market does not allow it. */
+export class Conflict extends UseCaseError {
+  constructor(code: string, message: string) {
+    super("conflict", code, message);
+  }
+}
+
+/** The market is not in a state that allows the action (code invalid_state). */
+export function invalidState(message: string): Conflict {
+  return new Conflict("invalid_state", message);
+}
+
+/** The creator's credits do not cover the funding; the market is back in draft. */
+export class InsufficientCredits extends UseCaseError {
+  constructor(message = "The creator does not have enough credits to fund the market; it is back in draft") {
+    super("conflict", "insufficient_credits", message);
+  }
+}
+
+/** Trading refused the funding request itself; nothing was funded and the market is back in draft. */
+export class FundingRejected extends UseCaseError {
+  constructor(
+    readonly upstreamStatus: number,
+    message = "Trading rejected the funding request; the market is back in draft",
+  ) {
+    super("bad_gateway", "funding_rejected", message);
+  }
+}
+
 /** Worth retrying after `retryAfterSeconds` (HTTP 503 with Retry-After). */
 export class Unavailable extends UseCaseError {
   constructor(
@@ -57,6 +86,13 @@ export class Unavailable extends UseCaseError {
     readonly retryAfterSeconds: number,
   ) {
     super("unavailable", code, message);
+  }
+}
+
+/** Trading could not be called and nothing was sent; the market is back in draft. */
+export class TradingUnavailable extends Unavailable {
+  constructor(retryAfterSeconds: number) {
+    super("trading_unavailable", "Trading is unavailable and the funding was not sent; the market is back in draft", retryAfterSeconds);
   }
 }
 
@@ -78,8 +114,11 @@ export function fromDomainError(error: DomainError): UseCaseError {
     case "invalid_close_time":
     case "invalid_starting_price":
     case "invalid_funding_amount":
+    case "invalid_outcome":
     case "invalid_tenant_id":
       return new ValidationFailed([{ field: error.field ?? "request", message: error.message }]);
+    case "invalid_transition":
+      return invalidState(error.message);
   }
 }
 

@@ -1,13 +1,45 @@
+import { eventSubject } from "../domain/events.js";
+import type { CloudEvent, EventContext, EventName } from "../domain/events.js";
 import { MARKET_STATUSES, TRADER_VISIBLE_STATUSES } from "../domain/market.js";
 import type { MarketStatus } from "../domain/market.js";
 import { Forbidden, ValidationFailed } from "./errors.js";
-import type { MarketRole } from "./ports.js";
+import type { Caller, IdGenerator, MarketRole, OutboxMessage } from "./ports.js";
 
 export const DEFAULT_PAGE_SIZE = 20;
 export const MAX_PAGE_SIZE = 100;
 
 /** The inbox consumer name of the TenantCreated handler. */
 export const TENANT_CREATED_CONSUMER = "tenant-created";
+
+// The opening saga (DM-19). The retry worker claims PENDING_OPENING_BATCH rows every OPENING_RETRY_INTERVAL_MS and
+// leases them for OPENING_LEASE_MS; the request that begins an opening leases its own row for the same time.
+export const OPENING_LEASE_MS = 60_000;
+export const PENDING_OPENING_BATCH = 5;
+/** The longest wait between two funding calls whose outcome stayed unknown. */
+export const OPENING_MAX_RETRY_DELAY_MS = 300_000;
+
+/**
+ * The wait before the next funding call of a market whose outcome is still unknown, given the number of unknown
+ * outcomes so far, this one included: 2 s, 4 s, 8 s and so on up to 300 s. There is no give-up: the idempotency key
+ * makes every repeat safe, and the credits may have been taken already.
+ */
+export function openingRetryDelayMs(attempts: number): number {
+  const exponent = Math.max(1, Math.min(attempts, 30));
+  return Math.min(2 ** exponent * 1000, OPENING_MAX_RETRY_DELAY_MS);
+}
+
+/** The idempotency key of a market's funding: its id, the same for the request and for every retry. */
+export function fundingIdempotencyKey(marketId: string): string {
+  return marketId;
+}
+
+export function eventContext(deps: { ids: IdGenerator }, caller: Pick<Caller, "correlationId" | "causationId">, now: Date): EventContext {
+  return { eventId: deps.ids.newId(), now, correlationId: caller.correlationId, causationId: caller.causationId };
+}
+
+export function outboxMessage(name: EventName, event: CloudEvent<unknown>, aggregateId: string, now: Date): OutboxMessage {
+  return { id: event.id, aggregateId, subject: eventSubject(name, event.tenantid), type: event.type, payload: event, createdAt: now };
+}
 
 /** Whether a role may see a market in this status: traders see open, closed and resolved markets only. */
 export function canSee(role: MarketRole, status: MarketStatus): boolean {
@@ -24,7 +56,7 @@ export function visibleStatuses(role: MarketRole, requested: MarketStatus | unde
   return [requested];
 }
 
-/** Writing is for tenant admins only. */
+/** Writing (create, open, close, resolve) is for tenant admins only. */
 export function requireTenantAdmin(role: MarketRole): void {
   if (role !== "tenant-admin") throw new Forbidden("The tenant-admin role is required");
 }

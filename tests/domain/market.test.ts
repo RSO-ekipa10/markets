@@ -2,10 +2,19 @@ import { describe, expect, it } from "vitest";
 import { DomainError } from "../../src/domain/errors.js";
 import {
   MAX_CLOSE_AHEAD_MS,
+  MARKET_STATUSES,
+  beginOpening,
+  canTransition,
+  closeMarket,
+  completeOpening,
   isMarketStatus,
+  isOutcome,
   newMarket,
   noStartingPrice,
   parseDateTime,
+  parseOutcome,
+  resolveMarket,
+  revertOpening,
   validateCloseTime,
   validateDescription,
   validateFundingAmount,
@@ -166,5 +175,55 @@ describe("isMarketStatus", () => {
     expect(["draft", "opening", "open", "closed", "resolved"].every(isMarketStatus)).toBe(true);
     expect(isMarketStatus("cancelled")).toBe(false);
     expect(isMarketStatus(undefined)).toBe(false);
+  });
+});
+
+describe("outcomes and statuses", () => {
+  it("knows YES and NO as outcomes and nothing else", () => {
+    expect(isOutcome("YES") && isOutcome("NO")).toBe(true);
+    for (const other of ["yes", "DRAW", "", 1, null, undefined]) expect(isOutcome(other), String(other)).toBe(false);
+    expect(parseOutcome("NO")).toBe("NO");
+    const error = domainError(() => parseOutcome("MAYBE"));
+    expect(error).toMatchObject({ code: "invalid_outcome", field: "outcome" });
+  });
+});
+
+describe("the state machine", () => {
+  const draft = newMarket(input, rules);
+  const later = new Date(now.getTime() + 60_000);
+
+  it("allows draft -> opening -> open -> closed -> resolved and opening -> draft, and nothing else", () => {
+    const allowed = new Set(["draft>opening", "opening>open", "opening>draft", "open>closed", "closed>resolved"]);
+    for (const from of MARKET_STATUSES) {
+      for (const to of MARKET_STATUSES) expect(canTransition(from, to), `${from} > ${to}`).toBe(allowed.has(`${from}>${to}`));
+    }
+  });
+
+  it("raises the version by one at every transition and sets only what the transition owns", () => {
+    const opening = beginOpening(draft, later);
+    expect(opening).toMatchObject({ status: "opening", version: 2, updatedAt: later, openedAt: null });
+    const open = completeOpening(opening, later);
+    expect(open).toMatchObject({ status: "open", version: 3, openedAt: later });
+    const closed = closeMarket(open, "admin-2", later);
+    expect(closed).toMatchObject({ status: "closed", version: 4, closedAt: later, closedBy: "admin-2", outcome: null });
+    const resolved = resolveMarket(closed, "NO", "admin-3", later);
+    expect(resolved).toMatchObject({ status: "resolved", version: 5, outcome: "NO", resolvedAt: later, resolvedBy: "admin-3" });
+    expect(draft).toMatchObject({ status: "draft", version: 1 });
+  });
+
+  it("sends an opening that was not funded back to draft, one version further", () => {
+    expect(revertOpening(beginOpening(draft, later), later)).toMatchObject({ status: "draft", version: 3, openedAt: null });
+  });
+
+  it("refuses a transition the machine does not allow", () => {
+    const closed = closeMarket(completeOpening(beginOpening(draft, later), later), "admin-1", later);
+    for (const attempt of [() => closeMarket(draft, "a", later), () => completeOpening(draft, later), () => revertOpening(draft, later), () => resolveMarket(draft, "YES", "a", later), () => beginOpening(closed, later)]) {
+      expect(domainError(attempt)).toMatchObject({ code: "invalid_transition", field: "status" });
+    }
+  });
+
+  it("checks the outcome of a resolution", () => {
+    const closed = closeMarket(completeOpening(beginOpening(draft, later), later), "admin-1", later);
+    expect(codeOf(() => resolveMarket(closed, "MAYBE" as never, "a", later))).toBe("invalid_outcome");
   });
 });

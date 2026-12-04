@@ -32,6 +32,10 @@ describe("loadConfig", () => {
         rolesClaim: "realm_access.roles",
         tenantClaim: "organization",
       },
+      fakeFundingMode: "funded",
+      outboxPollMs: 300,
+      streamMaxAgeDays: 30,
+      openingRetryIntervalMs: 5000,
       shutdownDelayMs: 5000,
     });
   });
@@ -48,6 +52,9 @@ describe("loadConfig", () => {
         SHUTDOWN_DELAY_MS: "0",
         AUTH_ROLES_CLAIM: "roles",
         AUTH_TENANT_CLAIM: "tenant",
+        OUTBOX_POLL_MS: "1000",
+        STREAM_MAX_AGE_DAYS: "7",
+        OPENING_RETRY_INTERVAL_MS: "250",
       }),
     ).toMatchObject({
       port: 9090,
@@ -55,6 +62,9 @@ describe("loadConfig", () => {
       marketRules: { fundingMin: 10, fundingMax: 500, minLeadMs: 0 },
       shutdownDelayMs: 0,
       auth: { rolesClaim: "roles", tenantClaim: "tenant" },
+      outboxPollMs: 1000,
+      streamMaxAgeDays: 7,
+      openingRetryIntervalMs: 250,
     });
   });
 
@@ -71,9 +81,10 @@ describe("loadConfig", () => {
   });
 
   it("lets APP_ENV=local run with the local token settings and no drain delay", () => {
-    expect(loadConfig({ APP_ENV: "local" })).toMatchObject({
+    expect(loadConfig({ APP_ENV: "local", FAKE_FUNDING_MODE: "insufficient" })).toMatchObject({
       isLocal: true,
       shutdownDelayMs: 0,
+      fakeFundingMode: "insufficient",
       auth: {
         jwksUrl: "http://localhost:8081/realms/chance/protocol/openid-connect/certs",
         issuer: "http://localhost:8081/realms/chance",
@@ -101,9 +112,24 @@ describe("loadConfig", () => {
       MARKET_FUNDING_MIN: "0",
       MARKET_MIN_LEAD_MS: "604800001",
       SHUTDOWN_DELAY_MS: String(MAX_SHUTDOWN_DELAY_MS + 1),
+      FAKE_FUNDING_MODE: "sometimes",
     });
-    expect(problems).toHaveLength(6);
+    expect(problems).toHaveLength(8);
     expect(problems.join("\n")).not.toMatch(/Prod!/);
+  });
+
+  it("reads STREAM_MAX_AGE_DAYS as 1 to 365 days and refuses the rest", () => {
+    expect(loadConfig({ ...production, STREAM_MAX_AGE_DAYS: "1" }).streamMaxAgeDays).toBe(1);
+    expect(loadConfig({ ...production, STREAM_MAX_AGE_DAYS: "365" }).streamMaxAgeDays).toBe(365);
+    for (const bad of ["0", "366", "1.5", "week"]) {
+      expect(problemsOf({ ...production, STREAM_MAX_AGE_DAYS: bad }), bad).toEqual(["STREAM_MAX_AGE_DAYS must be an integer from 1 to 365"]);
+    }
+  });
+
+  it("allows FAKE_FUNDING_MODE only with APP_ENV=local, and names it without repeating the value", () => {
+    expect(loadConfig({ APP_ENV: "local", FAKE_FUNDING_MODE: "unknown" }).fakeFundingMode).toBe("unknown");
+    const problems = problemsOf({ ...production, FAKE_FUNDING_MODE: "unknown" });
+    expect(problems).toEqual(["FAKE_FUNDING_MODE is only allowed with APP_ENV=local"]);
   });
 
   it("refuses a minimum funding above the maximum", () => {

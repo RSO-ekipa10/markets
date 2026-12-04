@@ -1,11 +1,23 @@
 import type { Market } from "../../domain/market.js";
-import type { InboxEntry, Logger, MarketRepository, SharedRepositories, Store, TenantRepositories, TenantStore } from "../../usecases/ports.js";
+import type {
+  InboxEntry,
+  Logger,
+  MarketRepository,
+  OutboxRow,
+  PendingOpening,
+  SharedRepositories,
+  Store,
+  TenantRepositories,
+  TenantStore,
+} from "../../usecases/ports.js";
 
-/** Everything the store holds: the tenant registry, the markets, the inbox. */
+/** Everything the store holds: the tenant registry, the markets, the outbox, the inbox and the pending openings. */
 export interface MemorySnapshot {
   tenants: string[];
   markets: Market[];
+  outbox: OutboxRow[];
   inbox: InboxEntry[];
+  pendingOpenings: PendingOpening[];
 }
 
 type State = MemorySnapshot;
@@ -16,12 +28,48 @@ interface Access {
   run: <T>(operation: () => T) => Promise<T>;
 }
 
-const emptyState = (): State => ({ tenants: [], markets: [], inbox: [] });
+const emptyState = (): State => ({ tenants: [], markets: [], outbox: [], inbox: [], pendingOpenings: [] });
 
 const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 function sharedRepositories({ state, run }: Access): SharedRepositories {
   return {
+    outbox: {
+      add: (message) =>
+        run(() => {
+          state().outbox.push({ ...message, publishedAt: null, attempts: 0, lastError: null });
+        }),
+      // Transactions run one by one, so no other claim can interleave and the rows need no hold.
+      claimBatch: (limit) =>
+        run(() =>
+          state()
+            .outbox.filter((row) => row.publishedAt === null)
+            .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+            .slice(0, limit)
+            .map((row) => structuredClone(row)),
+        ),
+      markPublished: (id, at) =>
+        run(() => {
+          const row = state().outbox.find((candidate) => candidate.id === id);
+          if (row) row.publishedAt = at;
+        }),
+      markFailed: (id, error) =>
+        run(() => {
+          const row = state().outbox.find((candidate) => candidate.id === id);
+          if (row) {
+            row.attempts += 1;
+            row.lastError = error;
+          }
+        }),
+      purgePublished: (olderThan) =>
+        run(() => {
+          const rows = state().outbox;
+          const kept = rows.filter((row) => row.publishedAt === null || row.publishedAt.getTime() >= olderThan.getTime());
+          const purged = rows.length - kept.length;
+          rows.splice(0, rows.length, ...kept);
+          return purged;
+        }),
+    },
     inbox: {
       // An entry is identified by (consumer, event id); a second one with the same pair changes nothing.
       record: (entry) =>
@@ -48,6 +96,52 @@ function sharedRepositories({ state, run }: Access): SharedRepositories {
         }),
       isRegistered: (tenantId) => run(() => state().tenants.includes(tenantId)),
     },
+    pendingOpenings: {
+      add: (row) =>
+        run(() => {
+          const rows = state().pendingOpenings;
+          if (!state().tenants.includes(row.tenantId)) throw new Error(`The tenant ${row.tenantId} is not registered`);
+          if (rows.some((existing) => existing.tenantId === row.tenantId && existing.marketId === row.marketId)) {
+            throw new Error(`The market ${row.marketId} has a pending opening already`);
+          }
+          rows.push({
+            tenantId: row.tenantId,
+            marketId: row.marketId,
+            correlationId: row.correlationId,
+            causationId: row.causationId,
+            attempts: 0,
+            nextAttemptAt: row.now,
+            leaseUntil: row.leaseUntil,
+            lastError: null,
+            createdAt: row.now,
+          });
+        }),
+      remove: (tenantId, marketId) =>
+        run(() => {
+          const rows = state().pendingOpenings;
+          const kept = rows.filter((row) => !(row.tenantId === tenantId && row.marketId === marketId));
+          rows.splice(0, rows.length, ...kept);
+        }),
+      reschedule: (tenantId, marketId, retryAt, error) =>
+        run(() => {
+          const row = state().pendingOpenings.find((candidate) => candidate.tenantId === tenantId && candidate.marketId === marketId);
+          if (!row) return;
+          row.attempts += 1;
+          row.nextAttemptAt = retryAt;
+          row.leaseUntil = null;
+          row.lastError = error;
+        }),
+      // Due and not leased at `now`, earliest due first; the rows taken are leased at once.
+      claim: (limit, leaseUntil, now) =>
+        run(() => {
+          const due = state()
+            .pendingOpenings.filter((row) => row.nextAttemptAt.getTime() <= now.getTime() && (row.leaseUntil === null || row.leaseUntil.getTime() <= now.getTime()))
+            .sort((a, b) => a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime() || compare(a.tenantId + a.marketId, b.tenantId + b.marketId))
+            .slice(0, limit);
+          for (const row of due) row.leaseUntil = leaseUntil;
+          return due.map((row) => structuredClone(row));
+        }),
+    },
   };
 }
 
@@ -71,6 +165,16 @@ function marketRepository(tenantId: string, { state, run }: Access): MarketRepos
           .slice(0, query.limit)
           .map((market) => structuredClone(market)),
       ),
+    update: (market, expected) =>
+      run(() => {
+        const rows = state().markets;
+        const index = rows.findIndex(
+          (row) => row.id === market.id && row.tenantId === tenantId && row.status === expected.status && row.version === expected.version,
+        );
+        if (index === -1) return false;
+        rows[index] = structuredClone(market);
+        return true;
+      }),
   };
 }
 

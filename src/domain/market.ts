@@ -143,6 +143,15 @@ export function validateFundingAmount(amount: unknown, rules: MarketRules): numb
   throw new DomainError("invalid_funding_amount", `fundingAmount must be an integer from ${rules.fundingMin} to ${rules.fundingMax}`, "fundingAmount");
 }
 
+export function isOutcome(value: unknown): value is Outcome {
+  return typeof value === "string" && (OUTCOMES as readonly string[]).includes(value);
+}
+
+export function parseOutcome(value: unknown): Outcome {
+  if (!isOutcome(value)) throw new DomainError("invalid_outcome", `outcome must be one of: ${OUTCOMES.join(", ")}`, "outcome");
+  return value;
+}
+
 export function isMarketStatus(value: unknown): value is MarketStatus {
   return typeof value === "string" && (MARKET_STATUSES as readonly string[]).includes(value);
 }
@@ -181,4 +190,50 @@ export function newMarket(input: NewMarketInput, rules: MarketRules): Market {
     resolvedAt: null,
     resolvedBy: null,
   };
+}
+
+// The state machine (DM-19): draft -> opening -> open -> closed -> resolved. An opening that funding did not settle
+// goes back to draft. Everything else is an invalid transition (a 409 at the edge).
+const NEXT: Record<MarketStatus, readonly MarketStatus[]> = {
+  draft: ["opening"],
+  opening: ["open", "draft"],
+  open: ["closed"],
+  closed: ["resolved"],
+  resolved: [],
+};
+
+export function canTransition(from: MarketStatus, to: MarketStatus): boolean {
+  return NEXT[from].includes(to);
+}
+
+function transition(market: Market, to: MarketStatus, now: Date, changes: Partial<Market> = {}): Market {
+  if (!canTransition(market.status, to)) {
+    throw new DomainError("invalid_transition", `A market that is ${market.status} cannot become ${to}`, "status");
+  }
+  return { ...market, ...changes, status: to, version: market.version + 1, updatedAt: now };
+}
+
+/** draft -> opening: the funding call is about to be made. */
+export function beginOpening(market: Market, now: Date): Market {
+  return transition(market, "opening", now);
+}
+
+/** opening -> open: the funding was taken. */
+export function completeOpening(market: Market, now: Date): Market {
+  return transition(market, "open", now, { openedAt: now });
+}
+
+/** opening -> draft: nothing was taken; the creator may try again. */
+export function revertOpening(market: Market, now: Date): Market {
+  return transition(market, "draft", now);
+}
+
+/** open -> closed. */
+export function closeMarket(market: Market, closedBy: string, now: Date): Market {
+  return transition(market, "closed", now, { closedAt: now, closedBy });
+}
+
+/** closed -> resolved with the outcome. */
+export function resolveMarket(market: Market, outcome: Outcome, resolvedBy: string, now: Date): Market {
+  return transition(market, "resolved", now, { outcome: parseOutcome(outcome), resolvedAt: now, resolvedBy });
 }

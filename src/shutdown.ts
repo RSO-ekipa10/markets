@@ -8,6 +8,10 @@ export interface ShutdownSteps {
   drain(): void;
   /** Stop accepting connections and finish the requests already in flight. */
   closeServer(): Promise<void>;
+  /** Stops the opening-retry worker: it finishes the row in progress, and the others come back when their lease ends. */
+  stopOpeningRetry(): Promise<void>;
+  /** Stops the outbox relay: it finishes the batch it is publishing. */
+  stopRelay(): Promise<void>;
 }
 
 export interface ShutdownOptions {
@@ -29,8 +33,10 @@ export function registerShutdownSignals(
 }
 
 /**
- * SIGTERM or SIGINT. Readiness flips to 503, the process keeps working for delayMs so the load balancer can
- * stop sending traffic, then the server closes. A second signal is ignored. A stuck close exits 1.
+ * SIGTERM or SIGINT. Readiness flips to 503 and the process keeps working for delayMs so the load balancer can stop
+ * sending traffic. Then the server closes, and after it the retry worker and the relay stop: a request in flight may
+ * still write what they read. A second signal is ignored. A step that fails, or a stuck one, exits 1 and the later
+ * steps do not run.
  */
 export function createShutdown(steps: ShutdownSteps, options: ShutdownOptions): (signal: string) => Promise<void> {
   const { logger, delayMs, exit } = options;
@@ -50,6 +56,8 @@ export function createShutdown(steps: ShutdownSteps, options: ShutdownOptions): 
     try {
       if (delayMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
       await steps.closeServer();
+      await steps.stopOpeningRetry();
+      await steps.stopRelay();
       logger.info({}, "Stopped");
       clearTimeout(hardExit);
       exit(0);

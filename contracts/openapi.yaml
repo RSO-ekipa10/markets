@@ -3,8 +3,8 @@ info:
   title: Chance markets API
   version: 0.1.0
   description: |
-    Prediction markets of one tenant: tenant admins create a market, and members of the tenant list and read the
-    markets they may see.
+    Prediction markets of one tenant: tenant admins create a market, open it (its creator's credits fund it in
+    trading), close it and resolve it; members of the tenant list and read the markets they may see.
 
     - Every endpoint except the health probes needs a bearer JWT issued by the identity provider.
     - The tenant of the caller comes only from the token (claim `organization`), never from the request. A market of
@@ -17,13 +17,19 @@ info:
       organization's group in `organization.<alias>.groups`, `/tenant-admin` or `/trader`; `platform-admin` stays a
       realm role. A `trader` or `tenant-admin` in the realm roles counts for nothing.
     - Errors are RFC 9457 `application/problem+json` with a stable `code`; the problem `type` is
-      `urn:chance:problem:<code with dashes>`, for example `urn:chance:problem:tenant-not-ready`.
+      `urn:chance:problem:<code with dashes>`, for example `urn:chance:problem:insufficient-credits`.
     - A token that is wrong is answered `401`. Every authenticated endpoint may answer `503` with `Retry-After`: the
-      identity provider's signing keys cannot be fetched (`identity_provider_unavailable`), or the caller's tenant is
-      still being set up in this service (`tenant_not_ready`).
+      identity provider's signing keys cannot be fetched (`identity_provider_unavailable`), the caller's tenant is
+      still being set up in this service (`tenant_not_ready`), or, when opening, trading cannot be called and nothing
+      was sent (`trading_unavailable`).
     - Every API answer carries `Cache-Control: private, no-store` and `X-Correlation-Id` (the caller's own, when it sent
       a valid one).
-    - Every change of a market raises its `version` by one (DM-04).
+    - Opening is a saga (DM-19): the market becomes `opening`, trading's funding endpoint is called with the market id
+      as `Idempotency-Key`, and the outcome decides: `open` (200), back to `draft` (409, 502 or 503), or still
+      `opening` (202) while the outcome is unknown; a background worker then repeats the same call until it knows.
+      Every change of a market raises its `version` by one (DM-04).
+    - Opening, closing and resolving each publish an event (MarketOpened, MarketClosed, MarketResolved), described in
+      `contracts/asyncapi.yaml`.
 servers:
   - url: http://localhost:8080
     description: Local run
@@ -128,6 +134,144 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/markets/{id}/open:
+    post:
+      tags: [Markets]
+      operationId: openMarket
+      summary: Open a draft market (funded by its creator)
+      description: |
+        Tenant admin, and only the market's creator (their credits fund it). No request body. The market becomes
+        `opening`, then trading is asked to take `fundingAmount` credits from the creator with the market id as
+        `Idempotency-Key`:
+
+        - funded: the market is `open` (200) and MarketOpened is published;
+        - insufficient credits: back in `draft` (409, code `insufficient_credits`);
+        - trading rejected the request with another 4xx: back in `draft`, nothing funded (502, code `funding_rejected`);
+        - trading could not be called and nothing was sent: back in `draft` (503, code `trading_unavailable`, with
+          `Retry-After`);
+        - anything else (timeout, network error, a 5xx after the retries): the outcome is unknown, the market stays
+          `opening` (202) and the service repeats the same call in the background until it knows.
+
+        A market that is already `opening` answers 202 at once, without a new call.
+      parameters:
+        - $ref: '#/components/parameters/MarketId'
+      responses:
+        '200':
+          description: Funded; the market is open
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Market'
+        '202':
+          description: The funding outcome is unknown; the market stays opening and is retried in the background
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Market'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Not a tenant admin, or not the creator of the market (code `forbidden`)
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            The market is not a draft (code `invalid_state`), or the creator lacks the credits (code
+            `insufficient_credits`, type `urn:chance:problem:insufficient-credits`): the market is back in draft
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: |
+            Trading rejected the funding request (code `funding_rejected`, type `urn:chance:problem:funding-rejected`):
+            nothing was funded and the market is back in draft
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/markets/{id}/close:
+    post:
+      tags: [Markets]
+      operationId: closeMarket
+      summary: Close an open market
+      description: Any tenant admin of the tenant. No request body. Publishes MarketClosed.
+      parameters:
+        - $ref: '#/components/parameters/MarketId'
+      responses:
+        '200':
+          description: The market is closed
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Market'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/InvalidState'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/markets/{id}/resolve:
+    post:
+      tags: [Markets]
+      operationId: resolveMarket
+      summary: Resolve a closed market
+      description: |
+        Any tenant admin of the tenant, only from `closed`. Sets the outcome (`YES` or `NO`) and publishes
+        MarketResolved.
+      parameters:
+        - $ref: '#/components/parameters/MarketId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveMarketRequest'
+      responses:
+        '200':
+          description: The market is resolved
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControl'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Market'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/InvalidState'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
   /health/startup:
@@ -269,6 +413,12 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
+    InvalidState:
+      description: The market is not in a status that allows this action (code `invalid_state`)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
     ServiceUnavailable:
       description: |
         Try again after the time in `Retry-After`. The code says why:
@@ -276,6 +426,8 @@ components:
           cannot be checked. The token is not necessarily wrong; a wrong one (expired, bad signature, wrong issuer or
           audience, unknown key id, malformed) is answered `401`.
         - `tenant_not_ready`: the caller's tenant is still being set up in this service.
+        - `trading_unavailable` (opening only): trading could not be called and nothing was sent; the market is back
+          in draft.
       headers:
         Retry-After:
           description: Seconds to wait before the request is repeated
@@ -456,3 +608,10 @@ components:
           minimum: 1
           description: Whole credits within the configured bounds (default 100 to 100000)
           examples: [1000]
+    ResolveMarketRequest:
+      type: object
+      additionalProperties: false
+      required: [outcome]
+      properties:
+        outcome:
+          $ref: '#/components/schemas/Outcome'

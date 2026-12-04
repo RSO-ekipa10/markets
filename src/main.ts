@@ -1,13 +1,23 @@
 import { createRemoteJWKSet } from "jose";
+import { FakeFundingClient } from "./adapters/memory/fake-funding-client.js";
+import { MemoryEventPublisher } from "./adapters/memory/memory-publisher.js";
 import { MemoryStore } from "./adapters/memory/memory-store.js";
+import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
+import { OutboxRelay } from "./adapters/outbox/relay.js";
 import { RuntimeSettingsHolder } from "./adapters/runtime-config.js";
+import { streamMaxAgeMs } from "./adapters/retention.js";
 import { randomIds, systemClock } from "./adapters/system.js";
 import { ConfigError, loadConfig, runtimeSettingsOf } from "./config.js";
 import { createLogger } from "./logger.js";
 import { createShutdown, registerShutdownSignals } from "./shutdown.js";
+import { CloseMarket } from "./usecases/close-market.js";
 import { CreateMarket } from "./usecases/create-market.js";
+import { FinishOpening } from "./usecases/finish-opening.js";
 import { GetMarket } from "./usecases/get-market.js";
 import { ListMarkets } from "./usecases/list-markets.js";
+import { OpenMarket } from "./usecases/open-market.js";
+import { ResolveMarket } from "./usecases/resolve-market.js";
+import { RetryOpening } from "./usecases/retry-opening.js";
 import { buildApp } from "./web/app.js";
 
 async function main(): Promise<void> {
@@ -31,6 +41,17 @@ async function main(): Promise<void> {
   const store = new MemoryStore({ autoProvision: true, logger });
   const deps = { store, clock: systemClock, ids: randomIds, logger };
 
+  // One max age for the relay's purge and for everything else that keeps events, so that they agree.
+  const streamMaxAge = streamMaxAgeMs(config.streamMaxAgeDays);
+  logger.warn({}, "Publishing events in memory: they are only logged");
+  const publisher = new MemoryEventPublisher(logger);
+  logger.warn({ mode: config.fakeFundingMode }, "Using a fake funding client");
+  const funding = new FakeFundingClient(config.fakeFundingMode);
+
+  // A request and the retry worker settle an opening through the same FinishOpening (DM-19).
+  const finishOpening = new FinishOpening({ ...deps, funding });
+  const retryOpening = new RetryOpening(finishOpening, logger);
+
   let shuttingDown = false;
   const app = buildApp({
     logger,
@@ -38,6 +59,9 @@ async function main(): Promise<void> {
       createMarket: new CreateMarket(deps, rules),
       listMarkets: new ListMarkets(store),
       getMarket: new GetMarket(store),
+      openMarket: new OpenMarket(deps, finishOpening),
+      closeMarket: new CloseMarket(deps),
+      resolveMarket: new ResolveMarket(deps),
     },
     auth: {
       issuer: config.auth.issuer,
@@ -49,7 +73,13 @@ async function main(): Promise<void> {
     health: { ping: () => store.ping(), isDraining: () => shuttingDown },
   });
 
+  // The relay publishes the outbox; the worker settles openings whose funding call had no answer.
+  const relay = new OutboxRelay({ store, publisher, clock: systemClock, logger, pollMs: config.outboxPollMs, streamMaxAgeMs: streamMaxAge });
+  const openingRetry = new OpeningRetryWorker({ store, retry: retryOpening, clock: systemClock, logger, intervalMs: config.openingRetryIntervalMs });
+
   await app.listen({ port: config.port, host: "0.0.0.0" });
+  relay.start();
+  openingRetry.start();
   logger.info({ port: config.port }, "Listening");
 
   const shutdown = createShutdown(
@@ -58,6 +88,8 @@ async function main(): Promise<void> {
         shuttingDown = true;
       },
       closeServer: () => app.close(),
+      stopOpeningRetry: () => openingRetry.stop(),
+      stopRelay: () => relay.stop(),
     },
     { logger, delayMs: config.shutdownDelayMs, exit: (code) => process.exit(code) },
   );

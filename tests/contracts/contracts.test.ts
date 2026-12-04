@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { openapi } from "../support/contracts.js";
-import { createHarness } from "../support/harness.js";
+import { eventSubject, marketClosedEvent, marketOpenedEvent, marketResolvedEvent } from "../../src/domain/events.js";
+import type { EventName } from "../../src/domain/events.js";
+import type { Market } from "../../src/domain/market.js";
+import { asyncapi, eventErrors, openapi } from "../support/contracts.js";
+import { TENANT_A } from "../support/fakes.js";
+import { asAdmin, call, closedMarket, createHarness } from "../support/harness.js";
 
 const METHODS = ["get", "post", "put", "patch", "delete"];
 
@@ -30,7 +34,7 @@ describe("contracts/openapi.yaml", () => {
       .sort();
     await harness.app.close();
 
-    expect(registered).toHaveLength(6);
+    expect(registered).toHaveLength(9);
     expect(registered).toEqual(documented);
   });
 
@@ -64,7 +68,7 @@ describe("contracts/openapi.yaml", () => {
     for (const { path, method, operation } of authenticated) {
       expect(operation.responses["503"], `${method} ${path}`).toEqual({ $ref: "#/components/responses/ServiceUnavailable" });
     }
-    expect(authenticated).toHaveLength(3);
+    expect(authenticated).toHaveLength(6);
   });
 
   it("documents the problem+json answer of every error status", () => {
@@ -77,12 +81,88 @@ describe("contracts/openapi.yaml", () => {
     }
   });
 
-  it("documents Cache-Control on every success answer of the API", () => {
+  it("documents Cache-Control on every success answer of the API, and the answers of opening a market", () => {
     for (const { path, method, operation } of operations().filter(({ operation }) => !isOpen(operation))) {
       for (const [status, response] of Object.entries(operation.responses)) {
         if (!status.startsWith("2")) continue;
         expect(response.headers?.["Cache-Control"], `${method} ${path} ${status}`).toEqual({ $ref: "#/components/headers/CacheControl" });
       }
     }
+    const open = openapi["paths"]["/v1/markets/{id}/open"].post.responses as Record<string, unknown>;
+    expect(Object.keys(open).sort()).toEqual(["200", "202", "400", "401", "403", "404", "409", "502", "503"]);
+  });
+});
+
+describe("contracts/asyncapi.yaml", () => {
+  const ctx = { eventId: "018f3c1e-7a00-7000-8000-000000000001", now: new Date("2026-11-01T10:00:00.000Z"), correlationId: "corr-1", causationId: "req-1" };
+  const market = (status: Market["status"], extra: Partial<Market> = {}): Market => ({
+    id: "018f3c1e-7a00-7000-8000-000000000011",
+    tenantId: TENANT_A,
+    question: "Will the new bridge open before 2027?",
+    description: "",
+    closeTime: new Date("2026-12-01T10:00:00.000Z"),
+    startingPrice: 0.4,
+    fundingAmount: 500,
+    status,
+    outcome: null,
+    version: 3,
+    createdBy: "admin-1",
+    createdAt: ctx.now,
+    updatedAt: ctx.now,
+    openedAt: ctx.now,
+    closedAt: null,
+    closedBy: null,
+    resolvedAt: null,
+    resolvedBy: null,
+    ...extra,
+  });
+
+  it("is AsyncAPI 3.0 with one channel and one send operation per published event, and the consumed TenantCreated", () => {
+    expect(asyncapi["asyncapi"]).toMatch(/^3.0./);
+    const names: EventName[] = ["MarketOpened", "MarketClosed", "MarketResolved"];
+    const channels = Object.values(asyncapi["channels"] as Record<string, { address: string }>).map((channel) => channel.address).sort();
+    expect(channels).toEqual([...names.map((name) => eventSubject(name, "{tenantId}")), "chance.tenants.TenantCreated.{tenantId}"].sort());
+    const actions = Object.values(asyncapi["operations"] as Record<string, { action: string }>).map((operation) => operation.action).sort();
+    expect(actions).toEqual(["receive", "send", "send", "send"]);
+  });
+
+  it("accepts what the three event builders produce", () => {
+    expect(eventErrors("MarketOpenedEvent", marketOpenedEvent(market("open"), ctx))).toEqual([]);
+    const closed = market("closed", { closedAt: ctx.now, closedBy: "admin-2", version: 4 });
+    expect(eventErrors("MarketClosedEvent", marketClosedEvent(closed, ctx))).toEqual([]);
+    const resolved = market("resolved", { closedAt: ctx.now, closedBy: "admin-2", resolvedAt: ctx.now, resolvedBy: "admin-2", outcome: "YES", version: 5 });
+    expect(eventErrors("MarketResolvedEvent", marketResolvedEvent(resolved, ctx))).toEqual([]);
+  });
+
+  it("accepts the events the use cases write to the outbox, in the order they were written", async () => {
+    const h = await createHarness();
+    const closed = await closedMarket(h, asAdmin("creator-1"));
+    await call(h, "POST", `/v1/markets/${closed["id"]}/resolve`, { token: asAdmin("creator-1"), body: { outcome: "NO" } });
+
+    const bySchema: Record<string, string> = {
+      "si.chance.markets.MarketOpened.v1": "MarketOpenedEvent",
+      "si.chance.markets.MarketClosed.v1": "MarketClosedEvent",
+      "si.chance.markets.MarketResolved.v1": "MarketResolvedEvent",
+    };
+    const rows = h.core.store.snapshot().outbox;
+    expect(rows.map((row) => row.type)).toEqual(Object.keys(bySchema));
+    for (const row of rows) {
+      expect(eventErrors(bySchema[row.type] ?? "", row.payload), row.type).toEqual([]);
+      expect(row.id).toBe(row.payload.id);
+      expect(row.subject).toBe(eventSubject(row.type.split(".")[3] as EventName, TENANT_A));
+    }
+    await h.app.close();
+  });
+
+  it("rejects an event that breaks the contract", () => {
+    const good = marketOpenedEvent(market("open"), ctx);
+    const { tenantid: _removed, ...withoutTenant } = good;
+    expect(eventErrors("MarketOpenedEvent", withoutTenant)).not.toEqual([]);
+    expect(eventErrors("MarketOpenedEvent", { ...good, specversion: "0.3" })).not.toEqual([]);
+    expect(eventErrors("MarketOpenedEvent", { ...good, type: "si.chance.markets.MarketClosed.v1" })).not.toEqual([]);
+    // A field the contract does not know, such as an e-mail address, must not slip into the data (DM-14).
+    expect(eventErrors("MarketOpenedEvent", { ...good, data: { ...good.data, email: "someone@example.test" } })).not.toEqual([]);
+    expect(eventErrors("MarketOpenedEvent", { ...good, id: "not-a-uuid" })).not.toEqual([]);
+    expect(eventErrors("MarketResolvedEvent", { ...marketResolvedEvent(market("resolved", { outcome: "YES", closedAt: ctx.now, resolvedAt: ctx.now, resolvedBy: "a", version: 5 }), ctx), data: { outcome: "MAYBE" } })).not.toEqual([]);
   });
 });

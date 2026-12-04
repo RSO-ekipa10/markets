@@ -126,4 +126,7 @@ export interface MarketUseCases {
   createMarket: CreateMarketUseCase;
   listMarkets: ListMarketsUseCase;
   getMarket: GetMarketUseCase;
+  openMarket: OpenMarketUseCase;
+  closeMarket: CloseMarketUseCase;
+  resolveMarket: ResolveMarketUseCase;
 }

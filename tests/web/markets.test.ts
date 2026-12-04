@@ -230,6 +230,9 @@ describe("a tenant that is not set up yet (503)", () => {
       ["GET", "/v1/markets", "/v1/markets", undefined],
       ["GET", "/v1/markets/018f3c1e-7a00-7000-8000-0000000000f3", "/v1/markets/{id}", undefined],
       ["POST", "/v1/markets", "/v1/markets", validMarket(h)],
+      ["POST", "/v1/markets/018f3c1e-7a00-7000-8000-0000000000f3/open", "/v1/markets/{id}/open", undefined],
+      ["POST", "/v1/markets/018f3c1e-7a00-7000-8000-0000000000f3/close", "/v1/markets/{id}/close", undefined],
+      ["POST", "/v1/markets/018f3c1e-7a00-7000-8000-0000000000f3/resolve", "/v1/markets/{id}/resolve", { outcome: "NO" }],
     ] as const;
     for (const [method, url, path, body] of requests) {
       const answer = await call(h, method, url, { token, ...(body === undefined ? {} : { body }) });

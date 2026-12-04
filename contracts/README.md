@@ -1,0 +1,51 @@
+# Contracts of the markets service
+
+The contracts are written first and the code follows them. Tests fail when the two differ.
+
+| File | What it says |
+|---|---|
+| `openapi.yaml` | OpenAPI 3.1: every HTTP endpoint, the bearer JWT scheme, `application/problem+json` errors and their codes, cursor pagination, the answers of opening a market (200, 202, 409, 502, 503) |
+| `asyncapi.yaml` | AsyncAPI 3.0: the three events the service publishes (MarketOpened, MarketClosed, MarketResolved) and the one it consumes (TenantCreated of the tenants service) |
+
+## For the authors of consuming services
+
+- **Where.** NATS JetStream, stream `MARKETS` (subjects `chance.markets.>`). One subject per event and tenant:
+  `chance.markets.<Event>.<tenantId>`, for example `chance.markets.MarketOpened.<tenantId>`. Subscribe with a
+  wildcard (`chance.markets.MarketOpened.*`) or to all of them (`chance.markets.>`).
+- **Format.** CloudEvents 1.0 in structured JSON mode: the message body is the whole event (`specversion`, `id`,
+  `source`, `type`, `subject`, `time`, `datacontenttype`, `data`) with the extension attributes `tenantid`,
+  `correlationid` and `causationid`. The CloudEvents `subject` is `market/<marketId>`.
+- **Types.** `si.chance.markets.MarketOpened.v1`, `si.chance.markets.MarketClosed.v1`,
+  `si.chance.markets.MarketResolved.v1`.
+- **Delivery is at least once.** Deduplicate by the event `id` (a UUIDv7, also sent in the NATS header
+  `Nats-Msg-Id`): store it in the same transaction as your change and skip a repeat.
+- **Version guard (DM-04).** Every event carries the market's `version` (1 at creation, +1 on every change). Update
+  your copy of a market only when the event's version is greater than the one you hold; an older or repeated event
+  then changes nothing.
+- **Order.** The events of one market arrive in the order they happened: they are written to the outbox in the
+  transaction of the change and published in that order to one stream. Do not depend on order between different
+  markets or tenants.
+- **Tenant.** Take the tenant from `tenantid`, never from the payload alone.
+- **Ignore unknown fields.** New fields are added as optional ones. A breaking change gets a new type
+  (`...MarketOpened.v2`) and is published next to the old one for a while.
+- **No personal data (DM-14).** Events carry ids (`creatorId`, `closedBy`, `resolvedBy` are identity provider
+  subjects). User names and e-mail addresses are never in them.
+- **Retention.** The stream keeps messages 30 days by default (`STREAM_MAX_AGE_DAYS` of the service, 1 to 365), so
+  a service that starts later still sees the events of that time and never older ones.
+
+## What markets consumes
+
+TenantCreated of the tenants service (stream `TENANTS`), through the durable pull consumer `markets` (filter
+`chance.tenants.TenantCreated.*`, explicit ack, deliver all):
+
+- One transaction stores the event id in the inbox (one consumer name per kind of event), creates the tenant's
+  schema if it is missing, applies every tenant migration and registers the tenant. The message is acknowledged
+  only after the commit.
+- A repeat of the same event id commits nothing new and is acknowledged.
+- A transient failure (the store does not answer) is negatively acknowledged with a delay, so the event comes back.
+- A malformed event or an unknown type is logged as a warning and acknowledged: a poison message never blocks the
+  consumer.
+- The tenant id comes from `tenantid` and must be a UUID; a `data.tenantId` that differs from it makes the event
+  malformed.
+- Until a tenant's TenantCreated is processed, its requests to markets answer `503` with `Retry-After` (code
+  `tenant_not_ready`).

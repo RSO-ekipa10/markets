@@ -100,6 +100,24 @@ export const schemas = {
     },
     response: { 201: market, ...errorResponses },
   },
+  openMarket: {
+    params: marketParams,
+    response: { 200: market, 202: market, ...errorResponses },
+  },
+  closeMarket: {
+    params: marketParams,
+    response: { 200: market, ...errorResponses },
+  },
+  resolveMarket: {
+    params: marketParams,
+    body: {
+      type: "object",
+      additionalProperties: false,
+      required: ["outcome"],
+      properties: { outcome: { type: "string", enum: [...OUTCOMES] } },
+    },
+    response: { 200: market, ...errorResponses },
+  },
   health: {
     response: {
       200: { type: "object", properties: { status: { type: "string" } } },

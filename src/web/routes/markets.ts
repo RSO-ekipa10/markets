@@ -73,4 +73,33 @@ export function registerMarketRoutes(app: FastifyInstance, useCases: UseCases, a
       return reply.code(201).header("location", `/v1/markets/${market.id}`).send(marketBody(market));
     },
   );
+
+  // 200: funded and open. 202: the funding outcome is unknown; the market stays opening and a worker repeats the call.
+  app.post<{ Params: IdParams }>(
+    "/v1/markets/:id/open",
+    { schema: schemas.openMarket, onRequest: authenticate, preValidation: tenantAdminHook },
+    async (request, reply) => {
+      const { market, state } = await useCases.openMarket.execute({ actor: actorOf(request), marketId: request.params.id.toLowerCase() });
+      return reply.code(state === "open" ? 200 : 202).send(marketBody(market));
+    },
+  );
+
+  app.post<{ Params: IdParams }>(
+    "/v1/markets/:id/close",
+    { schema: schemas.closeMarket, onRequest: authenticate, preValidation: tenantAdminHook },
+    async (request) => marketBody(await useCases.closeMarket.execute({ actor: actorOf(request), marketId: request.params.id.toLowerCase() })),
+  );
+
+  app.post<{ Params: IdParams; Body: { outcome: string } }>(
+    "/v1/markets/:id/resolve",
+    { schema: schemas.resolveMarket, onRequest: authenticate, preValidation: tenantAdminHook },
+    async (request) =>
+      marketBody(
+        await useCases.resolveMarket.execute({
+          actor: actorOf(request),
+          marketId: request.params.id.toLowerCase(),
+          outcome: request.body.outcome,
+        }),
+      ),
+  );
 }

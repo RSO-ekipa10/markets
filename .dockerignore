@@ -12,3 +12,4 @@ Dockerfile
 .gitignore
 .env
 *.md
+compose.yaml

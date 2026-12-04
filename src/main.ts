@@ -4,6 +4,7 @@ import { FakeFundingClient } from "./adapters/memory/fake-funding-client.js";
 import { MemoryEventPublisher } from "./adapters/memory/memory-publisher.js";
 import { MemoryStore } from "./adapters/memory/memory-store.js";
 import { NatsEventPublisher } from "./adapters/nats/nats-event-publisher.js";
+import { TenantCreatedConsumer } from "./adapters/nats/tenant-created-consumer.js";
 import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
 import { OutboxRelay } from "./adapters/outbox/relay.js";
 import { runMigrations } from "./adapters/postgres/migrate.js";
@@ -23,6 +24,7 @@ import { FinishOpening } from "./usecases/finish-opening.js";
 import { GetMarket } from "./usecases/get-market.js";
 import { ListMarkets } from "./usecases/list-markets.js";
 import { OpenMarket } from "./usecases/open-market.js";
+import { ProvisionTenant } from "./usecases/provision-tenant.js";
 import type { EventPublisher, FundingClient, Logger, Store } from "./usecases/ports.js";
 import { ResolveMarket } from "./usecases/resolve-market.js";
 import { RetryOpening } from "./usecases/retry-opening.js";
@@ -140,9 +142,13 @@ async function main(): Promise<void> {
     worstCallMs: worstFundingCallMs(config.funding),
   });
 
+  // Tenants arrive as TenantCreated events. A local run without a broker registers them on their first request instead.
+  const tenantCreated = config.natsUrl === null ? null : new TenantCreatedConsumer({ url: config.natsUrl, provision: new ProvisionTenant(deps), logger });
+
   await app.listen({ port: config.port, host: "0.0.0.0" });
   relay.start();
   openingRetry.start();
+  tenantCreated?.start();
   logger.info({ port: config.port }, "Listening");
 
   const shutdown = createShutdown(
@@ -151,6 +157,9 @@ async function main(): Promise<void> {
         shuttingDown = true;
       },
       closeServer: () => app.close(),
+      stopConsumer: async () => {
+        await tenantCreated?.stop();
+      },
       stopOpeningRetry: () => openingRetry.stop(),
       stopRelay: () => relay.stop(),
       closeEvents,

@@ -16,6 +16,10 @@ function recordingSteps(overrides: Partial<ShutdownSteps> = {}) {
       calls.push("closeServer");
       return Promise.resolve();
     },
+    stopConsumer: () => {
+      calls.push("stopConsumer");
+      return Promise.resolve();
+    },
     stopOpeningRetry: () => {
       calls.push("stopOpeningRetry");
       return Promise.resolve();
@@ -54,7 +58,7 @@ describe("createShutdown", () => {
     expect(calls).toEqual(["drain"]);
     await vi.advanceTimersByTimeAsync(1);
     await done;
-    expect(calls).toEqual(["drain", "closeServer", "stopOpeningRetry", "stopRelay", "closeEvents", "closeDatabase"]);
+    expect(calls).toEqual(["drain", "closeServer", "stopConsumer", "stopOpeningRetry", "stopRelay", "closeEvents", "closeDatabase"]);
     expect(exit).toHaveBeenCalledExactlyOnceWith(0);
   });
 
@@ -86,7 +90,7 @@ describe("createShutdown", () => {
     const exit = vi.fn();
     await createShutdown(steps, { logger: silent, delayMs: 0, exit })("SIGTERM");
     expect(exit).toHaveBeenCalledExactlyOnceWith(1);
-    expect(calls).toEqual(["drain", "closeServer", "stopOpeningRetry"]);
+    expect(calls).toEqual(["drain", "closeServer", "stopConsumer", "stopOpeningRetry"]);
     expect(calls).not.toContain("closeEvents");
     expect(calls).not.toContain("closeDatabase");
   });

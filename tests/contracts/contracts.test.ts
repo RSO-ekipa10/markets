@@ -10,7 +10,7 @@ import { RecordingLogger, TENANT_A } from "../support/fakes.js";
 import { requestBody, requestUrl } from "../support/http.js";
 import { asAdmin, call, closedMarket, createHarness } from "../support/harness.js";
 
-const METHODS = ["get", "post", "put", "patch", "delete"];
+const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete"]);
 
 interface Operation {
   operationId?: string;
@@ -18,87 +18,121 @@ interface Operation {
   responses: Record<string, any>;
 }
 
-const operations = (): Array<{ path: string; method: string; operation: Operation }> =>
-  Object.entries(openapi["paths"] as Record<string, Record<string, Operation>>).flatMap(([path, item]) =>
-    Object.entries(item)
-      .filter(([method]) => METHODS.includes(method))
-      .map(([method, operation]) => ({ path, method, operation })),
-  );
-const isOpen = (operation: Operation): boolean => Array.isArray(operation.security) && operation.security.length === 0;
+interface Documented {
+  route: string;
+  path: string;
+  method: string;
+  operation: Operation;
+}
+
+/** Every operation of contracts/openapi.yaml with its "METHOD /path" label. */
+const documentedOperations = (): Documented[] => {
+  const paths = openapi["paths"] as Record<string, Record<string, Operation>>;
+  const found: Documented[] = [];
+  for (const [path, item] of Object.entries(paths)) {
+    for (const [method, operation] of Object.entries(item)) {
+      if (HTTP_METHODS.has(method)) found.push({ route: `${method.toUpperCase()} ${path}`, path, method, operation });
+    }
+  }
+  return found;
+};
+
+/** An operation without security requirements is public: the health probes. */
+const isPublic = ({ operation }: Documented): boolean => Array.isArray(operation.security) && operation.security.length === 0;
+
+/** All `$ref` targets of a spec (without the leading `#/`). */
+const referencedPointers = (spec: object): string[] =>
+  [...JSON.stringify(spec).matchAll(/"\$ref":"#\/([^"]+)"/g)].map((match) => match[1] ?? "");
+
+const lookup = (spec: object, pointer: string): unknown =>
+  pointer.split("/").reduce<unknown>((node, key) => (node as Record<string, unknown> | undefined)?.[key], spec);
+
+const expectResolvable = (spec: object): void => {
+  for (const pointer of referencedPointers(spec)) {
+    expect(lookup(spec, pointer), `reference #/${pointer}`).toBeDefined();
+  }
+};
+
+/** The response object behind a response entry, following a `components/responses` reference. */
+const inlineResponse = (entry: Record<string, any>): Record<string, any> =>
+  entry.$ref ? openapi["components"].responses[entry.$ref.split("/").pop() ?? ""] : entry;
 
 describe("contracts/openapi.yaml", () => {
-  it("lists exactly the routes the application registers", async () => {
-    const harness = await createHarness();
-    const registered = harness.app.registeredRoutes
-      .filter((route) => !["HEAD", "OPTIONS"].includes(route.method))
-      .map((route) => `${route.method} ${route.url.replace(/:(\w+)/g, "{$1}")}`)
-      .sort();
-    const documented = operations()
-      .map(({ path, method }) => `${method.toUpperCase()} ${path}`)
-      .sort();
-    await harness.app.close();
+  describe("structure", () => {
+    it("lists exactly the routes the application registers", async () => {
+      const harness = await createHarness();
+      const registered = harness.app.registeredRoutes
+        .filter((route) => route.method !== "HEAD" && route.method !== "OPTIONS")
+        .map((route) => `${route.method} ${route.url.replace(/:(\w+)/g, "{$1}")}`)
+        .sort();
+      await harness.app.close();
 
-    expect(registered).toHaveLength(9);
-    expect(registered).toEqual(documented);
+      expect(registered).toHaveLength(9);
+      expect(registered).toEqual(documentedOperations().map(({ route }) => route).sort());
+    });
+
+    it("is OpenAPI 3.1 with a bearer scheme, unique operation ids and resolvable references", () => {
+      expect(openapi["openapi"]).toMatch(/^3\.1\./);
+      expect(openapi["components"].securitySchemes.bearerAuth).toMatchObject({ type: "http", scheme: "bearer", bearerFormat: "JWT" });
+      expect(openapi["security"]).toEqual([{ bearerAuth: [] }]);
+
+      const ids = documentedOperations().map(({ operation }) => operation.operationId ?? "");
+      expect(ids.every(Boolean)).toBe(true);
+      expect(new Set(ids).size).toBe(ids.length);
+
+      expectResolvable(openapi);
+    });
+
+    it("leaves only the health probes without a security requirement", () => {
+      const publicPaths = documentedOperations().filter(isPublic).map(({ path }) => path);
+      expect(publicPaths.sort()).toEqual(["/health/live", "/health/ready", "/health/startup"]);
+    });
   });
 
-  it("is OpenAPI 3.1 with a bearer scheme, unique operation ids and resolvable references", () => {
-    expect(openapi["openapi"]).toMatch(/^3\.1\./);
-    expect(openapi["components"].securitySchemes.bearerAuth).toMatchObject({ type: "http", scheme: "bearer", bearerFormat: "JWT" });
-    expect(openapi["security"]).toEqual([{ bearerAuth: [] }]);
+  describe("responses", () => {
+    const authenticated = () => documentedOperations().filter((entry) => !isPublic(entry));
 
-    const ids = operations().map(({ operation }) => operation.operationId ?? "");
-    expect(ids.every(Boolean)).toBe(true);
-    expect(new Set(ids).size).toBe(ids.length);
+    it("documents 503 with a Retry-After header on every authenticated operation, through one shared response", () => {
+      const shared = openapi["components"].responses.ServiceUnavailable;
+      expect(shared.headers["Retry-After"]).toMatchObject({ schema: { type: "integer" } });
+      expect(Object.keys(shared.content)).toEqual(["application/problem+json"]);
 
-    const refs = [...JSON.stringify(openapi).matchAll(/"\$ref":"#\/([^"]+)"/g)].map((match) => match[1] ?? "");
-    for (const ref of refs) {
-      const target = ref.split("/").reduce<unknown>((node, key) => (node as Record<string, unknown> | undefined)?.[key], openapi);
-      expect(target, `reference #/${ref}`).toBeDefined();
-    }
-  });
-
-  it("leaves only the health probes without a security requirement", () => {
-    const open = operations().filter(({ operation }) => isOpen(operation)).map(({ path }) => path);
-    expect(open.sort()).toEqual(["/health/live", "/health/ready", "/health/startup"]);
-  });
-
-  it("documents 503 with a Retry-After header on every authenticated operation, through one shared response", () => {
-    const shared = openapi["components"].responses.ServiceUnavailable;
-    expect(shared.headers["Retry-After"]).toMatchObject({ schema: { type: "integer" } });
-    expect(Object.keys(shared.content)).toEqual(["application/problem+json"]);
-
-    const authenticated = operations().filter(({ operation }) => !isOpen(operation));
-    for (const { path, method, operation } of authenticated) {
-      expect(operation.responses["503"], `${method} ${path}`).toEqual({ $ref: "#/components/responses/ServiceUnavailable" });
-    }
-    expect(authenticated).toHaveLength(6);
-  });
-
-  it("documents the problem+json answer of every error status", () => {
-    for (const { method, operation } of operations()) {
-      for (const [status, response] of Object.entries(operation.responses)) {
-        if (Number(status) < 400) continue;
-        const resolved = response.$ref ? openapi["components"].responses[String(response.$ref).split("/").pop() ?? ""] : response;
-        expect(Object.keys(resolved.content), `${method} ${status}`).toEqual(["application/problem+json"]);
+      for (const { route, operation } of authenticated()) {
+        expect(operation.responses["503"], route).toEqual({ $ref: "#/components/responses/ServiceUnavailable" });
       }
-    }
-  });
+      expect(authenticated()).toHaveLength(6);
+    });
 
-  it("documents Cache-Control on every success answer of the API, and the answers of opening a market", () => {
-    for (const { path, method, operation } of operations().filter(({ operation }) => !isOpen(operation))) {
-      for (const [status, response] of Object.entries(operation.responses)) {
-        if (!status.startsWith("2")) continue;
-        expect(response.headers?.["Cache-Control"], `${method} ${path} ${status}`).toEqual({ $ref: "#/components/headers/CacheControl" });
+    it("documents the problem+json answer of every error status", () => {
+      for (const { route, operation } of documentedOperations()) {
+        const errors = Object.entries(operation.responses).filter(([status]) => Number(status) >= 400);
+        for (const [status, response] of errors) {
+          expect(Object.keys(inlineResponse(response).content), `${route} ${status}`).toEqual(["application/problem+json"]);
+        }
       }
-    }
-    const open = openapi["paths"]["/v1/markets/{id}/open"].post.responses as Record<string, unknown>;
-    expect(Object.keys(open).sort()).toEqual(["200", "202", "400", "401", "403", "404", "409", "502", "503"]);
+    });
+
+    it("documents Cache-Control on every success answer of the API, and the answers of opening a market", () => {
+      for (const { route, operation } of authenticated()) {
+        const successes = Object.entries(operation.responses).filter(([status]) => status.startsWith("2"));
+        for (const [status, response] of successes) {
+          expect(response.headers?.["Cache-Control"], `${route} ${status}`).toEqual({ $ref: "#/components/headers/CacheControl" });
+        }
+      }
+      const opening = openapi["paths"]["/v1/markets/{id}/open"].post.responses as Record<string, unknown>;
+      expect(Object.keys(opening).sort()).toEqual(["200", "202", "400", "401", "403", "404", "409", "502", "503"]);
+    });
   });
 });
 
 describe("contracts/asyncapi.yaml", () => {
-  const ctx = { eventId: "018f3c1e-7a00-7000-8000-000000000001", now: new Date("2026-11-01T10:00:00.000Z"), correlationId: "corr-1", causationId: "req-1" };
+  const ctx = {
+    eventId: "018f3c1e-7a00-7000-8000-000000000001",
+    now: new Date("2026-11-01T10:00:00.000Z"),
+    correlationId: "corr-1",
+    causationId: "req-1",
+  };
+
   const market = (status: Market["status"], extra: Partial<Market> = {}): Market => ({
     id: "018f3c1e-7a00-7000-8000-000000000011",
     tenantId: TENANT_A,
@@ -121,21 +155,30 @@ describe("contracts/asyncapi.yaml", () => {
     ...extra,
   });
 
+  const closedState = { closedAt: ctx.now, closedBy: "admin-2" };
+
   it("is AsyncAPI 3.0 with one channel and one send operation per published event, and the consumed TenantCreated", () => {
     expect(asyncapi["asyncapi"]).toMatch(/^3.0./);
-    const names: EventName[] = ["MarketOpened", "MarketClosed", "MarketResolved"];
-    const channels = Object.values(asyncapi["channels"] as Record<string, { address: string }>).map((channel) => channel.address).sort();
-    expect(channels).toEqual([...names.map((name) => eventSubject(name, "{tenantId}")), "chance.tenants.TenantCreated.{tenantId}"].sort());
-    const actions = Object.values(asyncapi["operations"] as Record<string, { action: string }>).map((operation) => operation.action).sort();
-    expect(actions).toEqual(["receive", "send", "send", "send"]);
+
+    const published: EventName[] = ["MarketOpened", "MarketClosed", "MarketResolved"];
+    const addresses = Object.values(asyncapi["channels"] as Record<string, { address: string }>).map(({ address }) => address);
+    const expectedAddresses = [...published.map((name) => eventSubject(name, "{tenantId}")), "chance.tenants.TenantCreated.{tenantId}"];
+    expect(addresses.sort()).toEqual(expectedAddresses.sort());
+
+    const actions = Object.values(asyncapi["operations"] as Record<string, { action: string }>).map(({ action }) => action);
+    expect(actions.sort()).toEqual(["receive", "send", "send", "send"]);
   });
 
   it("accepts what the three event builders produce", () => {
-    expect(eventErrors("MarketOpenedEvent", marketOpenedEvent(market("open"), ctx))).toEqual([]);
-    const closed = market("closed", { closedAt: ctx.now, closedBy: "admin-2", version: 4 });
-    expect(eventErrors("MarketClosedEvent", marketClosedEvent(closed, ctx))).toEqual([]);
-    const resolved = market("resolved", { closedAt: ctx.now, closedBy: "admin-2", resolvedAt: ctx.now, resolvedBy: "admin-2", outcome: "YES", version: 5 });
-    expect(eventErrors("MarketResolvedEvent", marketResolvedEvent(resolved, ctx))).toEqual([]);
+    const resolvedState = { ...closedState, resolvedAt: ctx.now, resolvedBy: "admin-2", outcome: "YES" as const, version: 5 };
+    const accepted: Array<[string, unknown]> = [
+      ["MarketOpenedEvent", marketOpenedEvent(market("open"), ctx)],
+      ["MarketClosedEvent", marketClosedEvent(market("closed", { ...closedState, version: 4 }), ctx)],
+      ["MarketResolvedEvent", marketResolvedEvent(market("resolved", resolvedState), ctx)],
+    ];
+    for (const [schema, event] of accepted) {
+      expect(eventErrors(schema, event), schema).toEqual([]);
+    }
   });
 
   it("accepts the events the use cases write to the outbox, in the order they were written", async () => {
@@ -143,31 +186,42 @@ describe("contracts/asyncapi.yaml", () => {
     const closed = await closedMarket(h, asAdmin("creator-1"));
     await call(h, "POST", `/v1/markets/${closed["id"]}/resolve`, { token: asAdmin("creator-1"), body: { outcome: "NO" } });
 
-    const bySchema: Record<string, string> = {
+    const schemaByType: Record<string, string> = {
       "si.chance.markets.MarketOpened.v1": "MarketOpenedEvent",
       "si.chance.markets.MarketClosed.v1": "MarketClosedEvent",
       "si.chance.markets.MarketResolved.v1": "MarketResolvedEvent",
     };
-    const rows = h.core.store.snapshot().outbox;
-    expect(rows.map((row) => row.type)).toEqual(Object.keys(bySchema));
-    for (const row of rows) {
-      expect(eventErrors(bySchema[row.type] ?? "", row.payload), row.type).toEqual([]);
+    const outbox = h.core.store.snapshot().outbox;
+    expect(outbox.map((row) => row.type)).toEqual(Object.keys(schemaByType));
+    for (const row of outbox) {
+      expect(eventErrors(schemaByType[row.type] ?? "", row.payload), row.type).toEqual([]);
       expect(row.id).toBe(row.payload.id);
       expect(row.subject).toBe(eventSubject(row.type.split(".")[3] as EventName, TENANT_A));
     }
     await h.app.close();
   });
 
-  it("rejects an event that breaks the contract", () => {
-    const good = marketOpenedEvent(market("open"), ctx);
-    const { tenantid: _removed, ...withoutTenant } = good;
-    expect(eventErrors("MarketOpenedEvent", withoutTenant)).not.toEqual([]);
-    expect(eventErrors("MarketOpenedEvent", { ...good, specversion: "0.3" })).not.toEqual([]);
-    expect(eventErrors("MarketOpenedEvent", { ...good, type: "si.chance.markets.MarketClosed.v1" })).not.toEqual([]);
-    // A field the contract does not know, such as an e-mail address, must not slip into the data (DM-14).
-    expect(eventErrors("MarketOpenedEvent", { ...good, data: { ...good.data, email: "someone@example.test" } })).not.toEqual([]);
-    expect(eventErrors("MarketOpenedEvent", { ...good, id: "not-a-uuid" })).not.toEqual([]);
-    expect(eventErrors("MarketResolvedEvent", { ...marketResolvedEvent(market("resolved", { outcome: "YES", closedAt: ctx.now, resolvedAt: ctx.now, resolvedBy: "a", version: 5 }), ctx), data: { outcome: "MAYBE" } })).not.toEqual([]);
+  describe("rejects an event that breaks the contract", () => {
+    const opened = () => marketOpenedEvent(market("open"), ctx);
+    const resolved = () =>
+      marketResolvedEvent(market("resolved", { ...closedState, outcome: "YES", resolvedAt: ctx.now, resolvedBy: "a", version: 5 }), ctx);
+
+    const broken: Array<[string, string, () => unknown]> = [
+      ["without the tenant id", "MarketOpenedEvent", () => {
+        const { tenantid: _removed, ...rest } = opened();
+        return rest;
+      }],
+      ["with another specversion", "MarketOpenedEvent", () => ({ ...opened(), specversion: "0.3" })],
+      ["with the type of another event", "MarketOpenedEvent", () => ({ ...opened(), type: "si.chance.markets.MarketClosed.v1" })],
+      // A field the contract does not know, such as an e-mail address, must not slip into the data (DM-14).
+      ["with an unknown data field", "MarketOpenedEvent", () => ({ ...opened(), data: { ...opened().data, email: "someone@example.test" } })],
+      ["with an id that is not a UUID", "MarketOpenedEvent", () => ({ ...opened(), id: "not-a-uuid" })],
+      ["with an outcome other than YES or NO", "MarketResolvedEvent", () => ({ ...resolved(), data: { outcome: "MAYBE" } })],
+    ];
+
+    it.each(broken)("%s", (_label, schema, build) => {
+      expect(eventErrors(schema, build())).not.toEqual([]);
+    });
   });
 });
 
@@ -185,43 +239,56 @@ describe("contracts/outgoing/trading-market-funding.openapi.yaml", () => {
     expect(tradingFunding["components"].securitySchemes.serviceToken).toMatchObject({ type: "http", scheme: "bearer" });
     expect(tradingFunding["security"]).toEqual([{ serviceToken: [] }]);
 
-    const refs = [...JSON.stringify(tradingFunding).matchAll(/"\$ref":"#\/([^"]+)"/g)].map((match) => match[1] ?? "");
-    expect(refs.length).toBeGreaterThan(0);
-    for (const ref of refs) {
-      const target = ref.split("/").reduce<unknown>((node, key) => (node as Record<string, unknown> | undefined)?.[key], tradingFunding);
-      expect(target, `reference #/${ref}`).toBeDefined();
-    }
+    expect(referencedPointers(tradingFunding).length).toBeGreaterThan(0);
+    expectResolvable(tradingFunding);
   });
 
   it("names the internal address the chart renders for trading", () => {
     const values = parse(readFileSync(new URL("../../helm/values.yaml", import.meta.url), "utf8")) as { trading: { host: string; port: number } };
-    expect(tradingFunding["servers"].map((server: { url: string }) => server.url)).toEqual([`http://${values.trading.host}:${values.trading.port}`]);
+    const urls = tradingFunding["servers"].map((server: { url: string }) => server.url);
+    expect(urls).toEqual([`http://${values.trading.host}:${values.trading.port}`]);
   });
 
   it("requires the Idempotency-Key and documents every answer the client reads, problems as problem+json", () => {
     expect(operation.parameters).toEqual([expect.objectContaining({ name: "Idempotency-Key", in: "header", required: true })]);
     expect(Object.keys(operation.responses).sort()).toEqual(["200", "201", "400", "401", "403", "404", "409", "422", "503"]);
     for (const [status, response] of Object.entries(operation.responses as Record<string, { content: Record<string, unknown> }>)) {
-      expect(Object.keys(response.content), status).toEqual([Number(status) < 300 ? "application/json" : "application/problem+json"]);
+      const mediaType = Number(status) < 300 ? "application/json" : "application/problem+json";
+      expect(Object.keys(response.content), status).toEqual([mediaType]);
     }
   });
 
-  it("fixes the fields of the request and the answers", () => {
-    const schemas = tradingFunding["components"].schemas;
-    expect(schemas.MarketFundingRequest.required).toEqual(["marketId", "tenantId", "creatorId", "amount"]);
-    expect(schemas.MarketFundingRequest.additionalProperties).toBe(false);
-    expect(schemas.MarketFunding.required).toEqual(["marketId", "amount"]);
-    expect(schemas.Problem.required).toEqual(["type", "title", "status"]);
+  describe("fixes the fields of the request and the answers", () => {
+    it("declares the required fields", () => {
+      const schemas = tradingFunding["components"].schemas;
+      expect(schemas.MarketFundingRequest.required).toEqual(["marketId", "tenantId", "creatorId", "amount"]);
+      expect(schemas.MarketFundingRequest.additionalProperties).toBe(false);
+      expect(schemas.MarketFunding.required).toEqual(["marketId", "amount"]);
+      expect(schemas.Problem.required).toEqual(["type", "title", "status"]);
+    });
 
-    expect(fundingErrors("MarketFundingRequest", body)).toEqual([]);
-    expect(fundingErrors("MarketFundingRequest", { ...body, amount: 0 })).not.toEqual([]);
-    expect(fundingErrors("MarketFundingRequest", { ...body, amount: 1_000_001 })).not.toEqual([]);
-    expect(fundingErrors("MarketFundingRequest", { ...body, marketId: "m-1" })).not.toEqual([]);
-    expect(fundingErrors("MarketFundingRequest", { ...body, extra: true })).not.toEqual([]);
-    expect(fundingErrors("MarketFunding", { marketId, amount: 500, fundedAt: "2026-11-01T10:00:00Z" })).toEqual([]);
-    expect(fundingErrors("MarketFunding", { marketId })).not.toEqual([]);
-    expect(fundingErrors("Problem", { type: "urn:chance:problem:insufficient-credits", title: "No credits", status: 409, code: "insufficient_credits" })).toEqual([]);
-    expect(fundingErrors("Problem", { title: "No credits" })).not.toEqual([]);
+    const problem = { type: "urn:chance:problem:insufficient-credits", title: "No credits", status: 409, code: "insufficient_credits" };
+    const valid: Array<[string, string, unknown]> = [
+      ["a request", "MarketFundingRequest", body],
+      ["a funding answer", "MarketFunding", { marketId, amount: 500, fundedAt: "2026-11-01T10:00:00Z" }],
+      ["a problem", "Problem", problem],
+    ];
+    const invalid: Array<[string, string, unknown]> = [
+      ["a request with amount 0", "MarketFundingRequest", { ...body, amount: 0 }],
+      ["a request above the maximum amount", "MarketFundingRequest", { ...body, amount: 1_000_001 }],
+      ["a request with a market id that is not a UUID", "MarketFundingRequest", { ...body, marketId: "m-1" }],
+      ["a request with an extra field", "MarketFundingRequest", { ...body, extra: true }],
+      ["a funding answer without an amount", "MarketFunding", { marketId }],
+      ["a problem without type and status", "Problem", { title: "No credits" }],
+    ];
+
+    it.each(valid)("accepts %s", (_label, schema, value) => {
+      expect(fundingErrors(schema, value)).toEqual([]);
+    });
+
+    it.each(invalid)("rejects %s", (_label, schema, value) => {
+      expect(fundingErrors(schema, value)).not.toEqual([]);
+    });
   });
 
   it("is what TradingFundingClient sends", async () => {
@@ -241,7 +308,8 @@ describe("contracts/outgoing/trading-market-funding.openapi.yaml", () => {
 
     expect(sent).toHaveLength(1);
     const [call] = sent;
-    expect(new URL(call?.url ?? "").origin + new URL(call?.url ?? "").pathname).toBe(`${tradingFunding["servers"][0].url}${path}`);
+    const target = new URL(call?.url ?? "");
+    expect(target.origin + target.pathname).toBe(`${tradingFunding["servers"][0].url}${path}`);
     expect(call?.init.method).toBe("POST");
     const headers = call?.init.headers as Record<string, string>;
     expect(headers["idempotency-key"]).toBe(marketId);

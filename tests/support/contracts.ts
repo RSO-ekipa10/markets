@@ -4,44 +4,45 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
 import { parse } from "yaml";
 
-const read = (file: string): Record<string, any> =>
-  parse(readFileSync(new URL(`../../contracts/${file}`, import.meta.url), "utf8")) as Record<string, any>;
+type Spec = Record<string, any>;
+type ValidatorFactory = Pick<Ajv, "compile">;
 
-export const openapi = read("openapi.yaml");
-export const asyncapi = read("asyncapi.yaml");
+const loadSpec = (file: string): Spec => parse(readFileSync(new URL(`../../contracts/${file}`, import.meta.url), "utf8")) as Spec;
+
+export const openapi = loadSpec("openapi.yaml");
+export const asyncapi = loadSpec("asyncapi.yaml");
 /** What markets expects of trading's funding endpoint (contracts/outgoing). */
-export const tradingFunding = read("outgoing/trading-market-funding.openapi.yaml");
+export const tradingFunding = loadSpec("outgoing/trading-market-funding.openapi.yaml");
 
-// OpenAPI 3.1 schemas are JSON Schema 2020-12.
-const openapiAjv = new Ajv2020({ strict: false, allErrors: true });
-addFormats.default(openapiAjv);
+function withFormats<T extends Ajv>(ajv: T): T {
+  addFormats.default(ajv);
+  return ajv;
+}
 
-// AsyncAPI 3.0 schemas default to a superset of JSON Schema draft-07.
-const asyncapiAjv = new Ajv({ strict: false, allErrors: true });
-addFormats.default(asyncapiAjv);
+// OpenAPI 3.1 uses JSON Schema 2020-12; AsyncAPI 3.0 defaults to a superset of draft-07.
+const openapiAjv: ValidatorFactory = withFormats(new Ajv2020({ strict: false, allErrors: true }));
+const asyncapiAjv: ValidatorFactory = withFormats(new Ajv({ strict: false, allErrors: true }));
 
-const describeErrors = (errors: ReadonlyArray<{ instancePath: string; message?: string }> | null | undefined): string[] =>
-  (errors ?? []).map((error) => `${error.instancePath} ${error.message ?? ""}`);
+/** Validates `value` against `schema`, which may point into the `components` of `spec`; empty = valid. */
+function violations(ajv: ValidatorFactory, spec: Spec, schema: object, value: unknown): string[] {
+  const check = ajv.compile({ components: spec["components"], ...schema });
+  if (check(value)) return [];
+  return (check.errors ?? []).map((error) => `${error.instancePath} ${error.message ?? ""}`);
+}
+
+const schemaRef = (name: string) => ({ $ref: `#/components/schemas/${name}` });
 
 /** Errors of a body against the schema of an operation's response in contracts/openapi.yaml; empty = valid. */
 export function responseErrors(path: string, method: string, status: number, body: unknown): string[] {
-  const response = openapi["paths"][path]?.[method.toLowerCase()]?.responses?.[String(status)];
-  if (!response) return [`${method} ${path} has no ${status} response in the contract`];
-  const resolved = response.$ref ? openapi["components"].responses[String(response.$ref).split("/").pop()!] : response;
-  const content = resolved.content?.["application/json"] ?? resolved.content?.["application/problem+json"];
-  if (!content) return [];
-  const validate = openapiAjv.compile({ components: openapi["components"], ...content.schema });
-  return validate(body) ? [] : describeErrors(validate.errors);
+  const declared = openapi["paths"][path]?.[method.toLowerCase()]?.responses?.[String(status)];
+  if (!declared) return [`${method} ${path} has no ${status} response in the contract`];
+  const response = declared.$ref ? openapi["components"].responses[String(declared.$ref).split("/").pop()!] : declared;
+  const media = response.content?.["application/json"] ?? response.content?.["application/problem+json"];
+  return media ? violations(openapiAjv, openapi, media.schema, body) : [];
 }
 
 /** Errors of an event against a schema of contracts/asyncapi.yaml, for example "MarketOpenedEvent". */
-export function eventErrors(schemaName: string, event: unknown): string[] {
-  const validate = asyncapiAjv.compile({ components: asyncapi["components"], $ref: `#/components/schemas/${schemaName}` });
-  return validate(event) ? [] : describeErrors(validate.errors);
-}
+export const eventErrors = (schemaName: string, event: unknown): string[] => violations(asyncapiAjv, asyncapi, schemaRef(schemaName), event);
 
 /** Errors of a value against a schema of the funding contract, for example "MarketFundingRequest"; empty = valid. */
-export function fundingErrors(schemaName: string, value: unknown): string[] {
-  const validate = openapiAjv.compile({ components: tradingFunding["components"], $ref: `#/components/schemas/${schemaName}` });
-  return validate(value) ? [] : describeErrors(validate.errors);
-}
+export const fundingErrors = (schemaName: string, value: unknown): string[] => violations(openapiAjv, tradingFunding, schemaRef(schemaName), value);

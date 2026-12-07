@@ -6,11 +6,10 @@ import { requireMember } from "./auth.js";
 export type UseCases = MarketUseCases;
 
 /**
- * Who is calling and which request it is. The tenant and the role come only from the token (403 for a platform admin, a
- * token without a tenant or without a market role); the ids that tie the work to the request are the caller's
- * correlation id and the id of this request.
+ * Who calls and which request it is. The tenant and the role come from the token alone (403 for a platform admin, for
+ * a token with no tenant or with no market role). The correlation id is the caller's; the causation id is this request's.
  */
 export function actorOf(request: FastifyRequest): Actor {
-  const member = requireMember(request);
-  return { ...member, correlationId: request.correlationId, causationId: request.id };
+  const { userId, tenantId, role } = requireMember(request);
+  return { userId, tenantId, role, correlationId: request.correlationId, causationId: request.id };
 }

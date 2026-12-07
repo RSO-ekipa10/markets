@@ -1,12 +1,12 @@
+{{- /* The chart owns PORT and TRADING_URL; `merge` keeps the first dict's keys when env sets the same. */ -}}
+{{- $owned := dict "PORT" .Values.service.port "TRADING_URL" (include "markets.tradingEndpoint" .) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "markets.fullname" . }}
   labels:
     {{- include "markets.labels" . | nindent 4 }}
+  name: {{ include "markets.name" . }}
 data:
-  PORT: {{ .Values.service.port | quote }}
-  TRADING_URL: {{ include "markets.tradingUrl" . | quote }}
-  {{- range $key, $value := .Values.env }}
-  {{ $key }}: {{ $value | quote }}
+  {{- range $key, $value := merge $owned .Values.env }}
+  {{ $key }}: {{ $value | toString | quote }}
   {{- end }}

@@ -1,16 +1,6 @@
-# Prod overrides. The pipeline sets the image tag. Secrets come from the Secret markets-env.
-replicaCount: 1
-
+# Production on top of values.yaml; the pipeline sets the image tag and the Secret markets-env holds the secrets.
 env:
-  APP_ENV: production
-  # The issuer is the identity provider's public address as the browser sees it (https://<public host>/realms/chance).
-  # Left empty on purpose: a start without it stops with "AUTH_ISSUER is required" instead of rejecting every token
-  # (a token with another "iss" is a 401).
+  # The public address of the identity provider as browsers see it (https://<host>/realms/chance), unknown to the chart.
+  # Left empty on purpose: the service then refuses to start with "AUTH_ISSUER is required", where a wrong issuer would
+  # make it answer 401 to every token.
   AUTH_ISSUER: ""
-
-resources:
-  requests:
-    cpu: 50m
-    memory: 96Mi
-  limits:
-    memory: 256Mi

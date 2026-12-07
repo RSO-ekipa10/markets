@@ -1,38 +1,33 @@
+{{- $target := printf "http://%s:%v%s" (include "markets.name" .) .Values.service.port .Values.probes.readiness.path -}}
 apiVersion: v1
 kind: Pod
 metadata:
-  name: {{ include "markets.fullname" . }}-smoke-test
-  labels:
-    {{- include "markets.labels" . | nindent 4 }}
-    app.kubernetes.io/component: smoke-test
   annotations:
     helm.sh/hook: test
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+  labels:
+    {{- include "markets.labels" . | nindent 4 }}
+    app.kubernetes.io/component: smoke-test
+  name: {{ include "markets.name" . }}-smoke-test
 spec:
-  restartPolicy: Never
   automountServiceAccountToken: false
+  restartPolicy: Never
   securityContext:
+    runAsGroup: 65534
     runAsNonRoot: true
     runAsUser: 65534
-    runAsGroup: 65534
     seccompProfile:
       type: RuntimeDefault
   containers:
     - name: smoke-test
       image: {{ .Values.smokeTest.image }}
-      command:
-        - wget
-        - -q
-        - -T
-        - "5"
-        - -O
-        - "-"
-        - "http://{{ include "markets.fullname" . }}:{{ .Values.service.port }}{{ .Values.probes.readiness.path }}"
+      # A short fetch of the readiness endpoint: wget exits non-zero unless the answer is a 2xx.
+      command: ["wget", "-q", "-T", "5", "-O", "-", {{ $target | quote }}]
       resources:
+        limits:
+          memory: 32Mi
         requests:
           cpu: 10m
           memory: 16Mi
-        limits:
-          memory: 32Mi
       securityContext:
-        {{- include "markets.containerSecurityContext" . | nindent 8 }}
+        {{- include "markets.lockedDown" . | nindent 8 }}

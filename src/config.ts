@@ -225,7 +225,7 @@ function readTrading(env: Env, isLocal: boolean): Pick<Config, "trading" | "keyc
   const tradingUrl = env.address("TRADING_URL", web, demand(env, isLocal, "TRADING_URL", "the base URL of trading's internal API"));
   const keycloakUrl = env.address("KEYCLOAK_URL", web, demand(env, isLocal, "KEYCLOAK_URL", "the base URL of the identity provider", callsTrading));
   const realm = demand(env, isLocal, "KEYCLOAK_REALM", "the realm of the identity provider", callsTrading);
-  const clientSecret = demand(env, isLocal, "MARKETS_CLIENT_SECRET", "the secret of the client that fetches trading's token", callsTrading);
+  const clientSecret = demand(env, isLocal, "MARKETS_CLIENT_SECRET", "the secret of the client that asks for trading's token", callsTrading);
   const clientId = env.text("MARKETS_CLIENT_ID") ?? "markets";
 
   if (tradingUrl === null) return { trading: null, keycloak: null };
@@ -262,11 +262,11 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
   const auth = readAuth(env, isLocal);
   const { trading, keycloak } = readTrading(env, isLocal);
   const funding = readFunding(env);
-  const fakeFundingMode = env.choice("FAKE_FUNDING_MODE", FAKE_FUNDING_MODES, "funded");
-  if (!isLocal && env.text("FAKE_FUNDING_MODE") !== undefined) env.problems.push("FAKE_FUNDING_MODE is only allowed with APP_ENV=local");
 
   const databaseUrl = env.address("DATABASE_URL", ["postgres:", "postgresql:"], demand(env, isLocal, "DATABASE_URL", "the connection string of the PostgreSQL database"), true);
   const natsUrl = env.address("NATS_URL", ["nats:", "tls:"], demand(env, isLocal, "NATS_URL", "the address of the NATS server"));
+  const fakeFundingMode = env.choice("FAKE_FUNDING_MODE", FAKE_FUNDING_MODES, "funded");
+  if (!isLocal && env.text("FAKE_FUNDING_MODE") !== undefined) env.problems.push("FAKE_FUNDING_MODE is only allowed with APP_ENV=local");
 
   const config: Config = {
     appEnv,
@@ -274,8 +274,6 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
     port: env.integer("PORT", between(8080, 1, 65535)),
     logLevel,
     marketRules,
-    // Nobody sends traffic to a local run, so it has nothing to wait for.
-    shutdownDelayMs: env.integer("SHUTDOWN_DELAY_MS", between(isLocal ? 0 : 5000, 0, MAX_SHUTDOWN_DELAY_MS)),
     auth,
     trading,
     keycloak,
@@ -287,6 +285,8 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
     outboxPollMs: env.integer("OUTBOX_POLL_MS", between(300, 50, 60_000)),
     streamMaxAgeDays: env.integer("STREAM_MAX_AGE_DAYS", between(DEFAULT_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS)),
     openingRetryIntervalMs: env.integer("OPENING_RETRY_INTERVAL_MS", between(5000, 100, 600_000)),
+    // Nobody sends traffic to a local run, so it has nothing to wait for.
+    shutdownDelayMs: env.integer("SHUTDOWN_DELAY_MS", between(isLocal ? 0 : 5000, 0, MAX_SHUTDOWN_DELAY_MS)),
   };
   if (env.problems.length > 0) throw new ConfigError(env.problems);
   return config;

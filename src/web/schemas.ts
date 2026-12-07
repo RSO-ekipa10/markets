@@ -1,127 +1,98 @@
 import { MARKET_STATUSES, OUTCOMES } from "../domain/market.js";
 
-// JSON schemas of the routes: they validate the input and shape the output. They mirror contracts/openapi.yaml, and
-// tests/contracts compares the routes with that file.
+// JSON schemas of the routes: they check what comes in and shape what goes out, and follow contracts/openapi.yaml
+// (tests/contracts compares the two).
 //
-// The rules of a new market (question and description after trimming, the close time window, a price with two
-// decimals, the funding bounds) are the domain's: they depend on trimming, on the clock and on settings, so the schema
-// only checks the types and leaves the answer that names the field to the domain.
-const uuid = { type: "string", format: "uuid" } as const;
-const dateTime = { type: "string", format: "date-time" } as const;
-const nullableDateTime = { type: ["string", "null"] } as const;
-const nullableText = { type: ["string", "null"] } as const;
-const status = { type: "string", enum: [...MARKET_STATUSES] } as const;
+// What makes a new market acceptable (trimmed question and description, the close time window, a price with two
+// decimals, the funding bounds) belongs to the domain, since it depends on trimming, on the clock and on settings.
+// The schemas here check types only and leave the answer that names the field to the domain.
 
-const fieldError = {
+type Schema = Record<string, unknown>;
+
+const text: Schema = { type: "string" };
+const integer: Schema = { type: "integer" };
+const number: Schema = { type: "number" };
+const uuid: Schema = { type: "string", format: "uuid" };
+const timestamp: Schema = { type: "string", format: "date-time" };
+/** Answers are not format-checked, so a nullable text and a nullable timestamp look the same. */
+const orNull = (type: string): Schema => ({ type: [type, "null"] });
+const oneOf = (values: readonly string[]): Schema => ({ type: "string", enum: [...values] });
+
+/** An object whose members are given as pairs, so that their order (the order of the JSON answer) stays explicit. */
+const shape = (members: ReadonlyArray<readonly [string, Schema]>): Schema => ({ type: "object", properties: Object.fromEntries(members) });
+
+/** An input object: no members beyond the listed ones. */
+const strictObject = (members: Record<string, Schema>, required: readonly string[] = []): Schema => ({
   type: "object",
-  properties: { field: { type: "string" }, message: { type: "string" } },
-} as const;
+  additionalProperties: false,
+  ...(required.length > 0 ? { required } : {}),
+  properties: members,
+});
 
-export const problemSchema = {
-  type: "object",
-  properties: {
-    type: { type: "string" },
-    title: { type: "string" },
-    status: { type: "integer" },
-    detail: { type: "string" },
-    instance: { type: "string" },
-    code: { type: "string" },
-    errors: { type: "array", items: fieldError },
-  },
-} as const;
+const status = oneOf(MARKET_STATUSES);
 
-const market = {
-  type: "object",
-  properties: {
-    id: uuid,
-    tenantId: uuid,
-    question: { type: "string" },
-    description: { type: "string" },
-    closeTime: dateTime,
-    startingPrice: { type: "number" },
-    fundingAmount: { type: "integer" },
-    status,
-    outcome: { type: ["string", "null"], enum: [...OUTCOMES, null] },
-    version: { type: "integer" },
-    createdBy: { type: "string" },
-    createdAt: dateTime,
-    updatedAt: dateTime,
-    openedAt: nullableDateTime,
-    closedAt: nullableDateTime,
-    closedBy: nullableText,
-    resolvedAt: nullableDateTime,
-    resolvedBy: nullableText,
-  },
-} as const;
+const problem = shape([
+  ["type", text],
+  ["title", text],
+  ["status", integer],
+  ["detail", text],
+  ["instance", text],
+  ["code", text],
+  ["errors", { type: "array", items: shape([["field", text], ["message", text]]) }],
+]);
 
-const errorResponses = { "4xx": problemSchema, "5xx": problemSchema } as const;
+const market = shape([
+  ["id", uuid],
+  ["tenantId", uuid],
+  ["question", text],
+  ["description", text],
+  ["closeTime", timestamp],
+  ["startingPrice", number],
+  ["fundingAmount", integer],
+  ["status", status],
+  ["outcome", { type: ["string", "null"], enum: [...OUTCOMES, null] }],
+  ["version", integer],
+  ["createdBy", text],
+  ["createdAt", timestamp],
+  ["updatedAt", timestamp],
+  ["openedAt", orNull("string")],
+  ["closedAt", orNull("string")],
+  ["closedBy", orNull("string")],
+  ["resolvedAt", orNull("string")],
+  ["resolvedBy", orNull("string")],
+]);
 
-const marketParams = {
-  type: "object",
-  required: ["id"],
-  properties: { id: uuid },
-} as const;
+/** A route's answers: the given ones by status code, and the problem for any 4xx and 5xx. */
+const answers = (success: Record<number, Schema>): Record<string | number, Schema> => ({ ...success, "4xx": problem, "5xx": problem });
+
+const pathWithId: Schema = { type: "object", required: ["id"], properties: { id: uuid } };
+
+/** The routes that change one market, named by the path: they differ in the success codes and in the body. */
+const marketAction = (success: Record<number, Schema>, body?: Schema) => ({
+  params: pathWithId,
+  ...(body ? { body } : {}),
+  response: answers(success),
+});
 
 export const schemas = {
   listMarkets: {
-    querystring: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        status,
-        limit: { type: "integer", minimum: 1, maximum: 100 },
-        cursor: { type: "string", minLength: 1, maxLength: 512 },
-      },
-    },
-    response: {
-      200: {
-        type: "object",
-        properties: { items: { type: "array", items: market }, nextCursor: { type: ["string", "null"] } },
-      },
-      ...errorResponses,
-    },
+    querystring: strictObject({
+      status,
+      limit: { type: "integer", minimum: 1, maximum: 100 },
+      cursor: { type: "string", minLength: 1, maxLength: 512 },
+    }),
+    response: answers({ 200: shape([["items", { type: "array", items: market }], ["nextCursor", orNull("string")]]) }),
   },
-  getMarket: {
-    params: marketParams,
-    response: { 200: market, ...errorResponses },
-  },
+  getMarket: marketAction({ 200: market }),
   createMarket: {
-    body: {
-      type: "object",
-      additionalProperties: false,
-      required: ["question", "closeTime", "startingPrice", "fundingAmount"],
-      properties: {
-        question: { type: "string" },
-        description: { type: "string" },
-        closeTime: { type: "string" },
-        startingPrice: { type: "number" },
-        fundingAmount: { type: "integer" },
-      },
-    },
-    response: { 201: market, ...errorResponses },
+    body: strictObject(
+      { question: text, description: text, closeTime: text, startingPrice: number, fundingAmount: integer },
+      ["question", "closeTime", "startingPrice", "fundingAmount"],
+    ),
+    response: answers({ 201: market }),
   },
-  openMarket: {
-    params: marketParams,
-    response: { 200: market, 202: market, ...errorResponses },
-  },
-  closeMarket: {
-    params: marketParams,
-    response: { 200: market, ...errorResponses },
-  },
-  resolveMarket: {
-    params: marketParams,
-    body: {
-      type: "object",
-      additionalProperties: false,
-      required: ["outcome"],
-      properties: { outcome: { type: "string", enum: [...OUTCOMES] } },
-    },
-    response: { 200: market, ...errorResponses },
-  },
-  health: {
-    response: {
-      200: { type: "object", properties: { status: { type: "string" } } },
-      ...errorResponses,
-    },
-  },
-} as const;
+  openMarket: marketAction({ 200: market, 202: market }),
+  closeMarket: marketAction({ 200: market }),
+  resolveMarket: marketAction({ 200: market }, strictObject({ outcome: oneOf(OUTCOMES) }, ["outcome"])),
+  health: { response: answers({ 200: shape([["status", text]]) }) },
+};

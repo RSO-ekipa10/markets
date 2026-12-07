@@ -1,24 +1,17 @@
-import { Ajv } from "ajv";
-import type { SchemaObject } from "ajv";
-import addFormats from "ajv-formats";
 import Fastify from "fastify";
 import type { FastifyBaseLogger, FastifyInstance } from "fastify";
-import type { Logger as PinoLogger } from "pino";
 import { v7 as uuidv7 } from "uuid";
+import { Ajv } from "ajv";
+import type { Options as AjvOptions, SchemaObject } from "ajv";
+import addFormats from "ajv-formats";
+import type { Logger as PinoLogger } from "pino";
 import { authenticate } from "./auth.js";
 import type { AuthOptions } from "./auth.js";
 import type { UseCases } from "./context.js";
-import { frameworkErrorHandler, noStoreForApi, registerProblemHandlers } from "./problems.js";
+import { frameworkErrorHandler, keepOutOfCaches, registerProblemHandlers } from "./problems.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import type { HealthChecks } from "./routes/health.js";
 import { registerMarketRoutes } from "./routes/markets.js";
-
-export interface WebDeps {
-  logger: PinoLogger;
-  useCases: UseCases;
-  auth: AuthOptions;
-  health: HealthChecks;
-}
 
 export interface RegisteredRoute {
   method: string;
@@ -27,69 +20,89 @@ export interface RegisteredRoute {
 
 declare module "fastify" {
   interface FastifyInstance {
-    /** Every route that was registered, for the contract tests. */
+    /** Every route registered so far; the contract tests compare them with the OpenAPI file. */
     registeredRoutes: RegisteredRoute[];
   }
 }
 
-// Letters, digits and a few separators, so that a client cannot put anything odd into logs and headers.
-const CORRELATION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+export interface WebDeps {
+  logger: PinoLogger;
+  useCases: UseCases;
+  auth: AuthOptions;
+  health: HealthChecks;
+}
 
-/** Longer than a UUID, short enough that a huge parameter becomes 414 instead of a silent accept. */
+/** Longer than any UUID, short enough that an absurd parameter is a 414 and not silently accepted. */
 const MAX_PARAM_LENGTH = 512;
 
-const VALIDATOR_OPTIONS = { allErrors: true, removeAdditional: false, useDefaults: true, allowUnionTypes: true };
+const MAX_BODY_BYTES = 16 * 1024;
+
+// A caller's correlation id ends up in logs and headers, so it may only hold letters, digits and a few separators.
+const SAFE_CORRELATION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * Bodies are checked strictly (a price sent as text is a 400, not a quiet conversion); the query string and the path
+ * arrive as text and keep the coercion, so `?limit=2` works.
+ */
+function useTwoValidators(app: FastifyInstance): void {
+  const shared: AjvOptions = { allErrors: true, removeAdditional: false, useDefaults: true, allowUnionTypes: true };
+  const forBodies = new Ajv({ ...shared, coerceTypes: false });
+  const forTextInputs = new Ajv({ ...shared, coerceTypes: "array" });
+  addFormats.default(forBodies);
+  addFormats.default(forTextInputs);
+  app.setValidatorCompiler(({ schema, httpPart }) => (httpPart === "body" ? forBodies : forTextInputs).compile(schema as SchemaObject));
+}
+
+/** An empty JSON body counts as no body; Fastify's own parser still refuses malformed JSON. */
+function allowEmptyJsonBody(app: FastifyInstance): void {
+  const parse = app.getDefaultJsonParser("error", "error");
+  app.addContentTypeParser("application/json", { parseAs: "string" }, (request, raw, done) => {
+    const text = typeof raw === "string" ? raw : raw.toString("utf8");
+    if (text.length === 0) return done(null, undefined);
+    void parse(request, text, done);
+  });
+}
+
+function recordRoutes(app: FastifyInstance): void {
+  const routes: RegisteredRoute[] = [];
+  app.decorate("registeredRoutes", routes);
+  app.addHook("onRoute", ({ method, url }) => {
+    for (const verb of [method].flat()) routes.push({ method: verb, url });
+  });
+}
+
+/** Takes the caller's X-Correlation-Id or makes one, sends it back and binds it to the log of the request. */
+function correlateRequests(app: FastifyInstance): void {
+  app.decorateRequest("correlationId", "");
+  app.addHook("onRequest", (request, reply, done) => {
+    const offered = request.headers["x-correlation-id"];
+    const correlationId = typeof offered === "string" && SAFE_CORRELATION_ID.test(offered) ? offered : uuidv7();
+    request.correlationId = correlationId;
+    reply.header("x-correlation-id", correlationId);
+    request.log = reply.log = request.log.child({ correlationId });
+    done();
+  });
+}
 
 export function buildApp(deps: WebDeps): FastifyInstance {
-  const logger: FastifyBaseLogger = deps.logger;
+  // Typed as Fastify's logger interface, or the generics of Fastify() infer pino's Logger and then reject the child loggers.
+  const loggerInstance: FastifyBaseLogger = deps.logger;
   const app: FastifyInstance = Fastify({
-    loggerInstance: logger,
+    loggerInstance,
     genReqId: () => uuidv7(),
     exposeHeadRoutes: false,
-    bodyLimit: 16 * 1024,
+    bodyLimit: MAX_BODY_BYTES,
     routerOptions: { maxParamLength: MAX_PARAM_LENGTH },
     frameworkErrors: frameworkErrorHandler,
   });
 
-  // A body is checked strictly: a price sent as text is a 400, not a silent conversion. The querystring and the path
-  // arrive as text and keep the coercion (?limit=2).
-  const strict = new Ajv({ ...VALIDATOR_OPTIONS, coerceTypes: false });
-  const coercing = new Ajv({ ...VALIDATOR_OPTIONS, coerceTypes: "array" });
-  addFormats.default(strict);
-  addFormats.default(coercing);
-  app.setValidatorCompiler(({ schema, httpPart }) => (httpPart === "body" ? strict : coercing).compile(schema as SchemaObject));
-
-  // An empty JSON body is "no body". Fastify's parser still rejects malformed JSON.
-  const parseJson = app.getDefaultJsonParser("error", "error");
-  app.addContentTypeParser("application/json", { parseAs: "string" }, (request, body, done) => {
-    const text = typeof body === "string" ? body : body.toString("utf8");
-    if (text === "") {
-      done(null, undefined);
-      return;
-    }
-    void parseJson(request, text, done);
-  });
-
-  const registeredRoutes: RegisteredRoute[] = [];
-  app.decorate("registeredRoutes", registeredRoutes);
-  app.addHook("onRoute", (route) => {
-    for (const method of [route.method].flat()) registeredRoutes.push({ method, url: route.url });
-  });
-
+  useTwoValidators(app);
+  allowEmptyJsonBody(app);
+  recordRoutes(app);
   app.decorateRequest("auth", null);
-  app.decorateRequest("correlationId", "");
-
-  // Takes X-Correlation-Id from the caller or makes one, returns it and binds it to the request's log.
-  app.addHook("onRequest", (request, reply, done) => {
-    const sent = request.headers["x-correlation-id"];
-    request.correlationId = typeof sent === "string" && CORRELATION_ID.test(sent) ? sent : uuidv7();
-    reply.header("x-correlation-id", request.correlationId);
-    request.log = reply.log = request.log.child({ correlationId: request.correlationId });
-    done();
-  });
-
+  correlateRequests(app);
   app.addHook("onSend", (request, reply, payload, done) => {
-    noStoreForApi(request, reply);
+    keepOutOfCaches(request, reply);
     done(null, payload);
   });
 

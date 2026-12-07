@@ -11,83 +11,121 @@ import {
   tenantSchemaName,
 } from "../../src/domain/tenant.js";
 
-const tenantId = "018F3C1E-7A00-7000-8000-0000000000AA";
+const UPPER_ID = "018F3C1E-7A00-7000-8000-0000000000AA";
+const LOWER_ID = UPPER_ID.toLowerCase();
 
-describe("tenant ids and schema names", () => {
-  it("accepts UUIDs only and returns them in lower case", () => {
-    expect(isTenantId(tenantId)).toBe(true);
-    expect(parseTenantId(tenantId)).toBe("018f3c1e-7a00-7000-8000-0000000000aa");
-    for (const bad of ["acme", "", "018f3c1e7a0070008000000000aa", `${tenantId}x`, 42, null]) {
-      expect(isTenantId(bad), String(bad)).toBe(false);
-    }
-    expect(() => parseTenantId("acme", "tenantid")).toThrow(DomainError);
+describe("tenant ids", () => {
+  it("accepts a UUID in either letter case", () => {
+    expect(isTenantId(UPPER_ID)).toBe(true);
+    expect(isTenantId(LOWER_ID)).toBe(true);
   });
 
-  it("maps a tenant id to tenant_ and its 32 hex digits, as the payments service does", () => {
-    expect(tenantSchemaName(tenantId)).toBe("tenant_018f3c1e7a00700080000000000000aa");
-    expect(tenantSchemaName("018f3c1e-7a00-7000-8000-0000000000aa")).toBe(tenantSchemaName(tenantId));
-    expect(TENANT_SCHEMA_PATTERN.test(tenantSchemaName(tenantId))).toBe(true);
-    expect(tenantSchemaIdentifier(tenantId)).toBe(`"${tenantSchemaName(tenantId)}"`);
-    // Request input can never become part of a name through it.
+  it.each(["acme", "", "018f3c1e7a0070008000000000aa", `${UPPER_ID}x`, 42, null])("rejects %j", (value) => {
+    expect(isTenantId(value)).toBe(false);
+  });
+
+  it("parses to lower case and names the field of a bad id", () => {
+    expect(parseTenantId(UPPER_ID)).toBe(LOWER_ID);
+    expect(() => parseTenantId("acme", "tenantid")).toThrow(DomainError);
+    expect(() => parseTenantId("acme", "tenantid")).toThrow(expect.objectContaining({ code: "invalid_tenant_id", field: "tenantid" }));
+  });
+});
+
+describe("schema names", () => {
+  it("are tenant_ followed by the 32 hex digits of the id, as in the payments service", () => {
+    expect(tenantSchemaName(UPPER_ID)).toBe("tenant_018f3c1e7a00700080000000000000aa");
+    expect(tenantSchemaName(LOWER_ID)).toBe(tenantSchemaName(UPPER_ID));
+    expect(TENANT_SCHEMA_PATTERN.test(tenantSchemaName(UPPER_ID))).toBe(true);
+  });
+
+  it("can be quoted for SQL", () => {
+    expect(tenantSchemaIdentifier(UPPER_ID)).toBe(`"${tenantSchemaName(UPPER_ID)}"`);
+  });
+
+  it("are never made from something that is not a tenant id", () => {
     expect(() => tenantSchemaName('x"; other; --')).toThrow(DomainError);
+    expect(() => tenantSchemaIdentifier("acme")).toThrow(DomainError);
+  });
+});
+
+describe("isObject", () => {
+  it.each([{}, { a: 1 }])("is true for the plain object %j", (value) => {
+    expect(isObject(value)).toBe(true);
+  });
+
+  it.each([[[]], [null], ["x"], [3], [undefined]])("is false for %j", (value) => {
+    expect(isObject(value)).toBe(false);
   });
 });
 
 describe("readTenantCreated", () => {
   const EVENT_ID = "018f3c1e-7a00-7000-8000-000000000e01";
-  const created = (changes: Record<string, unknown> = {}): Record<string, unknown> => {
-    const body: Record<string, unknown> = {
+  const OTHER_TENANT = "018f3c1e-7a00-7000-8000-0000000000bb";
+
+  /** A well-formed event; a key set to undefined is removed, so the tests can take a field away. */
+  function message(changes: Record<string, unknown> = {}): Record<string, unknown> {
+    const event: Record<string, unknown> = {
       specversion: "1.0",
       id: EVENT_ID,
       type: TENANT_CREATED_TYPE,
-      tenantid: tenantId,
+      tenantid: UPPER_ID,
       correlationid: "corr-1",
-      data: { tenantId, name: "Acme", slug: "acme", createdAt: "2026-11-01T10:00:00Z" },
+      data: { tenantId: UPPER_ID, name: "Acme", slug: "acme", createdAt: "2026-11-01T10:00:00Z" },
       ...changes,
     };
-    for (const [key, value] of Object.entries(changes)) if (value === undefined) delete body[key];
-    return body;
-  };
-  const skipped = (changes: Record<string, unknown>) => readTenantCreated(created(changes));
+    return Object.fromEntries(Object.entries(event).filter(([, value]) => value !== undefined));
+  }
+  const read = (changes: Record<string, unknown>) => readTenantCreated(message(changes));
 
-  it("takes the ids from the event, the tenant in lower case, and ignores every other field", () => {
-    expect(readTenantCreated(created())).toEqual({
+  it("keeps the event id and the correlation id, lower-cases the tenant, and drops every other field", () => {
+    expect(readTenantCreated(message())).toEqual({
       kind: "tenant_created",
-      notice: { eventId: EVENT_ID, eventType: TENANT_CREATED_TYPE, tenantId: tenantId.toLowerCase(), correlationId: "corr-1" },
+      notice: { eventId: EVENT_ID, eventType: TENANT_CREATED_TYPE, tenantId: LOWER_ID, correlationId: "corr-1" },
     });
   });
 
-  it("does not need data to repeat the tenant, and has no correlation id when the event has none or an empty one", () => {
-    for (const changes of [{ data: {} }, { data: undefined }, { data: "text" }]) {
-      expect(skipped(changes), JSON.stringify(changes)).toMatchObject({ kind: "tenant_created" });
-    }
-    for (const correlationid of [undefined, "", 7]) {
-      expect(skipped({ correlationid })).toMatchObject({ notice: { correlationId: null } });
-    }
-  });
-
-  it("accepts data.tenantId in another letter case", () => {
-    expect(skipped({ data: { tenantId: tenantId.toLowerCase() } })).toMatchObject({ kind: "tenant_created" });
+  it.each([
+    ["an empty data object", { data: {} }],
+    ["no data", { data: undefined }],
+    ["data that is text", { data: "text" }],
+    ["a data.tenantId in lower case", { data: { tenantId: LOWER_ID } }],
+  ])("reads an event with %s", (_what, changes) => {
+    expect(read(changes)).toMatchObject({ kind: "tenant_created" });
   });
 
   it.each([
-    ["is no object", [1, 2], "The message is not a JSON object", null],
-    ["is null", null, "The message is not a JSON object", null],
-    ["is no CloudEvent 1.0", created({ specversion: "0.3" }), "The message is not a CloudEvent 1.0", EVENT_ID],
-    ["is of another type", created({ type: "si.chance.tenants.MemberJoined.v1" }), "Unknown event type si.chance.tenants.MemberJoined.v1", EVENT_ID],
-    ["is of a newer version", created({ type: "si.chance.tenants.TenantCreated.v2" }), "Unknown event type si.chance.tenants.TenantCreated.v2", EVENT_ID],
-    ["has no id", created({ id: undefined }), "The event id is missing or not a UUID", null],
-    ["has an id that is no UUID", created({ id: "evt-1" }), "The event id is missing or not a UUID", null],
-    ["has no tenantid", created({ tenantid: undefined }), "The tenantid attribute is missing or not a UUID", EVENT_ID],
-    ["has a tenantid that is no UUID", created({ tenantid: "acme" }), "The tenantid attribute is missing or not a UUID", EVENT_ID],
-    ["names another tenant in its data", created({ data: { tenantId: "018f3c1e-7a00-7000-8000-0000000000bb" } }), "data.tenantId differs from the tenantid attribute", EVENT_ID],
-    ["has a data.tenantId that is no text", created({ data: { tenantId: 5 } }), "data.tenantId differs from the tenantid attribute", EVENT_ID],
-  ])("skips a message that %s", (_what, body, reason, eventId) => {
-    expect(readTenantCreated(body)).toEqual({ kind: "ignored", reason, eventId });
+    ["is missing", undefined],
+    ["is empty", ""],
+    ["is no text", 7],
+  ])("has no correlation id when the attribute %s", (_what, correlationid) => {
+    expect(read({ correlationid })).toMatchObject({ kind: "tenant_created", notice: { correlationId: null } });
   });
 
-  it("tells objects from arrays, null and text", () => {
-    expect([{}, { a: 1 }].every(isObject)).toBe(true);
-    expect([[], null, "x", 3, undefined].some(isObject)).toBe(false);
+  describe("skips a message that", () => {
+    const notObject = "The message is not a JSON object";
+    const badTenant = "The tenantid attribute is missing or not a UUID";
+    const badId = "The event id is missing or not a UUID";
+    const mismatch = "data.tenantId differs from the tenantid attribute";
+
+    it.each([
+      ["is an array", [1, 2], notObject, null],
+      ["is null", null, notObject, null],
+    ])("%s", (_what, body, reason, eventId) => {
+      expect(readTenantCreated(body)).toEqual({ kind: "ignored", reason, eventId });
+    });
+
+    it.each([
+      ["is no CloudEvent 1.0", { specversion: "0.3" }, "The message is not a CloudEvent 1.0", EVENT_ID],
+      ["is of another type", { type: "si.chance.tenants.MemberJoined.v1" }, "Unknown event type si.chance.tenants.MemberJoined.v1", EVENT_ID],
+      ["is of a newer version", { type: "si.chance.tenants.TenantCreated.v2" }, "Unknown event type si.chance.tenants.TenantCreated.v2", EVENT_ID],
+      ["has no id", { id: undefined }, badId, null],
+      ["has an id that is no UUID", { id: "evt-1" }, badId, null],
+      ["has no tenantid", { tenantid: undefined }, badTenant, EVENT_ID],
+      ["has a tenantid that is no UUID", { tenantid: "acme" }, badTenant, EVENT_ID],
+      ["names another tenant in its data", { data: { tenantId: OTHER_TENANT } }, mismatch, EVENT_ID],
+      ["has a data.tenantId that is no text", { data: { tenantId: 5 } }, mismatch, EVENT_ID],
+    ])("%s", (_what, changes, reason, eventId) => {
+      expect(read(changes)).toEqual({ kind: "ignored", reason, eventId });
+    });
   });
 });

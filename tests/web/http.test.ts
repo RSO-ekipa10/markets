@@ -113,6 +113,15 @@ describe("problem details", () => {
       expect(own.logLines.join("")).toContain("Unhandled error");
     });
   });
+
+  it("treats a failure whose statusCode is not a number as unexpected", async () => {
+    await withOwnHarness(async (own) => {
+      own.core.useCases.listMarkets.execute = () => Promise.reject(Object.assign(new Error("odd library error"), { statusCode: "404" }));
+      const answer = await call(own, "GET", "/v1/markets");
+      expect(answer.status).toBe(500);
+      expect(answer.body).toMatchObject({ status: 500, code: "internal_error", detail: "The service failed to handle the request" });
+    });
+  });
 });
 
 describe("correlation id", () => {

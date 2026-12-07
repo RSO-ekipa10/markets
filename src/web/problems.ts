@@ -66,6 +66,9 @@ const STATUS_OF_KIND: Readonly<Record<UseCaseErrorKind, number>> = {
 
 const INTERNAL_ERROR_DETAIL = "The service failed to handle the request";
 
+/** Errors from plugins and libraries may carry a statusCode that is not a number; those count as 500. */
+const statusOf = (error: FastifyError): number => (typeof error.statusCode === "number" ? error.statusCode : 500);
+
 function describe(request: FastifyRequest, status: number, code: string, detail: string, errors: FieldError[] = []): Problem {
   const problem: Problem = {
     type: "urn:chance:problem:" + code.replaceAll("_", "-"),
@@ -113,7 +116,7 @@ function outcomeOfOtherError(request: FastifyRequest, error: FastifyError): Outc
     const summary = fields.map(({ field, message }) => `${field} ${message}`).join("; ");
     return { problem: describe(request, 400, "validation_failed", `The request is invalid: ${summary}`, fields) };
   }
-  const status = error.statusCode ?? 500;
+  const status = statusOf(error);
   if (status >= 400 && status < 500) return { problem: describe(request, status, "bad_request", error.message) };
   request.log.error({ err: error }, "Unhandled error");
   return { problem: describe(request, 500, "internal_error", INTERNAL_ERROR_DETAIL) };
@@ -125,7 +128,7 @@ function outcomeOfOtherError(request: FastifyRequest, error: FastifyError): Outc
  */
 export function frameworkErrorHandler(error: FastifyError, request: FastifyRequest, reply: FastifyReply): void {
   keepOutOfCaches(request, reply);
-  const status = error.statusCode ?? 500;
+  const status = statusOf(error);
   let problem: Problem;
   if (status === 414) problem = describe(request, 414, "uri_too_long", "A path parameter is too long");
   else if (status >= 400 && status < 500) problem = describe(request, status, "bad_request", "The request URL is invalid");

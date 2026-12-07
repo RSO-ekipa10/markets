@@ -1,26 +1,35 @@
-{{- define "markets.fullname" -}}
-{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{/* Name shared by the Deployment, Service, ConfigMap and the test pod. */}}
+{{- define "markets.name" -}}
+{{- trimSuffix "-" (trunc 63 .Release.Name) -}}
 {{- end -}}
 
-{{- define "markets.tradingUrl" -}}
-{{- printf "http://%s:%v" .Values.trading.host .Values.trading.port -}}
-{{- end -}}
-
-{{- define "markets.selectorLabels" -}}
+{{- define "markets.matchLabels" -}}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{/* Part of the ConfigMap text, so of checksum/config: a reorder restarts the Pods. */}}
 {{- define "markets.labels" -}}
-{{ include "markets.selectorLabels" . }}
-app.kubernetes.io/version: {{ .Values.image.tag | trunc 63 | trimSuffix "-" | quote }}
+{{ include "markets.matchLabels" . }}
+app.kubernetes.io/version: {{ quote (trimSuffix "-" (trunc 63 .Values.image.tag)) }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
+helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- end -}}
 
-{{- define "markets.containerSecurityContext" -}}
+{{/* Trading's internal API, the port that is not routed by the gateway. */}}
+{{- define "markets.tradingEndpoint" -}}
+{{- printf "http://%s:%v" .Values.trading.host .Values.trading.port -}}
+{{- end -}}
+
+{{- define "markets.image" -}}
+{{ .Values.image.repository }}:{{ .Values.image.tag }}{{ if .Values.image.digest }}@{{ .Values.image.digest }}{{ end }}
+{{- end -}}
+
+{{/* A container that may not escalate, write to its image or keep any capability. */}}
+{{- define "markets.lockedDown" -}}
 allowPrivilegeEscalation: false
 readOnlyRootFilesystem: true
 capabilities:
-  drop: ["ALL"]
+  drop:
+    - ALL
 {{- end -}}

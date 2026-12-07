@@ -1,146 +1,158 @@
 asyncapi: 3.0.0
 info:
-  title: Chance markets events
+  title: Chance markets event contract
   version: 0.1.0
   description: |
-    Integration events published by the markets service to NATS JetStream, and the one event it consumes.
+    The events the markets service publishes to NATS JetStream, and the one event it consumes.
 
-    - Format: CloudEvents 1.0, structured JSON mode. The message body is the whole CloudEvent.
-    - Stream `MARKETS`: subjects `chance.markets.>`, file storage, limits retention, 30 days by default
-      (STREAM_MAX_AGE_DAYS), duplicate window 2 minutes. The NATS message header `Nats-Msg-Id` carries the event `id`.
-    - Subject of a message: `chance.markets.<Event>.<tenantId>`; CloudEvents subject `market/<marketId>`.
-    - Delivery is at least once, and the events of one market keep their order (the outbox relay publishes in the order
-      of writing and the stream keeps it). Every event carries the market's `version` (DM-04): a consumer updates its
-      copy only when the version is newer, and deduplicates by the event `id`.
-    - Events carry ids, never the names or e-mail addresses of people (DM-14).
-    - Consumed: TenantCreated of the tenants service (stream `TENANTS`), through the durable pull consumer
-      `markets`; it creates the tenant's schema in this service.
+    Format
+    - Every event is a CloudEvents 1.0 document in structured JSON mode. The message body is the whole CloudEvent.
+    - The NATS header `Nats-Msg-Id` carries the event `id`.
+
+    Stream and subjects
+    - Stream `MARKETS` holds the subjects `chance.markets.>`. It uses file storage and limits retention. Messages
+      are kept 30 days by default (STREAM_MAX_AGE_DAYS) and the duplicate window is 2 minutes.
+    - A message is published on `chance.markets.<Event>.<tenantId>`. Its CloudEvents subject is `market/<marketId>`.
+
+    Delivery
+    - Delivery is at least once. The events of one market stay in order: the outbox relay publishes them in the order
+      they were written and the stream keeps that order.
+    - Every event has the market's `version` (DM-04). A consumer should apply an event only if its version is newer
+      than the copy it holds, and should deduplicate on the event `id`.
+    - Events contain ids and never the names or e-mail addresses of people (DM-14).
+
+    Consumed event
+    - TenantCreated, from the tenants service (stream `TENANTS`), is read through the durable pull consumer
+      `markets`. It creates the tenant's schema in this service.
 defaultContentType: application/json
 servers:
   nats:
     host: nats:4222
     protocol: nats
-    description: NATS server with JetStream, reached by its Kubernetes service name (localhost:4222 in local runs)
+    description: NATS server with JetStream, addressed by its Kubernetes service name (localhost:4222 for a local run)
 
 channels:
   marketOpened:
     address: chance.markets.MarketOpened.{tenantId}
-    description: A market was funded by its creator and is open for trading
+    description: A market was funded by its creator and is now open for trading
     parameters:
       tenantId:
-        description: Id of the tenant (UUID)
+        description: UUID of the tenant
     messages:
       MarketOpened:
-        $ref: '#/components/messages/MarketOpened'
+        $ref: "#/components/messages/MarketOpened"
   marketClosed:
     address: chance.markets.MarketClosed.{tenantId}
-    description: A market was closed; trading on it stops
+    description: A market was closed and trading on it has stopped
     parameters:
       tenantId:
-        description: Id of the tenant (UUID)
+        description: UUID of the tenant
     messages:
       MarketClosed:
-        $ref: '#/components/messages/MarketClosed'
+        $ref: "#/components/messages/MarketClosed"
   marketResolved:
     address: chance.markets.MarketResolved.{tenantId}
-    description: A closed market was resolved with its outcome (YES or NO)
+    description: A closed market was resolved to an outcome, YES or NO
     parameters:
       tenantId:
-        description: Id of the tenant (UUID)
+        description: UUID of the tenant
     messages:
       MarketResolved:
-        $ref: '#/components/messages/MarketResolved'
+        $ref: "#/components/messages/MarketResolved"
   tenantCreated:
     address: chance.tenants.TenantCreated.{tenantId}
     description: |
-      Published by the tenants service (stream `TENANTS`; its contracts/asyncapi.yaml is the source). markets reads
-      it with the durable pull consumer `markets` (filter `chance.tenants.TenantCreated.*`, explicit ack, deliver all,
-      ack wait 30 s).
+      Published by the tenants service on its stream `TENANTS`; the tenants contract is the source of truth. This
+      service reads it with the durable pull consumer `markets`: filter `chance.tenants.TenantCreated.*`, explicit
+      ack, deliver all, ack wait 30 s.
     parameters:
       tenantId:
-        description: Id of the tenant (UUID)
+        description: UUID of the tenant
     messages:
       TenantCreated:
-        $ref: '#/components/messages/TenantCreated'
+        $ref: "#/components/messages/TenantCreated"
 
 operations:
   publishMarketOpened:
     action: send
     channel:
-      $ref: '#/channels/marketOpened'
-    summary: Written in the transaction that opens the market, after trading funded it
+      $ref: "#/channels/marketOpened"
+    summary: Stored in the same transaction that opens the market, after trading has funded it
   publishMarketClosed:
     action: send
     channel:
-      $ref: '#/channels/marketClosed'
-    summary: Written in the transaction that closes the market
+      $ref: "#/channels/marketClosed"
+    summary: Stored in the same transaction that closes the market
   publishMarketResolved:
     action: send
     channel:
-      $ref: '#/channels/marketResolved'
-    summary: Written in the transaction that resolves the market
+      $ref: "#/channels/marketResolved"
+    summary: Stored in the same transaction that resolves the market
   receiveTenantCreated:
     action: receive
     channel:
-      $ref: '#/channels/tenantCreated'
-    summary: Creates and migrates the tenant's schema and registers the tenant
+      $ref: "#/channels/tenantCreated"
+    summary: Set up the tenant's schema and register the tenant
     description: |
-      One transaction stores the event id in the inbox (a repeat changes nothing), creates the schema if it is
-      missing, applies every tenant migration and registers the tenant; the message is acknowledged after the
-      commit. A transient failure is negatively acknowledged with a delay. A malformed event or an unknown type is
-      logged and acknowledged, so it cannot block the consumer.
+      A single transaction records the event id in the inbox, so a repeated event changes nothing. It then creates the
+      schema if it is missing, applies all tenant migrations and registers the tenant. The message is acknowledged
+      after the commit. A transient failure is negatively acknowledged with a delay. A malformed event or an unknown
+      type is logged and acknowledged, so that it cannot block the consumer.
 
 components:
   messages:
     MarketOpened:
       name: MarketOpened
-      title: Market opened
+      title: A market was opened
       contentType: application/json
       headers:
-        $ref: '#/components/schemas/NatsHeaders'
+        $ref: "#/components/schemas/NatsHeaders"
       payload:
-        $ref: '#/components/schemas/MarketOpenedEvent'
+        $ref: "#/components/schemas/MarketOpenedEvent"
     MarketClosed:
       name: MarketClosed
-      title: Market closed
+      title: A market was closed
       contentType: application/json
       headers:
-        $ref: '#/components/schemas/NatsHeaders'
+        $ref: "#/components/schemas/NatsHeaders"
       payload:
-        $ref: '#/components/schemas/MarketClosedEvent'
+        $ref: "#/components/schemas/MarketClosedEvent"
     MarketResolved:
       name: MarketResolved
-      title: Market resolved
+      title: A market was resolved
       contentType: application/json
       headers:
-        $ref: '#/components/schemas/NatsHeaders'
+        $ref: "#/components/schemas/NatsHeaders"
       payload:
-        $ref: '#/components/schemas/MarketResolvedEvent'
+        $ref: "#/components/schemas/MarketResolvedEvent"
     TenantCreated:
       name: TenantCreated
-      title: Tenant created (consumed)
+      title: A tenant was created (consumed)
       contentType: application/json
       headers:
-        $ref: '#/components/schemas/NatsHeaders'
+        $ref: "#/components/schemas/NatsHeaders"
       payload:
-        $ref: '#/components/schemas/TenantCreatedEvent'
+        $ref: "#/components/schemas/TenantCreatedEvent"
 
   schemas:
     NatsHeaders:
       type: object
-      required: [Nats-Msg-Id]
+      required:
+        - Nats-Msg-Id
       properties:
         Nats-Msg-Id:
           type: string
           format: uuid
-          description: Equals the CloudEvent id; JetStream drops a repeated id inside the duplicate window
+          description: Same value as the CloudEvent id. JetStream drops a repeated id within the duplicate window.
     Outcome:
       type: string
-      enum: ['YES', 'NO']
-      description: The answer to the question; winning shares pay one credit each
+      enum:
+        - "YES"
+        - "NO"
+      description: The answer to the market's question. Each winning share pays one credit.
     CloudEventEnvelope:
       type: object
-      description: CloudEvents 1.0 attributes shared by all events of this service
+      description: The CloudEvents 1.0 attributes that every event of this service has
       required:
         - specversion
         - id
@@ -156,11 +168,11 @@ components:
       properties:
         specversion:
           type: string
-          const: '1.0'
+          const: "1.0"
         id:
           type: string
           format: uuid
-          description: UUIDv7, the deduplication key
+          description: A UUIDv7, used to deduplicate
         source:
           type: string
           const: /chance/markets
@@ -169,8 +181,8 @@ components:
           pattern: '^si\.chance\.markets\.[A-Za-z]+\.v[0-9]+$'
         subject:
           type: string
-          pattern: '^market/'
-          description: '`market/<marketId>`'
+          pattern: "^market/"
+          description: "`market/<marketId>`"
         time:
           type: string
           format: date-time
@@ -180,11 +192,11 @@ components:
         tenantid:
           type: string
           format: uuid
-          description: Tenant context (extension attribute)
+          description: The tenant the event belongs to (extension attribute)
         correlationid:
           type: string
           minLength: 1
-          description: Ties the events of one business operation together (extension attribute)
+          description: Groups the events of one business operation (extension attribute)
         causationid:
           type: string
           minLength: 1
@@ -194,7 +206,15 @@ components:
     MarketOpenedData:
       type: object
       additionalProperties: false
-      required: [marketId, question, closeTime, startingPrice, fundingAmount, creatorId, version, openedAt]
+      required:
+        - marketId
+        - question
+        - closeTime
+        - startingPrice
+        - fundingAmount
+        - creatorId
+        - version
+        - openedAt
       properties:
         marketId:
           type: string
@@ -210,7 +230,7 @@ components:
           type: number
           minimum: 0.01
           maximum: 0.99
-          description: Starting price of YES, two decimals; NO starts at 1 - startingPrice
+          description: Price of YES at the start, with two decimals. NO starts at 1 minus this price.
         fundingAmount:
           type: integer
           minimum: 1
@@ -227,7 +247,11 @@ components:
     MarketClosedData:
       type: object
       additionalProperties: false
-      required: [marketId, version, closedAt, closedBy]
+      required:
+        - marketId
+        - version
+        - closedAt
+        - closedBy
       properties:
         marketId:
           type: string
@@ -244,13 +268,19 @@ components:
     MarketResolvedData:
       type: object
       additionalProperties: false
-      required: [marketId, outcome, version, resolvedAt, resolvedBy, creatorId]
+      required:
+        - marketId
+        - outcome
+        - version
+        - resolvedAt
+        - resolvedBy
+        - creatorId
       properties:
         marketId:
           type: string
           format: uuid
         outcome:
-          $ref: '#/components/schemas/Outcome'
+          $ref: "#/components/schemas/Outcome"
         version:
           type: integer
           minimum: 1
@@ -264,52 +294,56 @@ components:
           type: string
     MarketOpenedEvent:
       allOf:
-        - $ref: '#/components/schemas/CloudEventEnvelope'
+        - $ref: "#/components/schemas/CloudEventEnvelope"
         - type: object
           properties:
             type:
               const: si.chance.markets.MarketOpened.v1
             data:
-              $ref: '#/components/schemas/MarketOpenedData'
+              $ref: "#/components/schemas/MarketOpenedData"
     MarketClosedEvent:
       allOf:
-        - $ref: '#/components/schemas/CloudEventEnvelope'
+        - $ref: "#/components/schemas/CloudEventEnvelope"
         - type: object
           properties:
             type:
               const: si.chance.markets.MarketClosed.v1
             data:
-              $ref: '#/components/schemas/MarketClosedData'
+              $ref: "#/components/schemas/MarketClosedData"
     MarketResolvedEvent:
       allOf:
-        - $ref: '#/components/schemas/CloudEventEnvelope'
+        - $ref: "#/components/schemas/CloudEventEnvelope"
         - type: object
           properties:
             type:
               const: si.chance.markets.MarketResolved.v1
             data:
-              $ref: '#/components/schemas/MarketResolvedData'
+              $ref: "#/components/schemas/MarketResolvedData"
     TenantCreatedEvent:
       type: object
       description: |
-        What markets reads of the tenants service's TenantCreated (the full schema is in the tenants contract). Any
-        other field is ignored, so new optional fields never break this consumer.
-      required: [specversion, id, type, tenantid]
+        The part of the tenants service's TenantCreated event that this service reads. The full schema is in the
+        tenants contract. Other fields are ignored, so new optional fields do not break this consumer.
+      required:
+        - specversion
+        - id
+        - type
+        - tenantid
       properties:
         specversion:
           type: string
-          const: '1.0'
+          const: "1.0"
         id:
           type: string
           format: uuid
-          description: The inbox deduplication key
+          description: Deduplication key for the inbox
         type:
           type: string
           const: si.chance.tenants.TenantCreated.v1
         tenantid:
           type: string
           format: uuid
-          description: The tenant whose schema is created; taken from here, never from the data alone
+          description: The tenant whose schema is created. Always read from here, never only from the data.
         correlationid:
           type: string
         data:
@@ -318,4 +352,4 @@ components:
             tenantId:
               type: string
               format: uuid
-              description: When present, it must equal `tenantid`, otherwise the event is malformed and skipped
+              description: If present it has to equal `tenantid`. Otherwise the event is malformed and skipped.

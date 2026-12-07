@@ -3,52 +3,71 @@ import { MemoryStore } from "../../src/adapters/memory/memory-store.js";
 import type { CloudEvent } from "../../src/domain/events.js";
 import { beginOpening, newMarket } from "../../src/domain/market.js";
 import type { Market, MarketStatus } from "../../src/domain/market.js";
-import type { OutboxMessage, TenantStore } from "../../src/usecases/ports.js";
+import type { MarketListQuery, OutboxMessage, TenantStore } from "../../src/usecases/ports.js";
 import { RecordingLogger, TENANT_A, TENANT_B } from "../support/fakes.js";
 
-const NOW = new Date("2026-11-01T10:00:00.000Z");
-const RULES = { fundingMin: 100, fundingMax: 100_000, minLeadMs: 300_000 };
-const at = (seconds: number) => new Date(NOW.getTime() + seconds * 1000);
-const idOf = (n: number) => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
+const START = new Date("2026-11-01T10:00:00.000Z");
+const LIMITS = { fundingMin: 100, fundingMax: 100_000, minLeadMs: 300_000 };
+const QUESTION = "Will the bridge open in time?";
 
-function market(n: number, overrides: Partial<Market> = {}, tenantId = TENANT_A): Market {
-  const draft = newMarket(
-    { id: idOf(n), tenantId, question: "Will the bridge open in time?", closeTime: "2026-11-02T10:00:00.000Z", startingPrice: 0.5, fundingAmount: 500, createdBy: "admin-1", now: NOW },
-    RULES,
-  );
-  return { ...draft, ...overrides };
+/** The instant `seconds` after the start of every scenario. */
+const plus = (seconds: number): Date => new Date(START.getTime() + seconds * 1000);
+const marketId = (n: number): string => `00000000-0000-7000-8000-${n.toString().padStart(12, "0")}`;
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function draftMarket(n: number, overrides: Partial<Market> = {}, tenantId = TENANT_A): Market {
+  const input = { id: marketId(n), tenantId, question: QUESTION, closeTime: "2026-11-02T10:00:00.000Z", startingPrice: 0.5, fundingAmount: 500, createdBy: "admin-1", now: START };
+  return { ...newMarket(input, LIMITS), ...overrides };
 }
 
-async function tenantOf(store: MemoryStore, tenantId = TENANT_A): Promise<TenantStore> {
-  await store.repositories.tenants.provision(tenantId, NOW);
+async function registerTenant(store: MemoryStore, tenantId = TENANT_A): Promise<TenantStore> {
+  await store.repositories.tenants.provision(tenantId, START);
   const tenant = await store.forTenant(tenantId);
   if (!tenant) throw new Error("the tenant was just registered");
   return tenant;
 }
 
-const entry = (consumer: string, eventId: string, seconds: number) => ({ consumer, eventId, eventType: "t", processedAt: at(seconds) });
+/** A store with one registered tenant, the usual starting point. */
+async function storeWithTenant() {
+  const store = new MemoryStore();
+  return { store, tenant: await registerTenant(store) };
+}
 
-describe("MemoryStore, tenants", () => {
-  it("answers null for a tenant that has no schema, and registers one on provision", async () => {
+const listQuery = (statuses: MarketStatus[], limit = 10, beforeId: string | null = null): MarketListQuery => ({ statuses, limit, beforeId });
+
+const inboxEntry = (consumer: string, eventId: string, seconds: number) => ({ consumer, eventId, eventType: "t", processedAt: plus(seconds) });
+
+function outboxRow(id: string, seconds: number): OutboxMessage {
+  return {
+    id,
+    aggregateId: "m-1",
+    subject: "chance.markets.MarketOpened.t",
+    type: "si.chance.markets.MarketOpened.v1",
+    payload: { id } as CloudEvent<unknown>,
+    createdAt: plus(seconds),
+  };
+}
+
+describe("MemoryStore tenant registry", () => {
+  it("has no store for an unknown tenant until it is provisioned, and provisioning twice is harmless", async () => {
     const store = new MemoryStore();
+    const { tenants } = store.repositories;
     expect(await store.forTenant(TENANT_A)).toBeNull();
-    expect(await store.repositories.tenants.isRegistered(TENANT_A)).toBe(false);
+    expect(await tenants.isRegistered(TENANT_A)).toBe(false);
 
-    await store.repositories.tenants.provision(TENANT_A, NOW);
-    await store.repositories.tenants.provision(TENANT_A, NOW);
+    await tenants.provision(TENANT_A, START);
+    await tenants.provision(TENANT_A, START);
 
-    expect(await store.repositories.tenants.isRegistered(TENANT_A)).toBe(true);
+    expect(await tenants.isRegistered(TENANT_A)).toBe(true);
     expect((await store.forTenant(TENANT_A))?.tenantId).toBe(TENANT_A);
     expect(store.snapshot().tenants).toEqual([TENANT_A]);
   });
 
-  it("with autoProvision registers a tenant on its first use and logs it once", async () => {
+  it("autoProvision registers each tenant on first use and logs only that first use", async () => {
     const logger = new RecordingLogger();
     const store = new MemoryStore({ autoProvision: true, logger });
 
-    await store.forTenant(TENANT_A);
-    await store.forTenant(TENANT_A);
-    await store.forTenant(TENANT_B);
+    for (const tenantId of [TENANT_A, TENANT_A, TENANT_B]) await store.forTenant(tenantId);
 
     expect(store.snapshot().tenants).toEqual([TENANT_A, TENANT_B]);
     expect(logger.lines).toEqual([
@@ -57,179 +76,183 @@ describe("MemoryStore, tenants", () => {
     ]);
   });
 
-  it("autoProvision without a logger still registers", async () => {
+  it("autoProvision works without a logger", async () => {
     const store = new MemoryStore({ autoProvision: true });
 
     expect(await store.forTenant(TENANT_A)).not.toBeNull();
   });
 
-  it("keeps the markets of one tenant invisible to the store of another", async () => {
+  it("does not show one tenant's markets to another tenant", async () => {
     const store = new MemoryStore();
-    const a = await tenantOf(store, TENANT_A);
-    const b = await tenantOf(store, TENANT_B);
-    await a.repositories.markets.insert(market(1));
+    const first = await registerTenant(store, TENANT_A);
+    const second = await registerTenant(store, TENANT_B);
+    await first.repositories.markets.insert(draftMarket(1));
 
-    expect(await b.repositories.markets.findById(idOf(1))).toBeNull();
-    expect(await b.repositories.markets.list({ statuses: ["draft"], limit: 10, beforeId: null })).toEqual([]);
-    expect((await a.repositories.markets.findById(idOf(1)))?.version).toBe(1);
+    expect(await second.repositories.markets.findById(marketId(1))).toBeNull();
+    expect(await second.repositories.markets.list(listQuery(["draft"]))).toEqual([]);
+    expect((await first.repositories.markets.findById(marketId(1)))?.version).toBe(1);
   });
 });
 
-describe("MemoryStore, markets", () => {
-  it("refuses a duplicate id and a market of another tenant, as a store keyed per tenant would", async () => {
-    const store = new MemoryStore();
-    const a = await tenantOf(store);
-    await a.repositories.markets.insert(market(1));
+describe("MemoryStore markets", () => {
+  it("rejects a repeated id and a market that belongs to another tenant", async () => {
+    const { store, tenant } = await storeWithTenant();
+    await tenant.repositories.markets.insert(draftMarket(1));
 
-    await expect(a.repositories.markets.insert(market(1))).rejects.toThrow("exists already");
-    await expect(a.repositories.markets.insert(market(2, {}, TENANT_B))).rejects.toThrow("belongs to tenant");
+    await expect(tenant.repositories.markets.insert(draftMarket(1))).rejects.toThrow("exists already");
+    await expect(tenant.repositories.markets.insert(draftMarket(2, {}, TENANT_B))).rejects.toThrow("belongs to tenant");
     expect(store.snapshot().markets).toHaveLength(1);
   });
 
-  it("lists newest first (id descending), by status, after a cursor id and up to the limit", async () => {
-    const store = new MemoryStore();
-    const a = await tenantOf(store);
-    const statuses: MarketStatus[] = ["draft", "open", "open", "closed", "open"];
-    for (const [index, status] of statuses.entries()) await a.repositories.markets.insert(market(index + 1, { status }));
+  describe("list", () => {
+    const cases: Array<{ name: string; query: MarketListQuery; expected: number[] }> = [
+      { name: "every status, newest id first", query: listQuery(["draft", "open", "closed"]), expected: [5, 4, 3, 2, 1] },
+      { name: "one status", query: listQuery(["open"]), expected: [5, 3, 2] },
+      { name: "the limit", query: listQuery(["open"], 2), expected: [5, 3] },
+      { name: "only ids below the cursor", query: listQuery(["open"], 10, marketId(3)), expected: [2] },
+      { name: "a status nobody has", query: listQuery(["resolved"]), expected: [] },
+    ];
 
-    const ids = async (query: { statuses: MarketStatus[]; limit: number; beforeId: string | null }) => (await a.repositories.markets.list(query)).map((m) => m.id);
+    it.each(cases)("answers $name", async ({ query, expected }) => {
+      const { tenant } = await storeWithTenant();
+      const statuses: MarketStatus[] = ["draft", "open", "open", "closed", "open"];
+      for (const [index, status] of statuses.entries()) await tenant.repositories.markets.insert(draftMarket(index + 1, { status }));
 
-    expect(await ids({ statuses: ["draft", "open", "closed"], limit: 10, beforeId: null })).toEqual([5, 4, 3, 2, 1].map(idOf));
-    expect(await ids({ statuses: ["open"], limit: 10, beforeId: null })).toEqual([5, 3, 2].map(idOf));
-    expect(await ids({ statuses: ["open"], limit: 2, beforeId: null })).toEqual([5, 3].map(idOf));
-    expect(await ids({ statuses: ["open"], limit: 10, beforeId: idOf(3) })).toEqual([idOf(2)]);
-    expect(await ids({ statuses: ["resolved"], limit: 10, beforeId: null })).toEqual([]);
+      const found = await tenant.repositories.markets.list(query);
+
+      expect(found.map((m) => m.id)).toEqual(expected.map(marketId));
+    });
   });
 
-  it("hands out copies: changing a returned market changes nothing in the store", async () => {
-    const store = new MemoryStore();
-    const a = await tenantOf(store);
-    await a.repositories.markets.insert(market(1));
+  it("returns copies, so editing a market that was read leaves the stored one alone", async () => {
+    const { store, tenant } = await storeWithTenant();
+    await tenant.repositories.markets.insert(draftMarket(1));
 
-    const read = await a.repositories.markets.findById(idOf(1));
+    const read = await tenant.repositories.markets.findById(marketId(1));
     (read as { question: string }).question = "changed";
     read?.closeTime.setUTCFullYear(2030);
 
-    const again = await a.repositories.markets.findById(idOf(1));
-    expect(again?.question).toBe("Will the bridge open in time?");
-    expect(again?.closeTime.toISOString()).toBe("2026-11-02T10:00:00.000Z");
-    expect(store.snapshot().markets[0]?.question).toBe("Will the bridge open in time?");
+    const reread = await tenant.repositories.markets.findById(marketId(1));
+    expect(reread?.question).toBe(QUESTION);
+    expect(reread?.closeTime.toISOString()).toBe("2026-11-02T10:00:00.000Z");
+    expect(store.snapshot().markets[0]?.question).toBe(QUESTION);
   });
 
-  it("snapshot is a deep copy", async () => {
-    const store = new MemoryStore();
-    const a = await tenantOf(store);
-    await a.repositories.markets.insert(market(1));
+  it("snapshot() copies deeply", async () => {
+    const { store, tenant } = await storeWithTenant();
+    await tenant.repositories.markets.insert(draftMarket(1));
 
     store.snapshot().markets.length = 0;
 
     expect(store.snapshot().markets).toHaveLength(1);
   });
-});
 
-describe("MemoryStore, conditional update", () => {
-  it("stores the market only while it still has the expected status and version", async () => {
-    const store = new MemoryStore();
-    const tenant = await tenantOf(store);
-    const draft = market(1);
-    await tenant.repositories.markets.insert(draft);
-    const opening = beginOpening(draft, at(5));
+  describe("update", () => {
+    it("writes only while the stored status and version are the ones expected", async () => {
+      const { tenant } = await storeWithTenant();
+      const { markets } = tenant.repositories;
+      const draft = draftMarket(1);
+      await markets.insert(draft);
+      const opening = beginOpening(draft, plus(5));
 
-    expect(await tenant.repositories.markets.update(opening, { status: "draft", version: 2 })).toBe(false);
-    expect(await tenant.repositories.markets.update(opening, { status: "open", version: 1 })).toBe(false);
-    expect((await tenant.repositories.markets.findById(draft.id))?.status).toBe("draft");
+      expect(await markets.update(opening, { status: "draft", version: 2 })).toBe(false);
+      expect(await markets.update(opening, { status: "open", version: 1 })).toBe(false);
+      expect((await markets.findById(draft.id))?.status).toBe("draft");
 
-    expect(await tenant.repositories.markets.update(opening, { status: "draft", version: 1 })).toBe(true);
-    expect(await tenant.repositories.markets.findById(draft.id)).toEqual(opening);
-    // The same update again no longer matches: the stored market has moved on.
-    expect(await tenant.repositories.markets.update(opening, { status: "draft", version: 1 })).toBe(false);
-  });
-
-  it("does not touch a market of another tenant", async () => {
-    const store = new MemoryStore();
-    const tenantA = await tenantOf(store, TENANT_A);
-    const tenantB = await tenantOf(store, TENANT_B);
-    const draft = market(1);
-    await tenantA.repositories.markets.insert(draft);
-    expect(await tenantB.repositories.markets.update(beginOpening(draft, at(1)), { status: "draft", version: 1 })).toBe(false);
-    expect((await tenantA.repositories.markets.findById(draft.id))?.status).toBe("draft");
-  });
-});
-
-describe("MemoryStore, transactions", () => {
-  it("commits what the callback wrote, and leaves nothing behind when it fails", async () => {
-    const store = new MemoryStore();
-    const a = await tenantOf(store);
-
-    await a.transaction(async (repositories) => {
-      await repositories.markets.insert(market(1));
-      await repositories.inbox.record(entry("c", "event-1", 1));
+      expect(await markets.update(opening, { status: "draft", version: 1 })).toBe(true);
+      expect(await markets.findById(draft.id)).toEqual(opening);
+      // The stored market has moved on, so the same expectation no longer holds.
+      expect(await markets.update(opening, { status: "draft", version: 1 })).toBe(false);
     });
-    await expect(
-      a.transaction(async (repositories) => {
-        await repositories.markets.insert(market(2));
-        await repositories.inbox.record(entry("c", "event-2", 2));
-        throw new Error("boom");
-      }),
-    ).rejects.toThrow("boom");
 
-    const state = store.snapshot();
-    expect(state.markets.map((m) => m.id)).toEqual([idOf(1)]);
-    expect(state.inbox.map((row) => row.eventId)).toEqual(["event-1"]);
+    it("leaves another tenant's market alone", async () => {
+      const store = new MemoryStore();
+      const owner = await registerTenant(store, TENANT_A);
+      const stranger = await registerTenant(store, TENANT_B);
+      const draft = draftMarket(1);
+      await owner.repositories.markets.insert(draft);
+
+      const written = await stranger.repositories.markets.update(beginOpening(draft, plus(1)), { status: "draft", version: 1 });
+
+      expect(written).toBe(false);
+      expect((await owner.repositories.markets.findById(draft.id))?.status).toBe("draft");
+    });
+  });
+});
+
+describe("MemoryStore transactions", () => {
+  it("keeps what a callback wrote when it returns and drops everything when it throws", async () => {
+    const { store, tenant } = await storeWithTenant();
+
+    await tenant.transaction(async (repositories) => {
+      await repositories.markets.insert(draftMarket(1));
+      await repositories.inbox.record(inboxEntry("c", "event-1", 1));
+    });
+    const failing = tenant.transaction(async (repositories) => {
+      await repositories.markets.insert(draftMarket(2));
+      await repositories.inbox.record(inboxEntry("c", "event-2", 2));
+      throw new Error("boom");
+    });
+    await expect(failing).rejects.toThrow("boom");
+
+    const { markets, inbox } = store.snapshot();
+    expect(markets.map((m) => m.id)).toEqual([marketId(1)]);
+    expect(inbox.map((row) => row.eventId)).toEqual(["event-1"]);
   });
 
-  it("runs the shared transaction (inbox, registry) as one unit too", async () => {
+  it("treats a transaction of the shared store (inbox, registry) as one unit as well", async () => {
     const store = new MemoryStore();
 
-    await expect(
-      store.transaction(async (repositories) => {
-        await repositories.tenants.provision(TENANT_A, NOW);
-        await repositories.inbox.record(entry("c", "e", 0));
-        throw new Error("boom");
-      }),
-    ).rejects.toThrow("boom");
+    const failing = store.transaction(async (repositories) => {
+      await repositories.tenants.provision(TENANT_A, START);
+      await repositories.inbox.record(inboxEntry("c", "e", 0));
+      throw new Error("boom");
+    });
 
+    await expect(failing).rejects.toThrow("boom");
     expect(store.snapshot()).toMatchObject({ tenants: [], inbox: [] });
   });
 
-  it("runs transactions one by one, so two that read and then write lose no update", async () => {
-    const store = new MemoryStore();
-    const a = await tenantOf(store);
-    const counted = async (id: number) =>
-      a.transaction(async (repositories) => {
-        const seen = (await repositories.markets.list({ statuses: ["draft"], limit: 10, beforeId: null })).length;
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        await repositories.markets.insert(market(id, { version: seen + 1 }));
+  it("serialises transactions: concurrent read-then-write callbacks do not overwrite one another", async () => {
+    const { store, tenant } = await storeWithTenant();
+    const insertAfterCounting = (n: number) =>
+      tenant.transaction(async (repositories) => {
+        const seen = (await repositories.markets.list(listQuery(["draft"]))).length;
+        await sleep(5);
+        await repositories.markets.insert(draftMarket(n, { version: seen + 1 }));
         return seen;
       });
 
-    const seen = await Promise.all([counted(1), counted(2), counted(3)]);
+    const counts = await Promise.all([insertAfterCounting(1), insertAfterCounting(2), insertAfterCounting(3)]);
 
-    expect(seen).toEqual([0, 1, 2]);
+    expect(counts).toEqual([0, 1, 2]);
     expect(store.snapshot().markets.map((m) => m.version)).toEqual([1, 2, 3]);
   });
 
-  it("makes a call outside a transaction wait for the one in progress, so that its write is not lost", async () => {
-    const store = new MemoryStore();
-    const a = await tenantOf(store);
-    let release: () => void = () => undefined;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const running = a.transaction(async (repositories) => {
-      await repositories.inbox.record(entry("c", "inside", 1));
+  it("holds back a write made outside the transaction until the transaction ends", async () => {
+    const { store, tenant } = await storeWithTenant();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const inside = tenant.transaction(async (repositories) => {
+      await repositories.inbox.record(inboxEntry("c", "inside", 1));
       await gate;
     });
-    let outsideDone = false;
-    const outside = store.repositories.inbox.record(entry("c", "outside", 2)).then(() => (outsideDone = true));
+    let outsideFinished = false;
+    const outside = store.repositories.inbox.record(inboxEntry("c", "outside", 2)).then(() => {
+      outsideFinished = true;
+    });
 
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(outsideDone).toBe(false);
+    await sleep(10);
+    expect(outsideFinished).toBe(false);
     release();
-    await Promise.all([running, outside]);
+    await Promise.all([inside, outside]);
 
     expect(store.snapshot().inbox.map((row) => row.eventId).sort()).toEqual(["inside", "outside"]);
   });
 
-  it("keeps working after a failed transaction", async () => {
+  it("is usable again after a transaction failed", async () => {
     const store = new MemoryStore();
     await expect(store.transaction(() => Promise.reject(new Error("first")))).rejects.toThrow("first");
 
@@ -238,142 +261,141 @@ describe("MemoryStore, transactions", () => {
   });
 });
 
-describe("MemoryStore, inbox", () => {
-  it("records an inbox entry once per consumer and event id, and purges the old ones", async () => {
+describe("MemoryStore inbox", () => {
+  it("takes an entry once per consumer and event id, and purges old ones", async () => {
     const store = new MemoryStore();
+    const { inbox } = store.repositories;
+    const recorded = [
+      await inbox.record(inboxEntry("tenant-created", "e1", 10)),
+      await inbox.record(inboxEntry("tenant-created", "e1", 99)),
+      await inbox.record(inboxEntry("other", "e1", 20)),
+      await inbox.record(inboxEntry("tenant-created", "e2", 30)),
+    ];
+    expect(recorded).toEqual([true, false, true, true]);
 
-    expect(await store.repositories.inbox.record(entry("tenant-created", "e1", 10))).toBe(true);
-    expect(await store.repositories.inbox.record(entry("tenant-created", "e1", 99))).toBe(false);
-    expect(await store.repositories.inbox.record(entry("other", "e1", 20))).toBe(true);
-    expect(await store.repositories.inbox.record(entry("tenant-created", "e2", 30))).toBe(true);
-
-    expect(await store.repositories.inbox.purge(at(25))).toBe(2);
+    expect(await inbox.purge(plus(25))).toBe(2);
     expect(store.snapshot().inbox.map((row) => `${row.consumer}/${row.eventId}`)).toEqual(["tenant-created/e2"]);
   });
 });
 
-const message = (id: string, seconds: number): OutboxMessage => ({
-  id,
-  aggregateId: "m-1",
-  subject: "chance.markets.MarketOpened.t",
-  type: "si.chance.markets.MarketOpened.v1",
-  payload: { id } as CloudEvent<unknown>,
-  createdAt: at(seconds),
-});
+describe("MemoryStore outbox", () => {
+  it("claims unpublished rows oldest first up to the limit and returns copies", async () => {
+    const { outbox } = new MemoryStore().repositories;
+    for (const [id, seconds] of [["late", 30], ["early", 10], ["middle", 20]] as const) await outbox.add(outboxRow(id, seconds));
 
-describe("MemoryStore, outbox", () => {
-  it("hands out unpublished rows oldest first, up to the limit, as copies", async () => {
-    const store = new MemoryStore();
-    const { outbox } = store.repositories;
-    await outbox.add(message("late", 30));
-    await outbox.add(message("early", 10));
-    await outbox.add(message("middle", 20));
+    const claimed = await outbox.claimBatch(2);
 
-    const batch = await outbox.claimBatch(2);
-    expect(batch.map((row) => row.id)).toEqual(["early", "middle"]);
-    expect(batch[0]).toMatchObject({ publishedAt: null, attempts: 0, lastError: null });
-    batch[0]!.attempts = 99;
+    expect(claimed.map((row) => row.id)).toEqual(["early", "middle"]);
+    expect(claimed[0]).toMatchObject({ publishedAt: null, attempts: 0, lastError: null });
+    claimed[0]!.attempts = 99;
     expect((await outbox.claimBatch(1))[0]?.attempts).toBe(0);
   });
 
-  it("leaves a published row out of the next claim and counts failures", async () => {
-    const store = new MemoryStore();
-    const { outbox } = store.repositories;
-    await outbox.add(message("a", 1));
-    await outbox.add(message("b", 2));
-    await outbox.markPublished("a", at(5));
+  it("does not claim a published row again, counts failures, and ignores unknown ids", async () => {
+    const { outbox } = new MemoryStore().repositories;
+    await outbox.add(outboxRow("a", 1));
+    await outbox.add(outboxRow("b", 2));
+
+    await outbox.markPublished("a", plus(5));
     await outbox.markFailed("b", "broker down");
     await outbox.markFailed("b", "broker down again");
-    await outbox.markPublished("unknown", at(5));
+    await outbox.markPublished("unknown", plus(5));
     await outbox.markFailed("unknown", "x");
 
-    const rows = await outbox.claimBatch(10);
-    expect(rows).toEqual([expect.objectContaining({ id: "b", attempts: 2, lastError: "broker down again" })]);
+    expect(await outbox.claimBatch(10)).toEqual([expect.objectContaining({ id: "b", attempts: 2, lastError: "broker down again" })]);
   });
 
-  it("purges published rows older than the cut-off and never an unpublished one", async () => {
+  it("purges published rows past the cut-off and never one that is still unpublished", async () => {
     const store = new MemoryStore();
     const { outbox } = store.repositories;
-    for (const [id, seconds] of [["old", 1], ["new", 2], ["unsent", 3]] as const) await outbox.add(message(id, seconds));
-    await outbox.markPublished("old", at(10));
-    await outbox.markPublished("new", at(100));
+    for (const [id, seconds] of [["old", 1], ["new", 2], ["unsent", 3]] as const) await outbox.add(outboxRow(id, seconds));
+    await outbox.markPublished("old", plus(10));
+    await outbox.markPublished("new", plus(100));
 
-    expect(await outbox.purgePublished(at(50))).toBe(1);
+    expect(await outbox.purgePublished(plus(50))).toBe(1);
     expect(store.snapshot().outbox.map((row) => row.id)).toEqual(["new", "unsent"]);
   });
 
-  it("writes in a transaction together with the market, or not at all", async () => {
-    const store = new MemoryStore();
-    const tenant = await tenantOf(store);
-    await expect(
-      tenant.transaction(async (repositories) => {
-        await repositories.markets.insert(market(1));
-        await repositories.outbox.add(message("lost", 1));
-        throw new Error("rollback");
-      }),
-    ).rejects.toThrow("rollback");
+  it("is written in the same transaction as the market, or not at all", async () => {
+    const { store, tenant } = await storeWithTenant();
+
+    const failing = tenant.transaction(async (repositories) => {
+      await repositories.markets.insert(draftMarket(1));
+      await repositories.outbox.add(outboxRow("lost", 1));
+      throw new Error("rollback");
+    });
+
+    await expect(failing).rejects.toThrow("rollback");
     expect(store.snapshot()).toMatchObject({ markets: [], outbox: [] });
   });
 });
 
-describe("MemoryStore, pending openings", () => {
-  const row = (marketId: string, overrides: Partial<{ now: Date; leaseUntil: Date }> = {}) => ({
+describe("MemoryStore pending openings", () => {
+  const pending = (id: string, overrides: Partial<{ now: Date; leaseUntil: Date }> = {}) => ({
     tenantId: TENANT_A,
-    marketId,
+    marketId: id,
     correlationId: "corr",
     causationId: "req",
-    now: at(0),
-    leaseUntil: at(60),
+    now: plus(0),
+    leaseUntil: plus(60),
     ...overrides,
   });
 
-  it("adds a row due now and leased, once per market, for a registered tenant only", async () => {
+  async function storeWithRegisteredTenant() {
     const store = new MemoryStore();
-    const { pendingOpenings } = store.repositories;
-    await expect(pendingOpenings.add(row("m-1"))).rejects.toThrow(/not registered/);
-    await store.repositories.tenants.provision(TENANT_A, NOW);
-    await pendingOpenings.add(row("m-1"));
-    await expect(pendingOpenings.add(row("m-1"))).rejects.toThrow(/pending opening already/);
+    await store.repositories.tenants.provision(TENANT_A, START);
+    return { store, queue: store.repositories.pendingOpenings };
+  }
+
+  it("adds a row that is due and leased, once per market, and only for a registered tenant", async () => {
+    const store = new MemoryStore();
+    const queue = store.repositories.pendingOpenings;
+    await expect(queue.add(pending("m-1"))).rejects.toThrow(/not registered/);
+
+    await store.repositories.tenants.provision(TENANT_A, START);
+    await queue.add(pending("m-1"));
+    await expect(queue.add(pending("m-1"))).rejects.toThrow(/pending opening already/);
 
     expect(store.snapshot().pendingOpenings).toEqual([
-      { tenantId: TENANT_A, marketId: "m-1", correlationId: "corr", causationId: "req", attempts: 0, nextAttemptAt: at(0), leaseUntil: at(60), lastError: null, createdAt: at(0) },
+      { tenantId: TENANT_A, marketId: "m-1", correlationId: "corr", causationId: "req", attempts: 0, nextAttemptAt: plus(0), leaseUntil: plus(60), lastError: null, createdAt: plus(0) },
     ]);
   });
 
-  it("reschedules a row with one more attempt, its lease cleared and the error kept; an unknown row is ignored", async () => {
-    const store = new MemoryStore();
-    await store.repositories.tenants.provision(TENANT_A, NOW);
-    await store.repositories.pendingOpenings.add(row("m-1"));
-    await store.repositories.pendingOpenings.reschedule(TENANT_A, "m-1", at(30), "timeout");
-    await store.repositories.pendingOpenings.reschedule(TENANT_A, "unknown", at(30), "timeout");
+  it("reschedules a row: one more attempt, the lease released, the error kept; a row that is not there is ignored", async () => {
+    const { store, queue } = await storeWithRegisteredTenant();
+    await queue.add(pending("m-1"));
 
-    expect(store.snapshot().pendingOpenings).toEqual([expect.objectContaining({ attempts: 1, nextAttemptAt: at(30), leaseUntil: null, lastError: "timeout" })]);
+    await queue.reschedule(TENANT_A, "m-1", plus(30), "timeout");
+    await queue.reschedule(TENANT_A, "unknown", plus(30), "timeout");
+
+    expect(store.snapshot().pendingOpenings).toEqual([expect.objectContaining({ attempts: 1, nextAttemptAt: plus(30), leaseUntil: null, lastError: "timeout" })]);
   });
 
-  it("claims due rows that nobody holds, earliest due first, leases them and leaves the rest", async () => {
-    const store = new MemoryStore();
-    await store.repositories.tenants.provision(TENANT_A, NOW);
-    const { pendingOpenings } = store.repositories;
-    await pendingOpenings.add(row("held", { now: at(0), leaseUntil: at(100) }));
-    await pendingOpenings.add(row("later", { now: at(20), leaseUntil: at(20) }));
-    await pendingOpenings.add(row("first", { now: at(5), leaseUntil: at(5) }));
-    await pendingOpenings.add(row("second", { now: at(6), leaseUntil: at(6) }));
+  it("claims what is due and not leased, earliest first, and leases it for the caller", async () => {
+    const { queue } = await storeWithRegisteredTenant();
+    await queue.add(pending("held", { now: plus(0), leaseUntil: plus(100) }));
+    await queue.add(pending("later", { now: plus(20), leaseUntil: plus(20) }));
+    await queue.add(pending("first", { now: plus(5), leaseUntil: plus(5) }));
+    await queue.add(pending("second", { now: plus(6), leaseUntil: plus(6) }));
 
-    const claimed = await pendingOpenings.claim(2, at(160), at(10));
+    const claimed = await queue.claim(2, plus(160), plus(10));
     expect(claimed.map((claim) => claim.marketId)).toEqual(["first", "second"]);
-    expect(claimed.every((claim) => claim.leaseUntil?.getTime() === at(160).getTime())).toBe(true);
-    // Leased now, so a second claim at the same time finds nothing; "later" is not due yet.
-    expect(await pendingOpenings.claim(5, at(160), at(10))).toEqual([]);
-    // After the lease of "held" ends it comes back, and so does "later" once it is due.
-    expect((await pendingOpenings.claim(5, at(300), at(110))).map((claim) => claim.marketId).sort()).toEqual(["held", "later"]);
+    expect(claimed.every((claim) => claim.leaseUntil?.getTime() === plus(160).getTime())).toBe(true);
+
+    // They are leased now; "later" is not due, and "held" is still held.
+    expect(await queue.claim(5, plus(160), plus(10))).toEqual([]);
+    // Once its lease has run out "held" comes back, and "later" with it as soon as it is due.
+    const afterLeases = await queue.claim(5, plus(300), plus(110));
+    expect(afterLeases.map((claim) => claim.marketId).sort()).toEqual(["held", "later"]);
   });
 
-  it("removes a row, and an absent row is no error", async () => {
-    const store = new MemoryStore();
-    await store.repositories.tenants.provision(TENANT_A, NOW);
-    await store.repositories.pendingOpenings.add(row("m-1"));
-    await store.repositories.pendingOpenings.remove(TENANT_A, "m-1");
-    await store.repositories.pendingOpenings.remove(TENANT_A, "m-1");
+  it("removes a row, and removing it again is not an error", async () => {
+    const { store, queue } = await storeWithRegisteredTenant();
+    await queue.add(pending("m-1"));
+
+    await queue.remove(TENANT_A, "m-1");
+    await queue.remove(TENANT_A, "m-1");
+
     expect(store.snapshot().pendingOpenings).toEqual([]);
   });
 });

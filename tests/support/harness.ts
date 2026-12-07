@@ -2,130 +2,94 @@ import type { OutgoingHttpHeaders } from "node:http";
 import { Writable } from "node:stream";
 import type { JWTVerifyGetKey } from "jose";
 import { expect } from "vitest";
-import { FakeFundingClient } from "../../src/adapters/memory/fake-funding-client.js";
-import { MemoryStore } from "../../src/adapters/memory/memory-store.js";
-import { RuntimeSettingsHolder } from "../../src/adapters/runtime-config.js";
-import { DEFAULT_RUNTIME_SETTINGS } from "../../src/config.js";
-import type { FakeFundingMode } from "../../src/config.js";
 import { createLogger } from "../../src/logger.js";
-import { CloseMarket } from "../../src/usecases/close-market.js";
-import { CreateMarket } from "../../src/usecases/create-market.js";
-import { FinishOpening } from "../../src/usecases/finish-opening.js";
-import { GetMarket } from "../../src/usecases/get-market.js";
-import { ListMarkets } from "../../src/usecases/list-markets.js";
-import { OpenMarket } from "../../src/usecases/open-market.js";
-import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
-import { ResolveMarket } from "../../src/usecases/resolve-market.js";
-import { RetryOpening } from "../../src/usecases/retry-opening.js";
-import type { FinishOpeningUseCase, MarketUseCases, ProvisionTenantUseCase, RetryOpeningUseCase } from "../../src/usecases/use-cases.js";
 import { buildApp } from "../../src/web/app.js";
 import { responseErrors } from "./contracts.js";
-import { RecordingLogger, SequentialIds, TENANT_A, TENANT_B, TestClock, closeTimeIn } from "./fakes.js";
+import { createCore, provisionTenants } from "./core.js";
+import type { CoreOptions } from "./core.js";
+import { TENANT_A, closeTimeIn } from "./fakes.js";
 import { AUDIENCE, ISSUER, createTestKeys } from "./tokens.js";
 import type { TokenOptions } from "./tokens.js";
 
-export interface CoreOptions {
-  /** The store registers an unknown tenant on its first use (APP_ENV=local); default false: it answers tenant_not_ready. */
-  autoProvision?: boolean;
-  /** How the fake funding client answers; default "funded". */
-  fundingMode?: FakeFundingMode;
-}
+type TestKeys = Awaited<ReturnType<typeof createTestKeys>>;
 
-/**
- * The use cases over the in-memory adapters. Nothing is provisioned yet: `provisionTenants(core)` registers TENANT_A and
- * TENANT_B through the use case that handles TenantCreated, so that the tests start like a service that has processed
- * two such events. A test of the 503 tenant_not_ready uses a tenant that is not among them.
- */
-export function createCore(options: CoreOptions = {}) {
-  const logger = new RecordingLogger();
-  const store = new MemoryStore({ autoProvision: options.autoProvision ?? false, logger });
-  const clock = new TestClock();
-  const ids = new SequentialIds();
-  const rules = new RuntimeSettingsHolder(DEFAULT_RUNTIME_SETTINGS);
-  const funding = new FakeFundingClient(options.fundingMode ?? "funded");
-  const deps = { store, clock, ids, logger };
-  const provisionTenant: ProvisionTenantUseCase = new ProvisionTenant({ store, clock, logger });
-  const finishOpening: FinishOpeningUseCase = new FinishOpening({ ...deps, funding });
-  const retryOpening: RetryOpeningUseCase = new RetryOpening(finishOpening, logger);
-  const useCases: MarketUseCases & { provisionTenant: ProvisionTenantUseCase } = {
-    createMarket: new CreateMarket(deps, rules),
-    listMarkets: new ListMarkets(store),
-    getMarket: new GetMarket(store),
-    openMarket: new OpenMarket(deps, finishOpening),
-    closeMarket: new CloseMarket(deps),
-    resolveMarket: new ResolveMarket(deps),
-    provisionTenant,
-  };
-  return { store, clock, ids, logger, rules, funding, finishOpening, retryOpening, useCases };
-}
+// Generating an RSA key pair is the slowest part of a harness, and the tests only need tokens that are really signed
+// and really verified: one pair per test file will do.
+let keysOfThisFile: Promise<TestKeys> | undefined;
 
-export type Core = ReturnType<typeof createCore>;
-
-/** Registers the tenants as a TenantCreated event does (default TENANT_A and TENANT_B), one event id each. */
-export async function provisionTenants(core: Core, tenantIds: readonly string[] = [TENANT_A, TENANT_B]): Promise<void> {
-  for (const tenantId of tenantIds) {
-    await core.useCases.provisionTenant.execute({
-      eventId: `00000000-0000-7000-8000-${tenantId.slice(-12)}`,
-      eventType: "si.chance.tenants.TenantCreated.v1",
-      tenantId,
-      correlationId: `provision-${tenantId.slice(-2)}`,
-    });
-  }
-}
-
-// One RSA key pair per test file: generating it is the slowest part of a harness, and the tests only need tokens that
-// are really signed and really verified, not a new key each time.
-let sharedKeys: ReturnType<typeof createTestKeys> | undefined;
-
-/** The whole web application over the core above, with real JWT verification against a local key. */
-export async function createHarness(options: CoreOptions & { provision?: boolean } = {}) {
-  const core = createCore(options);
-  if (options.provision !== false) await provisionTenants(core);
-  const keys = await (sharedKeys ??= createTestKeys());
-  const logLines: string[] = [];
-  // The key resolver can be made to fail like a JWKS download that does not work (see failKeys).
-  let keyFailure: unknown = null;
+/** The test key resolver, which can be told to fail the way a JWKS download that does not work would. */
+function breakableKeyResolver(keys: TestKeys) {
+  let failure: unknown = null;
   const getKey: JWTVerifyGetKey = async (header, token) => {
-    if (keyFailure !== null) throw keyFailure as Error;
+    if (failure !== null) throw failure as Error;
     return await keys.getKey(header, token);
   };
-  let draining = false;
+  const setFailure = (error: unknown): void => {
+    failure = error;
+  };
+  return { getKey, setFailure };
+}
+
+/** A log destination that keeps what the application writes, one chunk per entry. */
+function collectingSink() {
+  const lines: string[] = [];
   const sink = new Writable({
-    write(chunk: Buffer, _encoding, callback) {
-      logLines.push(chunk.toString("utf8"));
-      callback();
+    write(chunk: Buffer, _encoding, done) {
+      lines.push(chunk.toString("utf8"));
+      done();
     },
   });
+  return { sink, lines };
+}
+
+/** The whole web application over the in-memory core, with real JWT verification against a local key. */
+export async function createHarness(options: CoreOptions & { provision?: boolean } = {}) {
+  const { provision = true, ...coreOptions } = options;
+  const core = createCore(coreOptions);
+  if (provision) await provisionTenants(core);
+
+  const keys = await (keysOfThisFile ??= createTestKeys());
+  const resolver = breakableKeyResolver(keys);
+  const log = collectingSink();
+  let draining = false;
+
   const app = buildApp({
-    logger: createLogger("info", sink),
+    logger: createLogger("info", log.sink),
     useCases: core.useCases,
-    auth: { issuer: ISSUER, audience: AUDIENCE, getKey, rolesClaim: "realm_access.roles", tenantClaim: "organization" },
+    auth: { issuer: ISSUER, audience: AUDIENCE, getKey: resolver.getKey, rolesClaim: "realm_access.roles", tenantClaim: "organization" },
     health: { ping: () => core.store.ping(), isDraining: () => draining },
   });
   await app.ready();
 
-  const sign = (token?: TokenOptions): Promise<string> => keys.sign(token);
-  /** Authorization header for a token with the given claims. */
-  async function bearer(token?: TokenOptions) {
-    return { authorization: `Bearer ${await sign(token)}` };
-  }
-  /** From now on the key resolver rejects with this error; null makes it work again. */
-  const failKeys = (error: unknown): void => {
-    keyFailure = error;
+  const sign = (claims?: TokenOptions) => keys.sign(claims);
+  return {
+    app,
+    core,
+    keys,
+    sign,
+    /** The Authorization header for a token with the given claims. */
+    bearer: async (claims?: TokenOptions) => ({ authorization: `Bearer ${await sign(claims)}` }),
+    logLines: log.lines,
+    /** From now on the key resolver rejects with this error; null makes it work again. */
+    failKeys: resolver.setFailure,
+    /** Pretends the process got SIGTERM and is in the drain delay (or runs again). */
+    setDraining: (value: boolean): void => {
+      draining = value;
+    },
   };
-  /** Pretends the process got SIGTERM and is in the drain delay (or is running again). */
-  const setDraining = (value: boolean): void => {
-    draining = value;
-  };
-
-  return { app, core, sign, bearer, keys, logLines, failKeys, setDraining };
 }
 
 export type Harness = Awaited<ReturnType<typeof createHarness>>;
 
-/** Claims of the three kinds of caller; `organization` is the tenant alias as Keycloak sends it. */
-export const asAdmin = (sub = "admin-1", tenant: string = TENANT_A): TokenOptions => ({ sub, roles: ["tenant-admin"], organization: [tenant] });
-export const asTrader = (sub = "trader-1", tenant: string = TENANT_A): TokenOptions => ({ sub, roles: ["trader"], organization: [tenant] });
+/** Claims of a caller who holds `role` in the tenant whose alias is the organization claim, as Keycloak sends it. */
+const inTenant = (role: string, defaultSub: string) => (sub: string = defaultSub, tenant: string = TENANT_A): TokenOptions => ({
+  sub,
+  roles: [role],
+  organization: [tenant],
+});
+
+export const asAdmin = inTenant("tenant-admin", "admin-1");
+export const asTrader = inTenant("trader", "trader-1");
 export const asPlatformAdmin = (sub = "platform-1"): TokenOptions => ({ sub, roles: ["platform-admin"] });
 
 export interface CallOptions {
@@ -142,52 +106,62 @@ export interface Answer {
 }
 
 /** One request through the application, as a client would send it. */
-export async function call(h: Harness, method: "GET" | "POST", url: string, options: CallOptions = {}): Promise<Answer> {
-  const auth = options.token === null ? {} : await h.bearer(options.token ?? asAdmin());
+export async function call(h: Harness, method: "GET" | "POST", url: string, { token = asAdmin(), body, headers }: CallOptions = {}): Promise<Answer> {
+  const authorization = token === null ? {} : await h.bearer(token);
   const response = await h.app.inject({
     method,
     url,
-    headers: { ...auth, ...options.headers },
-    ...(options.body === undefined ? {} : { payload: options.body as object }),
+    headers: { ...authorization, ...headers },
+    ...(body === undefined ? {} : { payload: body as object }),
   });
-  return { status: response.statusCode, headers: response.headers, body: response.body ? (JSON.parse(response.body) as Record<string, any>) : null };
+  return {
+    status: response.statusCode,
+    headers: response.headers,
+    body: response.body === "" ? null : (JSON.parse(response.body) as Record<string, any>),
+  };
 }
 
-/** Asserts that a real answer has the shape written in contracts/openapi.yaml (`path` as written there, for example "/v1/markets/{id}"). */
+/** Asserts that an answer has the shape written in contracts/openapi.yaml (`path` as written there, for example "/v1/markets/{id}"). */
 export function expectContract(path: string, method: string, answer: Answer): void {
-  expect(responseErrors(path, method, answer.status, answer.body), `${method} ${path} -> ${answer.status}`).toEqual([]);
+  const errors = responseErrors(path, method, answer.status, answer.body);
+  expect(errors, `${method} ${path} -> ${answer.status}`).toEqual([]);
 }
+
+const BASE_MARKET = {
+  question: "Will the new bridge open before 2027?",
+  description: "Counts the first day the bridge is open to traffic.",
+  startingPrice: 0.4,
+  fundingAmount: 500,
+};
 
 /** A valid create request; override one field to test one rule. */
 export const validMarket = (h: Harness, overrides: Record<string, unknown> = {}) => ({
-  question: "Will the new bridge open before 2027?",
-  description: "Counts the first day the bridge is open to traffic.",
+  ...BASE_MARKET,
   closeTime: closeTimeIn(h.core.clock, 24),
-  startingPrice: 0.4,
-  fundingAmount: 500,
   ...overrides,
 });
+
+/** The body of an answer that must have `status`; the failure message shows what came back instead. */
+function bodyOfAnswer(answer: Answer, status: number): Record<string, any> {
+  expect(answer.status, JSON.stringify(answer.body)).toBe(status);
+  return answer.body ?? {};
+}
+
+const transition = async (h: Harness, token: TokenOptions, market: Record<string, any>, action: "open" | "close") =>
+  bodyOfAnswer(await call(h, "POST", `/v1/markets/${market["id"]}/${action}`, { token }), 200);
 
 /** Creates a draft market through the API; the clock moves a millisecond first, so that ids and times grow. */
 export async function draftMarket(h: Harness, token: TokenOptions = asAdmin(), overrides: Record<string, unknown> = {}): Promise<Record<string, any>> {
   h.core.clock.tick();
-  const answer = await call(h, "POST", "/v1/markets", { token, body: validMarket(h, overrides) });
-  expect(answer.status, JSON.stringify(answer.body)).toBe(201);
-  return answer.body ?? {};
+  return bodyOfAnswer(await call(h, "POST", "/v1/markets", { token, body: validMarket(h, overrides) }), 201);
 }
 
 /** A market that was created and funded through the API, so it is open. */
 export async function openedMarket(h: Harness, token: TokenOptions = asAdmin(), overrides: Record<string, unknown> = {}): Promise<Record<string, any>> {
-  const draft = await draftMarket(h, token, overrides);
-  const answer = await call(h, "POST", `/v1/markets/${draft["id"]}/open`, { token });
-  expect(answer.status, JSON.stringify(answer.body)).toBe(200);
-  return answer.body ?? {};
+  return transition(h, token, await draftMarket(h, token, overrides), "open");
 }
 
 /** A market that is closed. */
 export async function closedMarket(h: Harness, token: TokenOptions = asAdmin()): Promise<Record<string, any>> {
-  const open = await openedMarket(h, token);
-  const answer = await call(h, "POST", `/v1/markets/${open["id"]}/close`, { token });
-  expect(answer.status, JSON.stringify(answer.body)).toBe(200);
-  return answer.body ?? {};
+  return transition(h, token, await openedMarket(h, token), "close");
 }

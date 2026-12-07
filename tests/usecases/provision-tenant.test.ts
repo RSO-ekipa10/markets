@@ -1,61 +1,93 @@
 import { describe, expect, it } from "vitest";
 import { MemoryStore } from "../../src/adapters/memory/memory-store.js";
+import type { TenantCreatedNotice } from "../../src/domain/tenant.js";
 import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
 import type { SharedRepositories, Store } from "../../src/usecases/ports.js";
 import { TENANT_CREATED_CONSUMER } from "../../src/usecases/support.js";
 import { RecordingLogger, TENANT_A, TENANT_B, TestClock } from "../support/fakes.js";
 import { createCore, tenantAdmin } from "./core.js";
 
-const notice = (eventId: string, tenantId = TENANT_A) => ({
-  eventId,
-  eventType: "si.chance.tenants.TenantCreated.v1",
-  tenantId,
-  correlationId: "corr-1" as string | null,
-});
+const TYPE = "si.chance.tenants.TenantCreated.v1";
 
-function setup(store: Store = new MemoryStore()) {
+function tenantCreated(eventId: string, tenantId = TENANT_A): TenantCreatedNotice {
+  return { eventId, eventType: TYPE, tenantId, correlationId: "corr-1" };
+}
+
+/** A handler on `memory`, or on a store wrapped around it. */
+function handlerOn(memory: MemoryStore, store: Store = memory) {
   const clock = new TestClock();
   const logger = new RecordingLogger();
-  return { clock, logger, store, provision: new ProvisionTenant({ store, clock, logger }) };
+  return { clock, logger, handle: new ProvisionTenant({ store, clock, logger }) };
+}
+
+/** Wraps the store so that `tenants.provision` of its transactions fails while `broken.on` is set. */
+function withFlakyProvisioning(memory: MemoryStore, broken: { on: boolean }): Store {
+  return {
+    repositories: memory.repositories,
+    forTenant: (tenantId) => memory.forTenant(tenantId),
+    ping: () => memory.ping(),
+    transaction: (work) =>
+      memory.transaction((repositories: SharedRepositories) => {
+        const provision: SharedRepositories["tenants"]["provision"] = (tenantId, now) =>
+          broken.on ? Promise.reject(new Error("migration failed")) : repositories.tenants.provision(tenantId, now);
+        return work({ ...repositories, tenants: { ...repositories.tenants, provision } });
+      }),
+  };
 }
 
 describe("ProvisionTenant", () => {
   it("registers the tenant and records the event in the inbox in one commit", async () => {
     const memory = new MemoryStore();
-    const { provision, clock, logger } = setup(memory);
+    const { handle, clock, logger } = handlerOn(memory);
     expect(await memory.forTenant(TENANT_A)).toBeNull();
 
-    const result = await provision.execute(notice("event-1"));
+    await expect(handle.execute(tenantCreated("event-1"))).resolves.toBe("provisioned");
 
-    expect(result).toBe("provisioned");
-    const state = memory.snapshot();
-    expect(state.tenants).toEqual([TENANT_A]);
-    expect(state.inbox).toEqual([{ consumer: TENANT_CREATED_CONSUMER, eventId: "event-1", eventType: "si.chance.tenants.TenantCreated.v1", processedAt: clock.now() }]);
+    expect(memory.snapshot().tenants).toEqual([TENANT_A]);
+    expect(memory.snapshot().inbox).toEqual([{ consumer: TENANT_CREATED_CONSUMER, eventId: "event-1", eventType: TYPE, processedAt: clock.now() }]);
     expect(await memory.forTenant(TENANT_A)).not.toBeNull();
     expect(logger.lines).toEqual([expect.objectContaining({ level: "info", fields: { tenantId: TENANT_A, eventId: "event-1", correlationId: "corr-1" } })]);
   });
 
-  it("changes nothing for a redelivered event (duplicate), and is idempotent for another event of the same tenant", async () => {
-    const memory = new MemoryStore();
-    const { provision } = setup(memory);
-    await provision.execute(notice("event-1"));
-    const before = memory.snapshot();
+  describe("repeated events", () => {
+    it("changes nothing when the same event is delivered again", async () => {
+      const memory = new MemoryStore();
+      const { handle } = handlerOn(memory);
+      await handle.execute(tenantCreated("event-1"));
+      const afterFirst = memory.snapshot();
 
-    expect(await provision.execute(notice("event-1"))).toBe("duplicate");
-    expect(memory.snapshot()).toEqual(before);
+      await expect(handle.execute(tenantCreated("event-1"))).resolves.toBe("duplicate");
 
-    expect(await provision.execute(notice("event-2"))).toBe("provisioned");
-    const state = memory.snapshot();
-    expect(state.tenants).toEqual([TENANT_A]);
-    expect(state.inbox.map((entry) => entry.eventId)).toEqual(["event-1", "event-2"]);
+      expect(memory.snapshot()).toEqual(afterFirst);
+    });
+
+    it("provisions the tenant only once when a second event names it again", async () => {
+      const memory = new MemoryStore();
+      const { handle } = handlerOn(memory);
+      await handle.execute(tenantCreated("event-1"));
+
+      await expect(handle.execute(tenantCreated("event-2"))).resolves.toBe("provisioned");
+
+      expect(memory.snapshot().tenants).toEqual([TENANT_A]);
+      expect(memory.snapshot().inbox.map((entry) => entry.eventId)).toEqual(["event-1", "event-2"]);
+    });
+
+    it("logs the duplicate as such", async () => {
+      const { handle, logger } = handlerOn(new MemoryStore());
+      await handle.execute(tenantCreated("event-1"));
+
+      await handle.execute(tenantCreated("event-1"));
+
+      expect(logger.messages("info")).toEqual(["Tenant provisioned", "TenantCreated was processed before; nothing changed"]);
+    });
   });
 
   it("provisions two tenants independently", async () => {
     const memory = new MemoryStore();
-    const { provision } = setup(memory);
+    const { handle } = handlerOn(memory);
 
-    await provision.execute(notice("event-a", TENANT_A));
-    await provision.execute(notice("event-b", TENANT_B));
+    await handle.execute(tenantCreated("event-a", TENANT_A));
+    await handle.execute(tenantCreated("event-b", TENANT_B));
 
     expect(memory.snapshot().tenants).toEqual([TENANT_A, TENANT_B]);
   });
@@ -64,45 +96,21 @@ describe("ProvisionTenant", () => {
     const core = await createCore({ provision: false });
     await expect(core.useCases.listMarkets.execute({ actor: tenantAdmin() })).rejects.toMatchObject({ code: "tenant_not_ready" });
 
-    await core.useCases.provisionTenant.execute(notice("event-1"));
+    await core.useCases.provisionTenant.execute(tenantCreated("event-1"));
 
     await expect(core.useCases.listMarkets.execute({ actor: tenantAdmin() })).resolves.toEqual({ items: [], nextCursor: null });
   });
 
-  it("rolls back the inbox entry when the provisioning fails, so the redelivery provisions the tenant", async () => {
+  it("rolls the inbox entry back when provisioning fails, so the redelivery provisions the tenant", async () => {
     const memory = new MemoryStore();
-    let failing = true;
-    const store: Store = {
-      repositories: memory.repositories,
-      forTenant: (tenantId) => memory.forTenant(tenantId),
-      ping: () => memory.ping(),
-      transaction: (work) =>
-        memory.transaction((repositories: SharedRepositories) =>
-          work({
-            ...repositories,
-            tenants: {
-              ...repositories.tenants,
-              provision: (tenantId, now) => (failing ? Promise.reject(new Error("migration failed")) : repositories.tenants.provision(tenantId, now)),
-            },
-          }),
-        ),
-    };
-    const { provision } = setup(store);
+    const broken = { on: true };
+    const { handle } = handlerOn(memory, withFlakyProvisioning(memory, broken));
 
-    await expect(provision.execute(notice("event-1"))).rejects.toThrow("migration failed");
+    await expect(handle.execute(tenantCreated("event-1"))).rejects.toThrow("migration failed");
     expect(memory.snapshot()).toMatchObject({ tenants: [], inbox: [] });
 
-    failing = false;
-    await expect(provision.execute(notice("event-1"))).resolves.toBe("provisioned");
+    broken.on = false;
+    await expect(handle.execute(tenantCreated("event-1"))).resolves.toBe("provisioned");
     expect(memory.snapshot().tenants).toEqual([TENANT_A]);
-  });
-
-  it("logs a duplicate as such", async () => {
-    const { provision, logger } = setup();
-    await provision.execute(notice("event-1"));
-
-    await provision.execute(notice("event-1"));
-
-    expect(logger.messages("info")).toEqual(["Tenant provisioned", "TenantCreated was processed before; nothing changed"]);
   });
 });

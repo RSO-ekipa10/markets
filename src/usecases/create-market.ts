@@ -1,13 +1,13 @@
 import { newMarket } from "../domain/market.js";
 import type { Market } from "../domain/market.js";
-import { TenantNotReady, guardDomain } from "./errors.js";
+import { guardDomain } from "./errors.js";
 import type { MarketRulesSource, UseCaseDeps } from "./ports.js";
-import { requireTenantAdmin } from "./support.js";
+import { requireTenantAdmin, requireTenantStore } from "./support.js";
 import type { CreateMarketInput, CreateMarketUseCase } from "./use-cases.js";
 
 /**
- * Stores a draft market. A draft is the tenant admins' private work. The limits come from the rules source, so a
- * changed limit applies to the next request.
+ * Stores a draft, which only the tenant's admins can see. The limits are read from the rules source on every call, so
+ * a changed limit holds for the next request without a restart.
  */
 export class CreateMarket implements CreateMarketUseCase {
   constructor(
@@ -15,32 +15,18 @@ export class CreateMarket implements CreateMarketUseCase {
     private readonly rules: MarketRulesSource,
   ) {}
 
-  async execute(input: CreateMarketInput): Promise<Market> {
+  async execute({ actor, ...terms }: CreateMarketInput): Promise<Market> {
     const { store, clock, ids, logger } = this.deps;
-    const { actor } = input;
-    // The role first, then the tenant, then the input: a caller learns nothing from the order of the refusals.
+    // Role, then tenant, then the input: the order of the refusals tells a caller nothing about the other two.
     requireTenantAdmin(actor.role);
-    const tenant = await store.forTenant(actor.tenantId);
-    if (!tenant) throw new TenantNotReady();
+    const tenantStore = await requireTenantStore(store, actor.tenantId);
 
-    const market = guardDomain(() =>
-      newMarket(
-        {
-          id: ids.newId(),
-          tenantId: actor.tenantId,
-          question: input.question,
-          description: input.description,
-          closeTime: input.closeTime,
-          startingPrice: input.startingPrice,
-          fundingAmount: input.fundingAmount,
-          createdBy: actor.userId,
-          now: clock.now(),
-        },
-        this.rules.current(),
-      ),
+    const draft = guardDomain(() =>
+      newMarket({ ...terms, id: ids.newId(), tenantId: actor.tenantId, createdBy: actor.userId, now: clock.now() }, this.rules.current()),
     );
-    await tenant.transaction((repositories) => repositories.markets.insert(market));
-    logger.info({ tenantId: market.tenantId, marketId: market.id, correlationId: actor.correlationId }, "Market created as a draft");
-    return market;
+    await tenantStore.transaction(({ markets }) => markets.insert(draft));
+
+    logger.info({ tenantId: draft.tenantId, marketId: draft.id, correlationId: actor.correlationId }, "Market created as a draft");
+    return draft;
   }
 }

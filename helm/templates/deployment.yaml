@@ -1,72 +1,63 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "markets.fullname" . }}
   labels:
     {{- include "markets.labels" . | nindent 4 }}
+  name: {{ include "markets.name" . }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "markets.selectorLabels" . | nindent 6 }}
+      {{- include "markets.matchLabels" . | nindent 6 }}
   template:
     metadata:
-      labels:
-        {{- include "markets.selectorLabels" . | nindent 8 }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      labels:
+        {{- include "markets.matchLabels" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
       securityContext:
+        runAsGroup: 1000
         runAsNonRoot: true
         runAsUser: 1000
-        runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
-      terminationGracePeriodSeconds: 30
-      containers:
-        - name: markets
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}{{ with .Values.image.digest }}@{{ . }}{{ end }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          ports:
-            - name: http
-              containerPort: {{ .Values.service.port }}
-              protocol: TCP
-          envFrom:
-            - configMapRef:
-                name: {{ include "markets.fullname" . }}
-            - secretRef:
-                name: {{ .Values.existingSecret }}
-                optional: true
-          startupProbe:
-            httpGet:
-              path: {{ .Values.probes.startup.path }}
-              port: http
-            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
-            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
-          readinessProbe:
-            httpGet:
-              path: {{ .Values.probes.readiness.path }}
-              port: http
-            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
-            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
-          livenessProbe:
-            httpGet:
-              path: {{ .Values.probes.liveness.path }}
-              port: http
-            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
-            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
-          resources:
-            {{- toYaml .Values.resources | nindent 12 }}
-          securityContext:
-            {{- include "markets.containerSecurityContext" . | nindent 12 }}
-          volumeMounts:
-            - name: tmp
-              mountPath: /tmp
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi
+      containers:
+        - name: markets
+          image: {{ include "markets.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - containerPort: {{ .Values.service.port }}
+              name: http
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "markets.name" . }}
+            - secretRef:
+                name: {{ .Values.existingSecret }}
+                optional: true
+          {{- range $kind := list "startup" "readiness" "liveness" }}
+          {{- $probe := index $.Values.probes $kind }}
+          {{ $kind }}Probe:
+            httpGet:
+              path: {{ $probe.path }}
+              port: http
+            periodSeconds: {{ $probe.periodSeconds }}
+            failureThreshold: {{ $probe.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- include "markets.lockedDown" . | nindent 12 }}
+          volumeMounts:
+            - mountPath: /tmp
+              name: tmp

@@ -1,12 +1,13 @@
+{{- /* PORT and TRADING_URL come from service and trading; the schema keeps them out of env. */ -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "markets.fullname" . }}
+  name: {{ include "markets.name" . }}
   labels:
     {{- include "markets.labels" . | nindent 4 }}
 data:
-  PORT: {{ .Values.service.port | quote }}
-  TRADING_URL: {{ include "markets.tradingUrl" . | quote }}
-  {{- range $key, $value := .Values.env }}
-  {{ $key }}: {{ $value | quote }}
+  PORT: {{ quote .Values.service.port }}
+  TRADING_URL: {{ include "markets.tradingEndpoint" . | quote }}
+  {{- range $name, $setting := .Values.env }}
+  {{ $name }}: {{ quote $setting }}
   {{- end }}

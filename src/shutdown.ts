@@ -8,10 +8,16 @@ export interface ShutdownSteps {
   readonly drain: () => void;
   /** Stops accepting connections and finishes the requests already in flight. */
   readonly closeServer: () => Promise<void>;
+  /** Stops reading TenantCreated events: the message in hand is finished, then the broker connection closes. */
+  readonly stopConsumer: () => Promise<void>;
   /** Stops the opening-retry worker: it finishes the row in progress, and the others come back when their lease ends. */
   readonly stopOpeningRetry: () => Promise<void>;
   /** Stops the outbox relay: it finishes the batch it is publishing. */
   readonly stopRelay: () => Promise<void>;
+  /** Sends what the broker connections still hold and closes them. */
+  readonly closeEvents: () => Promise<void>;
+  /** Closes the database connections. Last, because everything before it may still use them. */
+  readonly closeDatabase: () => Promise<void>;
 }
 
 export interface ShutdownOptions {
@@ -36,9 +42,11 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(
 
 /**
  * Handles the first SIGTERM or SIGINT; later ones are ignored. Readiness flips to 503 and the process keeps serving for
- * delayMs so the load balancer can stop sending traffic. Then it runs, in this order, the server close, the retry worker
- * stop and the relay stop: a request in flight may still write what those two read. A failing step, or one that
- * hangs past the timeout, exits with 1 and the steps after it do not run.
+ * delayMs so the load balancer can stop sending traffic. Then it runs, in this order, the server close, the consumer
+ * stop, the retry worker stop, the relay stop, the close of the broker connections and the database close. A request
+ * in flight may still write what the workers read, the consumer writes to the database while it handles a message, and
+ * the relay and the retry worker use the database until they have stopped. A failing step, or one that hangs past the
+ * timeout, exits with 1 and the steps after it do not run.
  */
 export function createShutdown(steps: ShutdownSteps, settings: ShutdownOptions): (signal: string) => Promise<void> {
   const { logger, delayMs, exit } = settings;
@@ -64,8 +72,11 @@ export function createShutdown(steps: ShutdownSteps, settings: ShutdownOptions):
     try {
       if (delayMs > 0) await wait(delayMs);
       await steps.closeServer();
+      await steps.stopConsumer();
       await steps.stopOpeningRetry();
       await steps.stopRelay();
+      await steps.closeEvents();
+      await steps.closeDatabase();
     } catch (error) {
       logger.error({ err: error }, "Shutdown failed");
       return end(1);

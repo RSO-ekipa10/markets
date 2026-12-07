@@ -1,14 +1,20 @@
 import { createRemoteJWKSet } from "jose";
+import type pg from "pg";
 import { FakeFundingClient } from "./adapters/memory/fake-funding-client.js";
 import { MemoryEventPublisher } from "./adapters/memory/memory-publisher.js";
 import { MemoryStore } from "./adapters/memory/memory-store.js";
+import { NatsEventPublisher } from "./adapters/nats/nats-event-publisher.js";
+import { TenantCreatedConsumer } from "./adapters/nats/tenant-created-consumer.js";
 import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
 import { OutboxRelay } from "./adapters/outbox/relay.js";
+import { runMigrations } from "./adapters/postgres/migrate.js";
+import { PostgresStore, createPool } from "./adapters/postgres/postgres-store.js";
 import { RuntimeSettingsHolder } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
 import { randomIds, systemClock } from "./adapters/system.js";
 import { ClientCredentialsTokenProvider } from "./adapters/trading/token-provider.js";
 import { TradingFundingClient } from "./adapters/trading/trading-funding-client.js";
+import type { Config } from "./config.js";
 import { ConfigError, keycloakTokenUrl, loadConfig, runtimeSettingsOf, worstFundingCallMs } from "./config.js";
 import { createLogger } from "./logger.js";
 import { createShutdown, registerShutdownSignals } from "./shutdown.js";
@@ -18,52 +24,113 @@ import { FinishOpening } from "./usecases/finish-opening.js";
 import { GetMarket } from "./usecases/get-market.js";
 import { ListMarkets } from "./usecases/list-markets.js";
 import { OpenMarket } from "./usecases/open-market.js";
-import type { FundingClient } from "./usecases/ports.js";
+import { ProvisionTenant } from "./usecases/provision-tenant.js";
+import type { EventPublisher, FundingClient, Logger, Store } from "./usecases/ports.js";
 import { ResolveMarket } from "./usecases/resolve-market.js";
 import { RetryOpening } from "./usecases/retry-opening.js";
 import { buildApp } from "./web/app.js";
 
-async function main(): Promise<void> {
-  let config;
+const MIGRATION_ATTEMPTS = 20;
+const MIGRATION_PAUSE_MS = 3000;
+
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+function readConfig(): Config {
   try {
-    config = loadConfig();
+    return loadConfig();
   } catch (error) {
-    if (error instanceof ConfigError) {
-      console.error(error.message);
-      process.exit(1);
+    if (!(error instanceof ConfigError)) throw error;
+    console.error(error.message);
+    return process.exit(1);
+  }
+}
+
+/** The database may still be starting next to this process, so a failed migration is repeated for a while. */
+async function migrateWhenReachable(pool: pg.Pool, logger: Logger): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await runMigrations(pool, logger);
+      return;
+    } catch (error) {
+      if (attempt >= MIGRATION_ATTEMPTS) throw error;
+      logger.warn({ attempt, err: error }, "The database is not ready for migrations; trying again");
+      await pause(MIGRATION_PAUSE_MS);
     }
+  }
+}
+
+interface StoreHandle {
+  store: Store;
+  pool: pg.Pool | null;
+}
+
+/** PostgreSQL, or, without a DATABASE_URL (a local run), memory. */
+async function openStore(config: Config, logger: Logger): Promise<StoreHandle> {
+  if (config.databaseUrl === null) {
+    logger.warn({}, "DATABASE_URL is not set: keeping all data in memory");
+    // No TenantCreated event reaches a service without a database, so a tenant is registered on its first request.
+    return { store: new MemoryStore({ autoProvision: true, logger }), pool: null };
+  }
+  const pool = createPool(config.databaseUrl, config.databasePoolMax, logger);
+  try {
+    await migrateWhenReachable(pool, logger);
+  } catch (error) {
+    await pool.end().catch(() => undefined);
     throw error;
   }
+  return { store: new PostgresStore(pool, logger), pool };
+}
 
+interface PublisherHandle {
+  publisher: EventPublisher;
+  close: () => Promise<void>;
+}
+
+/** NATS for the outbox relay, or, without a NATS_URL (a local run), a publisher that only logs. */
+function openPublisher(config: Config, logger: Logger, maxAgeMs: number): PublisherHandle {
+  if (config.natsUrl === null) {
+    logger.warn({}, "NATS_URL is not set: events are only logged");
+    return { publisher: new MemoryEventPublisher(logger), close: () => Promise.resolve() };
+  }
+  const nats = new NatsEventPublisher({ url: config.natsUrl, logger, maxAgeMs });
+  // The service starts without the broker; events wait in the outbox until it answers.
+  nats.ready().catch((error: unknown) => logger.warn({ err: error }, "NATS is not reachable yet; events wait in the outbox"));
+  return { publisher: nats, close: () => nats.close() };
+}
+
+function createFunding(config: Config, logger: Logger): FundingClient {
+  const { trading, keycloak } = config;
+  if (trading === null || keycloak === null) {
+    logger.warn({ mode: config.fakeFundingMode }, "Using a fake funding client");
+    return new FakeFundingClient(config.fakeFundingMode);
+  }
+  const tokens = new ClientCredentialsTokenProvider({
+    tokenUrl: keycloakTokenUrl(keycloak),
+    clientId: keycloak.clientId,
+    clientSecret: keycloak.clientSecret,
+  });
+  logger.info({ trading: trading.baseUrl }, "Funding openings through trading");
+  return new TradingFundingClient({ baseUrl: trading.baseUrl, tokens, policy: config.funding, logger });
+}
+
+async function main(): Promise<void> {
+  const config = readConfig();
+  const { auth } = config;
   const logger = createLogger(config.logLevel);
   logger.info({ appEnv: config.appEnv }, "Starting markets");
 
-  const rules = new RuntimeSettingsHolder(runtimeSettingsOf(config));
-  logger.warn({}, "Keeping all data in memory");
-  // A tenant is registered on its first request.
-  const store = new MemoryStore({ autoProvision: true, logger });
+  const { store, pool } = await openStore(config, logger);
   const deps = { store, clock: systemClock, ids: randomIds, logger };
+  const rules = new RuntimeSettingsHolder(runtimeSettingsOf(config));
 
-  // One max age for the relay's purge and for everything else that keeps events, so that they agree.
-  const streamMaxAge = streamMaxAgeMs(config.streamMaxAgeDays);
-  logger.warn({}, "Publishing events in memory: they are only logged");
-  const publisher = new MemoryEventPublisher(logger);
-  let funding: FundingClient;
-  if (config.trading && config.keycloak) {
-    const { keycloak } = config;
-    const tokens = new ClientCredentialsTokenProvider({ tokenUrl: keycloakTokenUrl(keycloak), clientId: keycloak.clientId, clientSecret: keycloak.clientSecret });
-    funding = new TradingFundingClient({ baseUrl: config.trading.baseUrl, tokens, policy: config.funding, logger });
-    logger.info({ trading: config.trading.baseUrl }, "Funding openings through trading");
-  } else {
-    logger.warn({ mode: config.fakeFundingMode }, "Using a fake funding client");
-    funding = new FakeFundingClient(config.fakeFundingMode);
-  }
+  // The relay's purge and everything else that keeps events share this one number.
+  const maxEventAgeMs = streamMaxAgeMs(config.streamMaxAgeDays);
+  const { publisher, close: closeEvents } = openPublisher(config, logger, maxEventAgeMs);
 
-  // A request and the retry worker settle an opening through the same FinishOpening (DM-19).
-  const finishOpening = new FinishOpening({ ...deps, funding });
-  const retryOpening = new RetryOpening(finishOpening, logger);
+  // A request and the retry worker settle an opening with the same FinishOpening (DM-19).
+  const finishOpening = new FinishOpening({ ...deps, funding: createFunding(config, logger) });
 
-  let shuttingDown = false;
+  let draining = false;
   const app = buildApp({
     logger,
     useCases: {
@@ -75,39 +142,55 @@ async function main(): Promise<void> {
       resolveMarket: new ResolveMarket(deps),
     },
     auth: {
-      issuer: config.auth.issuer,
-      audience: config.auth.audience,
-      getKey: createRemoteJWKSet(new URL(config.auth.jwksUrl), { timeoutDuration: 3000 }),
-      rolesClaim: config.auth.rolesClaim,
-      tenantClaim: config.auth.tenantClaim,
+      getKey: createRemoteJWKSet(new URL(auth.jwksUrl), { timeoutDuration: 3000 }),
+      issuer: auth.issuer,
+      audience: auth.audience,
+      rolesClaim: auth.rolesClaim,
+      tenantClaim: auth.tenantClaim,
     },
-    health: { ping: () => store.ping(), isDraining: () => shuttingDown },
+    health: { ping: () => store.ping(), isDraining: () => draining },
   });
 
-  // The relay publishes the outbox; the worker settles openings whose funding call had no answer.
-  const relay = new OutboxRelay({ store, publisher, clock: systemClock, logger, pollMs: config.outboxPollMs, streamMaxAgeMs: streamMaxAge });
+  // Background work: publishing the outbox, and settling openings whose funding call went unanswered.
+  const relay = new OutboxRelay({
+    store,
+    publisher,
+    clock: systemClock,
+    logger,
+    pollMs: config.outboxPollMs,
+    streamMaxAgeMs: maxEventAgeMs,
+  });
   const openingRetry = new OpeningRetryWorker({
     store,
-    retry: retryOpening,
+    retry: new RetryOpening(finishOpening, logger),
     clock: systemClock,
     logger,
     intervalMs: config.openingRetryIntervalMs,
     worstCallMs: worstFundingCallMs(config.funding),
   });
+  // Tenants come in as TenantCreated events; without a broker they are registered on their first request instead.
+  const tenantCreated =
+    config.natsUrl === null ? null : new TenantCreatedConsumer({ url: config.natsUrl, provision: new ProvisionTenant(deps), logger });
 
   await app.listen({ port: config.port, host: "0.0.0.0" });
-  relay.start();
-  openingRetry.start();
+  for (const worker of [relay, openingRetry, tenantCreated]) worker?.start();
   logger.info({ port: config.port }, "Listening");
 
   const shutdown = createShutdown(
     {
       drain: () => {
-        shuttingDown = true;
+        draining = true;
       },
       closeServer: () => app.close(),
+      stopConsumer: async () => {
+        await tenantCreated?.stop();
+      },
       stopOpeningRetry: () => openingRetry.stop(),
       stopRelay: () => relay.stop(),
+      closeEvents,
+      closeDatabase: async () => {
+        await pool?.end();
+      },
     },
     { logger, delayMs: config.shutdownDelayMs, exit: (code) => process.exit(code) },
   );

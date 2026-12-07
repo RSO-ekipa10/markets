@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import { HttpError } from "../problems.js";
 import { schemas } from "../schemas.js";
 
@@ -7,22 +7,23 @@ export interface HealthChecks {
   isDraining(): boolean;
 }
 
-/** Probes for Kubernetes. They take no token. */
+const UP = { status: "up" } as const;
+
+/** Kubernetes probes. They take no token and, being polled constantly, log only warnings. */
 export function registerHealthRoutes(app: FastifyInstance, checks: HealthChecks): void {
-  const options = { schema: schemas.health, logLevel: "warn" } as const;
-
-  app.get("/health/startup", options, () => ({ status: "up" }));
-
-  app.get("/health/ready", options, async (request) => {
-    if (checks.isDraining()) throw new HttpError(503, "shutting_down", "The service is shutting down");
+  async function ready(request: FastifyRequest) {
+    if (checks.isDraining()) throw new HttpError({ status: 503, code: "shutting_down", message: "The service is shutting down" });
     try {
       await checks.ping();
     } catch (error) {
       request.log.warn({ err: error }, "The store does not answer");
-      throw new HttpError(503, "not_ready", "The store does not answer");
+      throw new HttpError({ status: 503, code: "not_ready", message: "The store does not answer" });
     }
-    return { status: "up" };
-  });
+    return UP;
+  }
 
-  app.get("/health/live", options, () => ({ status: "up" }));
+  const probe = { schema: schemas.health, logLevel: "warn" } as const;
+  app.get("/health/startup", probe, () => UP);
+  app.get("/health/ready", probe, ready);
+  app.get("/health/live", probe, () => UP);
 }

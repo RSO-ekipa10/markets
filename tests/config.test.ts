@@ -13,6 +13,8 @@ import {
 import { OPENING_LEASE_MS } from "../src/usecases/support.js";
 
 const CLIENT_SECRET = "client-secret-7d41";
+const DB_LOGIN_PART = "db-part-93bd";
+const DATABASE_URL = "postgres://markets:" + DB_LOGIN_PART + "@postgres:5432/markets";
 const production = {
   AUTH_JWKS_URL: "http://keycloak:8080/realms/chance/protocol/openid-connect/certs",
   AUTH_ISSUER: "http://keycloak:8080/realms/chance",
@@ -21,6 +23,8 @@ const production = {
   KEYCLOAK_URL: "http://keycloak:8080",
   KEYCLOAK_REALM: "chance",
   MARKETS_CLIENT_SECRET: CLIENT_SECRET,
+  DATABASE_URL,
+  NATS_URL: "nats://nats:4222",
 };
 
 function problemsOf(env: NodeJS.ProcessEnv): string[] {
@@ -52,6 +56,9 @@ describe("loadConfig", () => {
       keycloak: { url: "http://keycloak:8080", realm: "chance", clientId: "markets", clientSecret: CLIENT_SECRET },
       funding: { timeoutMs: 3000, retries: 2, circuitFailures: 5, circuitHalfOpenMs: 10_000 },
       fakeFundingMode: "funded",
+      databaseUrl: DATABASE_URL,
+      databasePoolMax: 5,
+      natsUrl: "nats://nats:4222",
       outboxPollMs: 300,
       streamMaxAgeDays: 30,
       openingRetryIntervalMs: 5000,
@@ -69,6 +76,7 @@ describe("loadConfig", () => {
         MARKET_FUNDING_MAX: "500",
         MARKET_MIN_LEAD_MS: "0",
         SHUTDOWN_DELAY_MS: "0",
+        DATABASE_POOL_MAX: "12",
         AUTH_ROLES_CLAIM: "roles",
         AUTH_TENANT_CLAIM: "tenant",
         OUTBOX_POLL_MS: "1000",
@@ -85,6 +93,7 @@ describe("loadConfig", () => {
       logLevel: "debug",
       marketRules: { fundingMin: 10, fundingMax: 500, minLeadMs: 0 },
       shutdownDelayMs: 0,
+      databasePoolMax: 12,
       auth: { rolesClaim: "roles", tenantClaim: "tenant" },
       outboxPollMs: 1000,
       streamMaxAgeDays: 7,
@@ -103,8 +112,8 @@ describe("loadConfig", () => {
 
   it("requires every external system outside local mode and names each missing setting", () => {
     const problems = problemsOf({});
-    expect(problems).toHaveLength(7);
-    for (const name of ["AUTH_JWKS_URL", "AUTH_ISSUER", "AUTH_AUDIENCE", "TRADING_URL", "KEYCLOAK_URL", "KEYCLOAK_REALM", "MARKETS_CLIENT_SECRET"]) {
+    expect(problems).toHaveLength(9);
+    for (const name of ["AUTH_JWKS_URL", "AUTH_ISSUER", "AUTH_AUDIENCE", "TRADING_URL", "KEYCLOAK_URL", "KEYCLOAK_REALM", "MARKETS_CLIENT_SECRET", "DATABASE_URL", "NATS_URL"]) {
       expect(problems.some((problem) => problem.startsWith(`${name} is required`)), name).toBe(true);
     }
   });
@@ -113,12 +122,14 @@ describe("loadConfig", () => {
     expect(problemsOf({ ...production, AUTH_ISSUER: "" })).toEqual([expect.stringContaining("AUTH_ISSUER is required")]);
   });
 
-  it("lets APP_ENV=local run with the local token settings, the fake funding client and no drain delay", () => {
+  it("lets APP_ENV=local run with the local token settings, the fake funding client, no database and no drain delay", () => {
     expect(loadConfig({ APP_ENV: "local", FAKE_FUNDING_MODE: "insufficient" })).toMatchObject({
       isLocal: true,
       shutdownDelayMs: 0,
       trading: null,
       keycloak: null,
+      databaseUrl: null,
+      natsUrl: null,
       fakeFundingMode: "insufficient",
       auth: {
         jwksUrl: "http://localhost:8081/realms/chance/protocol/openid-connect/certs",
@@ -179,9 +190,35 @@ describe("loadConfig", () => {
       TRADING_URL: "ftp://trading.example.test",
       FUNDING_RETRIES: "11",
       FUNDING_TIMEOUT_MS: "50",
+      DATABASE_URL: "mysql://db",
+      NATS_URL: "http://nats:4222",
     });
-    expect(problems).toHaveLength(11);
-    expect(problems.join("\n")).not.toMatch(/Prod!/);
+    expect(problems).toHaveLength(13);
+    expect(problems.join("\n")).not.toMatch(/Prod!|mysql/);
+  });
+
+  it("takes a database URL with its login, and refuses one that is not PostgreSQL's without repeating it", () => {
+    expect(loadConfig({ ...production, DATABASE_URL: "postgresql://u:" + DB_LOGIN_PART + "@db/markets?sslmode=require" }).databaseUrl).toContain("sslmode=require");
+    for (const bad of ["not a url", "http://db:5432/markets", "mysql://u:" + DB_LOGIN_PART + "@db/markets"]) {
+      const problems = problemsOf({ ...production, DATABASE_URL: bad });
+      expect(problems, bad).toEqual([expect.stringContaining("DATABASE_URL must be a URL starting with postgres:// or postgresql://")]);
+      expect(problems.join(", ")).not.toContain(DB_LOGIN_PART);
+    }
+  });
+
+  it("takes a NATS address over nats or tls, without a login, and names the setting when it is anything else", () => {
+    expect(loadConfig({ ...production, NATS_URL: "tls://nats.example.test:4222" }).natsUrl).toBe("tls://nats.example.test:4222");
+    for (const bad of ["not a url", "http://nats:4222", "nats://user:" + DB_LOGIN_PART + "@nats:4222"]) {
+      const problems = problemsOf({ ...production, NATS_URL: bad });
+      expect(problems, bad).toEqual(["NATS_URL must be a URL starting with nats:// or tls://, without a user name or password"]);
+    }
+  });
+
+  it("limits the pool to 1 to 50 connections", () => {
+    expect(loadConfig({ ...production, DATABASE_POOL_MAX: "50" }).databasePoolMax).toBe(50);
+    for (const bad of ["0", "51", "many"]) {
+      expect(problemsOf({ ...production, DATABASE_POOL_MAX: bad }), bad).toEqual(["DATABASE_POOL_MAX must be an integer from 1 to 50"]);
+    }
   });
 
   it("never prints a secret, whether it is set, missing or next to bad values", () => {
@@ -190,6 +227,7 @@ describe("loadConfig", () => {
       { ...production, PORT: "0", LOG_LEVEL: "loud", KEYCLOAK_URL: "not a url", FUNDING_RETRIES: "-1" },
       { ...production, TRADING_URL: withLogin, KEYCLOAK_URL: `https://client:${CLIENT_SECRET}@id.example.test` },
       { ...production, AUTH_ISSUER: "", KEYCLOAK_REALM: "", FUNDING_TIMEOUT_MS: "60001" },
+      { ...production, DATABASE_URL: "mysql://markets:" + DB_LOGIN_PART + "@postgres/markets" },
     ];
     for (const env of attempts) {
       let error: unknown;
@@ -201,6 +239,7 @@ describe("loadConfig", () => {
       expect(error).toBeInstanceOf(ConfigError);
       const printed = [(error as ConfigError).message, ...(error as ConfigError).problems, JSON.stringify(error)].join("\n");
       expect(printed).not.toContain(CLIENT_SECRET);
+      expect(printed).not.toContain(DB_LOGIN_PART);
       expect(printed).not.toContain("MARKETS_CLIENT_SECRET=");
     }
   });

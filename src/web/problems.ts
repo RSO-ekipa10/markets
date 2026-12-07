@@ -1,31 +1,45 @@
 import { STATUS_CODES } from "node:http";
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { UseCaseError, Unavailable } from "../usecases/errors.js";
+import { Unavailable, UseCaseError } from "../usecases/errors.js";
 import type { FieldError, UseCaseErrorKind } from "../usecases/errors.js";
 
-// RFC 9457 problem details. Use-case errors are mapped to HTTP here and nowhere else.
-export const PROBLEM_CONTENT_TYPE = "application/problem+json";
+// Problem details (RFC 9457). This file is the only place where a use-case failure becomes an HTTP status.
 
-const API_PATH = /^\/v1(?:[/?]|$)/;
+const MEDIA_TYPE = "application/problem+json";
 
-/** Answers under /v1/ hold tenant data, so no cache, shared or private, may keep them. Probes are outside that prefix. */
-export function noStoreForApi(request: FastifyRequest, reply: FastifyReply): void {
-  if (API_PATH.test(request.url)) reply.header("cache-control", "private, no-store");
+/** Tenant data lives under /v1; the probes outside it may be cached. */
+const TENANT_DATA_URL = /^\/v1(?:[/?]|$)/;
+
+/** Tells every cache, shared or private, to drop what is under /v1. */
+export function keepOutOfCaches(request: FastifyRequest, reply: FastifyReply): void {
+  if (TENANT_DATA_URL.test(request.url)) reply.header("cache-control", "private, no-store");
 }
 
+export interface HttpErrorInit {
+  status: number;
+  /** Machine-readable code; the problem type is derived from it. */
+  code: string;
+  message: string;
+  /** Response headers to send with the problem, such as WWW-Authenticate or Retry-After. */
+  headers?: Record<string, string>;
+}
+
+/** A failure of the web layer itself (authentication, role checks, probes) that already knows its status. */
 export class HttpError extends Error {
-  constructor(
-    readonly status: number,
-    readonly code: string,
-    message: string,
-    readonly headers: Record<string, string> = {},
-  ) {
+  readonly status: number;
+  readonly code: string;
+  readonly headers: Record<string, string>;
+
+  constructor({ status, code, message, headers = {} }: HttpErrorInit) {
     super(message);
     this.name = "HttpError";
+    this.status = status;
+    this.code = code;
+    this.headers = headers;
   }
 }
 
-export interface Problem {
+interface Problem {
   type: string;
   title: string;
   status: number;
@@ -35,7 +49,13 @@ export interface Problem {
   errors?: FieldError[];
 }
 
-const STATUS_BY_KIND: Record<UseCaseErrorKind, number> = {
+/** What an error turns into: the problem and the headers that go with it. */
+interface Outcome {
+  problem: Problem;
+  headers?: Record<string, string>;
+}
+
+const STATUS_OF_KIND: Readonly<Record<UseCaseErrorKind, number>> = {
   validation: 400,
   forbidden: 403,
   not_found: 404,
@@ -44,72 +64,87 @@ const STATUS_BY_KIND: Record<UseCaseErrorKind, number> = {
   unavailable: 503,
 };
 
-function problem(request: FastifyRequest, status: number, code: string, detail: string, errors?: FieldError[]): Problem {
-  return {
-    type: `urn:chance:problem:${code.replaceAll("_", "-")}`,
+const INTERNAL_ERROR_DETAIL = "The service failed to handle the request";
+
+/** Errors from plugins and libraries may carry a statusCode that is not a number; those count as 500. */
+const statusOf = (error: FastifyError): number => (typeof error.statusCode === "number" ? error.statusCode : 500);
+
+function describe(request: FastifyRequest, status: number, code: string, detail: string, errors: FieldError[] = []): Problem {
+  const problem: Problem = {
+    type: "urn:chance:problem:" + code.replaceAll("_", "-"),
     title: STATUS_CODES[status] ?? "Error",
     status,
     detail,
-    instance: request.url.split("?")[0] ?? request.url,
+    instance: request.url.replace(/\?.*$/s, ""),
     code,
-    ...(errors ? { errors } : {}),
   };
+  if (errors.length > 0) problem.errors = errors;
+  return problem;
 }
 
-function send(reply: FastifyReply, body: Problem, headers: Record<string, string> = {}): FastifyReply {
-  return reply.code(body.status).headers(headers).type(PROBLEM_CONTENT_TYPE).send(body);
+function respond(reply: FastifyReply, { problem, headers }: Outcome): FastifyReply {
+  return reply
+    .code(problem.status)
+    .headers(headers ?? {})
+    .type(MEDIA_TYPE)
+    .send(problem);
 }
 
-/** Field errors of a failed JSON schema validation, named by the field the caller sent. */
-function validationErrors(error: FastifyError): FieldError[] {
-  return (error.validation ?? []).map((issue) => {
-    const params = issue.params as { missingProperty?: string; additionalProperty?: string };
-    const path = issue.instancePath.replace(/^\//, "").replaceAll("/", ".");
-    const field = [path, params.missingProperty ?? params.additionalProperty].filter(Boolean).join(".");
-    return { field: field || error.validationContext || "request", message: issue.message ?? "is invalid" };
+/** The field errors of a failed schema validation, each named by the path the caller used. */
+function fieldErrorsOf(error: FastifyError): FieldError[] {
+  const issues = error.validation ?? [];
+  return issues.map(({ instancePath, params, message }) => {
+    const { missingProperty, additionalProperty } = params as { missingProperty?: string; additionalProperty?: string };
+    const location = instancePath.split("/").filter(Boolean);
+    const extra = missingProperty ?? additionalProperty;
+    if (extra) location.push(extra);
+    return { field: location.join(".") || error.validationContext || "request", message: message ?? "is invalid" };
   });
 }
 
+function outcomeOfUseCaseError(request: FastifyRequest, error: UseCaseError): Outcome {
+  const status = STATUS_OF_KIND[error.kind];
+  const base = describe(request, status, error.code, error.message, [...error.fields]);
+  const problem = { ...base, ...error.extensions };
+  // A client that gets 503 is always told when to try again.
+  return error instanceof Unavailable ? { problem, headers: { "retry-after": String(error.retryAfterSeconds) } } : { problem };
+}
+
+function outcomeOfOtherError(request: FastifyRequest, error: FastifyError): Outcome {
+  if (error.validation) {
+    const fields = fieldErrorsOf(error);
+    const summary = fields.map(({ field, message }) => `${field} ${message}`).join("; ");
+    return { problem: describe(request, 400, "validation_failed", `The request is invalid: ${summary}`, fields) };
+  }
+  const status = statusOf(error);
+  if (status >= 400 && status < 500) return { problem: describe(request, status, "bad_request", error.message) };
+  request.log.error({ err: error }, "Unhandled error");
+  return { problem: describe(request, 500, "internal_error", INTERNAL_ERROR_DETAIL) };
+}
+
 /**
- * Fastify raises these before a route matches (a path parameter over the limit, a broken URL). The stock message
- * repeats the URL, so the text here is fixed.
+ * Fastify raises these before any route matches (a path parameter over the length limit, a broken URL). The stock
+ * message repeats the URL, so the detail here is fixed text.
  */
 export function frameworkErrorHandler(error: FastifyError, request: FastifyRequest, reply: FastifyReply): void {
-  noStoreForApi(request, reply);
-  const status = typeof error.statusCode === "number" ? error.statusCode : 500;
-  if (status === 414) {
-    send(reply, problem(request, 414, "uri_too_long", "A path parameter is too long"));
-  } else if (status >= 400 && status < 500) {
-    send(reply, problem(request, status, "bad_request", "The request URL is invalid"));
-  } else {
-    send(reply, problem(request, 500, "internal_error", "The service failed to handle the request"));
-  }
+  keepOutOfCaches(request, reply);
+  const status = statusOf(error);
+  let problem: Problem;
+  if (status === 414) problem = describe(request, 414, "uri_too_long", "A path parameter is too long");
+  else if (status >= 400 && status < 500) problem = describe(request, status, "bad_request", "The request URL is invalid");
+  else problem = describe(request, 500, "internal_error", INTERNAL_ERROR_DETAIL);
+  respond(reply, { problem });
 }
 
 export function registerProblemHandlers(app: FastifyInstance): void {
-  app.setNotFoundHandler((request, reply) => send(reply, problem(request, 404, "not_found", "No such resource")));
+  app.setNotFoundHandler((request, reply) => respond(reply, { problem: describe(request, 404, "not_found", "No such resource") }));
 
   app.setErrorHandler((error: FastifyError | HttpError | UseCaseError, request, reply) => {
     if (error instanceof HttpError) {
-      return send(reply, problem(request, error.status, error.code, error.message), error.headers);
+      const { status, code, message, headers } = error;
+      return respond(reply, { problem: describe(request, status, code, message), headers });
     }
-    if (error instanceof UseCaseError) {
-      const status = STATUS_BY_KIND[error.kind];
-      const body = { ...problem(request, status, error.code, error.message, error.fields.length ? [...error.fields] : undefined), ...error.extensions };
-      // A 503 always says when to come back.
-      const headers: Record<string, string> = error instanceof Unavailable ? { "retry-after": String(error.retryAfterSeconds) } : {};
-      return send(reply, body, headers);
-    }
-    if ("validation" in error && error.validation) {
-      const errors = validationErrors(error);
-      const detail = `The request is invalid: ${errors.map((issue) => `${issue.field} ${issue.message}`).join("; ")}`;
-      return send(reply, problem(request, 400, "validation_failed", detail, errors));
-    }
-    const status = typeof error.statusCode === "number" ? error.statusCode : 500;
-    if (status >= 400 && status < 500) {
-      return send(reply, problem(request, status, "bad_request", error.message));
-    }
-    request.log.error({ err: error }, "Unhandled error");
-    return send(reply, problem(request, 500, "internal_error", "The service failed to handle the request"));
+    const outcome = error instanceof UseCaseError ? outcomeOfUseCaseError(request, error) : outcomeOfOtherError(request, error);
+    return respond(reply, outcome);
   });
 }

@@ -1,6 +1,6 @@
 # markets
 
-The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), and a tenant admin closes it and resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution writes an event. The data is kept in memory.
+The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), and a tenant admin closes it and resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution writes an event. The data is kept in PostgreSQL: one schema per tenant, so no query can reach another tenant's rows.
 
 ## API
 
@@ -14,7 +14,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 | `POST /v1/markets/{id}/open` | tenant admin, the creator | Fund and open a draft market: `200` when it is open, `202` while the funding outcome is unknown and the market stays `opening` |
 | `POST /v1/markets/{id}/close` | tenant admin | Close an open market |
 | `POST /v1/markets/{id}/resolve` | tenant admin | Resolve a closed market with `{"outcome": "YES"}` or `{"outcome": "NO"}` |
-| `GET /health/startup`, `/health/ready`, `/health/live` | Kubernetes | Probes; readiness answers `503` as soon as the process gets SIGTERM, liveness only checks the process |
+| `GET /health/startup`, `/health/ready`, `/health/live` | Kubernetes | Probes; readiness answers `503` while the database does not answer and as soon as the process gets SIGTERM, liveness only checks the process |
 
 Token contract v2: the token names exactly one organization (the tenant). The tenant role is that organization's group, `/tenant-admin` or `/trader`, in `organization.<alias>.groups`. A token with both groups, another group or none has no tenant role, and a realm role `trader` or `tenant-admin` counts for nothing. `platform-admin` stays a realm role. A platform admin sees no tenant's data and gets `403` on every markets endpoint, as does a token without a tenant or without a tenant role. A market of another tenant answers `404`, exactly like one that does not exist. A trader who asks for `status=draft` or `status=opening` gets `403`.
 
@@ -37,8 +37,19 @@ Contract: [`contracts/asyncapi.yaml`](contracts/asyncapi.yaml) (AsyncAPI 3.0), w
 | `MarketClosed` | A tenant admin closed the market |
 | `MarketResolved` | A tenant admin resolved the market as YES or NO |
 
-Events are CloudEvents 1.0 (type `si.chance.markets.<Name>.v1`, subject `chance.markets.<Name>.<tenantId>`) and carry the market's `version`. A change and its event are stored in one transaction (an outbox), so neither exists without the other. A relay publishes the stored events in the order they were written, at least once. Here it hands them to a publisher that keeps them in memory and logs them.
+Events are CloudEvents 1.0 (type `si.chance.markets.<Name>.v1`, subject `chance.markets.<Name>.<tenantId>`) and carry the market's `version`. A change and its event are stored in one transaction (an outbox), so neither exists without the other. A relay publishes the stored events in the order they were written, at least once, to the JetStream stream `MARKETS` (subjects `chance.markets.>`, file storage, messages kept for `STREAM_MAX_AGE_DAYS`). The event id is the `Nats-Msg-Id`, so the broker drops a repeat within two minutes. The stream is created or brought to the configured max age at every connect, and a broker that is down only delays the events. Without `NATS_URL` (`APP_ENV=local`) the events are logged and not published.
 
+The service also consumes `TenantCreated` of the tenants service, which is how a tenant gets its schema (see below).
+
+## Consuming TenantCreated
+
+A durable pull consumer `markets` reads the stream `TENANTS` (subject filter `chance.tenants.TenantCreated.*`, explicit acknowledgements, every message from the first one on). It is declared again at each connect. The service starts and serves without it: a broker that is down or a stream that does not exist yet is logged and tried again every five seconds, and when `TENANTS` is deleted and created again while the service runs, the consumer is declared on the new stream.
+
+Messages are handled one at a time. The inbox entry (the event id), the tenant's schema with every tenant migration and the registration of the tenant are written in one transaction, and the message is acknowledged after the commit. A redelivered event finds its id in the inbox and changes nothing. A message that is not JSON, not a CloudEvent 1.0, of another type or without a valid id or `tenantid`, or whose `data.tenantId` names another tenant, is logged and acknowledged, so it cannot block the ones behind it. When the transaction fails, nothing is written and the broker delivers the event again after a pause. The tenant comes from the `tenantid` attribute, in lower case, and no other field of the event is read.
+
+Inbox entries are deleted by the outbox relay once they are older than `STREAM_MAX_AGE_DAYS` plus a day, by which time the broker no longer holds the event.
+
+The migrator and the consumer take the same advisory lock, so a start that migrates every registered schema and a tenant that arrives meanwhile never interleave. A tenant whose schema exists already only gets the files it lacks.
 ## Opening a market (saga, DM-19)
 
 Opening needs credits from the creator, which another service holds, so it is a saga with a state that survives a crash:
@@ -66,8 +77,11 @@ Settings are read once at startup. A bad value stops the process and names every
 | `MARKET_FUNDING_MIN` | `100` | Smallest funding amount of a market, in credits (1 to 1000000, not above the maximum). |
 | `MARKET_FUNDING_MAX` | `100000` | Largest funding amount (1 to 1000000). |
 | `MARKET_MIN_LEAD_MS` | `300000` | How far ahead of now a new market's close time must lie (0 to one week). |
+| `DATABASE_URL` | required (local: none) | PostgreSQL connection string with its login, `postgres://` or `postgresql://`. It comes from the Secret and never from `env`; it is not printed. Only `APP_ENV=local` may leave it out, and the data then stays in memory. |
+| `DATABASE_POOL_MAX` | `5` | Most connections the service opens to the database, 1 to 50. |
+| `NATS_URL` | required (local: none) | The NATS server, `nats://` or `tls://`, for example `nats://nats:4222`. Only `APP_ENV=local` may leave it out; the events are then only logged. |
 | `OUTBOX_POLL_MS` | `300` | How often the relay looks for unpublished events, 50 to 60000. |
-| `STREAM_MAX_AGE_DAYS` | `30` | How long published events are kept, 1 to 365 days. The outbox keeps published rows as long and the inbox a day longer. |
+| `STREAM_MAX_AGE_DAYS` | `30` | How long the stream `MARKETS` keeps events, 1 to 365 days. The outbox keeps published rows as long and the inbox a day longer. |
 | `OPENING_RETRY_INTERVAL_MS` | `5000` | How often the retry worker looks for due openings, 100 to 600000. |
 | `TRADING_URL` | required | Base URL of trading's internal API, for example `http://trading:8081`. The chart renders it from `trading.host` and `trading.port` and refuses it in `env`. Without it a local run uses the fake funding client. |
 | `KEYCLOAK_URL` | required with trading | Base URL of the identity provider, for the token sent to trading. |
@@ -89,7 +103,10 @@ On SIGTERM (Kubernetes) or SIGINT (a terminal):
 
 - readiness answers 503 at once, and the process keeps serving for `SHUTDOWN_DELAY_MS` so the load balancer can stop sending requests;
 - the HTTP server then closes, so requests in flight finish;
+- the TenantCreated consumer finishes the message in hand and closes its connection;
 - the opening-retry worker and the outbox relay stop after the row or batch in progress;
+- the publisher's NATS connection drains and closes;
+- the database connections close;
 - the process exits.
 
 The close itself may take another 10 seconds. Together with the delay that fits the chart's 30 second grace period.
@@ -104,7 +121,9 @@ npm run build
 APP_ENV=local npm start
 ```
 
-The data stays in memory and a tenant is registered the first time the service sees it, so a token with an organization claim and a role group works at once. Without `TRADING_URL` funding is answered by a fake: set `FAKE_FUNDING_MODE=insufficient` or `unknown` to see a refused or an undecided opening. To call a real trading service set `TRADING_URL`, `KEYCLOAK_URL`, `KEYCLOAK_REALM` and `MARKETS_CLIENT_SECRET`. Tokens are always verified: point `AUTH_JWKS_URL`, `AUTH_ISSUER` and `AUTH_AUDIENCE` at the identity provider or at a key set of your own.
+Without `DATABASE_URL` and `NATS_URL` the data stays in memory and a tenant is registered the first time the service sees it, so a token with an organization claim and a role group works at once. Without `TRADING_URL` funding is answered by a fake: set `FAKE_FUNDING_MODE=insufficient` or `unknown` to see a refused or an undecided opening. To call a real trading service set `TRADING_URL`, `KEYCLOAK_URL`, `KEYCLOAK_REALM` and `MARKETS_CLIENT_SECRET`. Tokens are always verified: point `AUTH_JWKS_URL`, `AUTH_ISSUER` and `AUTH_AUDIENCE` at the identity provider or at a key set of your own.
+
+`compose.yaml` starts PostgreSQL 18 and NATS with JetStream on `127.0.0.1` (`docker compose up -d`; its header has the command that starts the service against them). With `DATABASE_URL` set, a tenant's schema exists only after its `TenantCreated` event has arrived, so a fresh database answers `503 tenant_not_ready` until the tenants service has published one to the same NATS.
 
 ## Tests
 
@@ -112,9 +131,12 @@ The data stays in memory and a tenant is registered the first time the service s
 npm run lint
 npm run typecheck
 npm test
+npm run test:integration
 ```
 
 The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too, and the funding request is checked against `contracts/outgoing/trading-market-funding.openapi.yaml`. The trading client and its token provider are tested without a network: `fetch` is replaced and the waits run on fake timers. `npm test -- --coverage` writes the coverage report and enforces 80 %.
+
+`npm run test:integration` needs a running Docker daemon. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings under concurrency and the database constraints. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
 
 The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does).
 
@@ -124,10 +146,11 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 |---|---|
 | `src/domain` | The market and its rules, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
-| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
+| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the TenantCreated consumer, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
+| `migrations/shared`, `migrations/tenant` | The SQL files: the schema `shared` once, and the tables of a tenant schema |
 | `contracts` | The OpenAPI and AsyncAPI contracts, and what markets expects of trading |
 | `helm` | Chart: Deployment, Service, ConfigMap, smoke test |
 
@@ -135,12 +158,15 @@ The linter keeps dependencies pointing inward.
 
 ## Delivery
 
-A pull request runs the shared pipeline: lint, type check, tests and the chart. A merge to `main` builds the image and does not deploy yet.
+A pull request runs the shared pipeline: lint, type check, tests and the chart. A merge to `main` builds the image and does not deploy yet. The image holds `dist/`, the production dependencies and the whole `migrations` tree.
 
-The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expects the Secret `markets-env` for secret settings (`MARKETS_CLIENT_SECRET`).
+The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`).
 
 ## What it needs
 
+- **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for about a minute.
+- **NATS with JetStream**: the stream `MARKETS` is created by the service itself. A broker that is not reachable at startup is retried at every publish.
+- **The tenants service**: its `TenantCreated` events on the stream `TENANTS`. A tenant has no schema here, and every request of it answers `503 tenant_not_ready`, until its event has been handled.
 - **The identity provider**: the signing keys of the tokens, and the client `markets` (a service account) whose client-credentials token goes to trading.
 - **Trading**: `POST /v1/internal/market-funding` on its internal port, as the outgoing contract describes.
 - **The API gateway**, which routes the prefix `/v1/markets` (the health paths are not routed).
@@ -150,6 +176,7 @@ The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expect
 Still to come:
 
 - Delivery of the chart into the cluster.
+- Older `TenantCreated` events: the stream `TENANTS` keeps its events for 30 days by default, so a tenant created earlier has no schema here until its event is published again.
 - The Keycloak client `markets` with its service account, and its secret in `markets-env`.
 - Trading's funding endpoint, which the outgoing contract describes; until it answers, an opening in a cluster stays `opening` or goes back to `draft`.
 - The bounds of a market's funding amount (`MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX`) are not final.

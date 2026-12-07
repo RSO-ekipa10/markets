@@ -2,12 +2,32 @@ import js from "@eslint/js";
 import { defineConfig } from "eslint/config";
 import tseslint from "typescript-eslint";
 
-// Dependencies point inward. Domain stays free of frameworks; use cases stay free of adapters and web.
-const frameworks = ["fastify", "jose", "uuid", "pino", "cockatiel"];
-const outer = (layers) => layers.flatMap((layer) => [`**/${layer}/**`, `../${layer}`, `../../${layer}`]);
+// Dependencies point inward: the domain knows no framework, use cases know no adapter, and adapters know no web layer.
+const FRAMEWORKS = ["fastify", "jose", "uuid", "pino", "cockatiel", "pg", "@nats-io/jetstream", "@nats-io/transport-node"];
+const ENTRY_POINTS = ["**/config.js", "**/main.js"];
+
+/** Import patterns that reach into the given layers, however deep the importing file sits. */
+const reaching = (...layers) => layers.flatMap((layer) => [`**/${layer}/**`, `../${layer}`, `../../${layer}`]);
+
+/** A rule set for the files of one layer: banned packages plus banned import paths. */
+const layer = (glob, { packages = [], packageMessage, groups, message }) => ({
+  files: [glob],
+  rules: {
+    "no-restricted-imports": [
+      "error",
+      {
+        paths: packages.map((name) => ({ name, message: packageMessage })),
+        patterns: [{ group: groups, message }],
+      },
+    ],
+  },
+});
+
+const turnedOff = (...rules) => Object.fromEntries(rules.map((rule) => [`@typescript-eslint/${rule}`, "off"]));
 
 export default defineConfig(
   { ignores: ["dist/", "coverage/", "reports/", "node_modules/", "helm/"] },
+  { files: ["**/*.js"], extends: [js.configs.recommended] },
   {
     files: ["**/*.ts"],
     extends: [js.configs.recommended, tseslint.configs.recommendedTypeChecked],
@@ -17,64 +37,25 @@ export default defineConfig(
       "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_", ignoreRestSiblings: true }],
     },
   },
-  {
-    files: ["**/*.js"],
-    extends: [js.configs.recommended],
-  },
-  {
-    files: ["src/domain/**/*.ts"],
-    rules: {
-      "no-restricted-imports": [
-        "error",
-        {
-          paths: frameworks.map((name) => ({ name, message: "The domain stays free of frameworks." })),
-          patterns: [
-            {
-              group: [...outer(["usecases", "adapters", "web"]), "**/config.js", "**/main.js"],
-              message: "The domain does not import outer layers.",
-            },
-          ],
-        },
-      ],
-    },
-  },
-  {
-    files: ["src/usecases/**/*.ts"],
-    rules: {
-      "no-restricted-imports": [
-        "error",
-        {
-          paths: frameworks
-            .filter((name) => name !== "uuid")
-            .map((name) => ({ name, message: "Use cases depend on ports." })),
-          patterns: [
-            {
-              group: [...outer(["adapters", "web"]), "**/config.js", "**/main.js"],
-              message: "Use cases import the domain and their ports.",
-            },
-          ],
-        },
-      ],
-    },
-  },
-  {
-    files: ["src/adapters/**/*.ts"],
-    rules: {
-      "no-restricted-imports": [
-        "error",
-        { patterns: [{ group: ["**/web/**", "../web", "../../web", "**/main.js"], message: "Adapters do not import web." }] },
-      ],
-    },
-  },
+  layer("src/domain/**/*.ts", {
+    packages: FRAMEWORKS,
+    packageMessage: "The domain stays free of frameworks.",
+    groups: [...reaching("usecases", "adapters", "web"), ...ENTRY_POINTS],
+    message: "The domain does not import outer layers.",
+  }),
+  layer("src/usecases/**/*.ts", {
+    // Identifiers come from uuid.
+    packages: FRAMEWORKS.filter((name) => name !== "uuid"),
+    packageMessage: "Use cases depend on ports.",
+    groups: [...reaching("adapters", "web"), ...ENTRY_POINTS],
+    message: "Use cases import the domain and their ports.",
+  }),
+  layer("src/adapters/**/*.ts", {
+    groups: [...reaching("web"), "**/main.js"],
+    message: "Adapters do not import web.",
+  }),
   {
     files: ["tests/**/*.ts"],
-    rules: {
-      "@typescript-eslint/no-unsafe-assignment": "off",
-      "@typescript-eslint/no-unsafe-member-access": "off",
-      "@typescript-eslint/no-unsafe-argument": "off",
-      "@typescript-eslint/no-unsafe-call": "off",
-      "@typescript-eslint/no-unsafe-return": "off",
-      "@typescript-eslint/no-explicit-any": "off",
-    },
+    rules: turnedOff("no-unsafe-assignment", "no-unsafe-member-access", "no-unsafe-argument", "no-unsafe-call", "no-unsafe-return", "no-explicit-any"),
   },
 );

@@ -2,24 +2,22 @@ import { DEFAULT_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AG
 import type { MarketRules } from "./domain/market.js";
 import { OPENING_LEASE_MS } from "./usecases/support.js";
 
-// Settings are read once at startup. A bad value stops the process and names every problem; the value itself is never printed.
+// Everything is read from the environment once, at startup. A bad value stops the process with one message that lists
+// every problem; the value itself is never part of it, because it may be a password.
 
 export const LOG_LEVELS = ["fatal", "error", "warn", "info", "debug", "trace", "silent"] as const;
-
-/** With the ten seconds a close may take, this still fits the chart's 30 second grace period. */
-export const MAX_SHUTDOWN_DELAY_MS = 15_000;
-/** A market can never be funded with more credits than this. */
-export const FUNDING_AMOUNT_LIMIT = 1_000_000;
-/** The longest MARKET_MIN_LEAD_MS: one week. */
-export const MAX_MIN_LEAD_MS = 7 * 24 * 3_600_000;
-
-/** How the fake funding client answers (local runs only). */
 export const FAKE_FUNDING_MODES = ["funded", "insufficient", "unknown"] as const;
 export type FakeFundingMode = (typeof FAKE_FUNDING_MODES)[number];
 
-/** The longest wait between two attempts of one funding call: the client's backoff never grows past it. */
+/** Closing may take ten seconds; with this delay before it, the pod still ends inside the chart's 30 second grace period. */
+export const MAX_SHUTDOWN_DELAY_MS = 15_000;
+/** The most credits a single market can be funded with. */
+export const FUNDING_AMOUNT_LIMIT = 1_000_000;
+/** The upper bound of MARKET_MIN_LEAD_MS: one week. */
+export const MAX_MIN_LEAD_MS = 7 * 24 * 3_600_000;
+/** The funding client's backoff never waits longer than this between two attempts. */
 export const FUNDING_RETRY_MAX_DELAY_MS = 2000;
-/** What the lease of a pending opening keeps free beyond the longest funding call: claiming, settling, clock drift. */
+/** Room that the lease of a pending opening keeps beyond the longest funding call: claiming, settling, clock drift. */
 export const FUNDING_LEASE_MARGIN_MS = 5000;
 
 export class ConfigError extends Error {
@@ -37,85 +35,78 @@ export interface AuthConfig {
   tenantClaim: string;
 }
 
-/** The identity provider's client `markets`: a service account that asks for the token trading expects. */
-export interface KeycloakConfig {
-  /** Base URL without a trailing slash. */
-  url: string;
-  realm: string;
-  clientId: string;
-  /** Never logged or put into a message. */
-  clientSecret: string;
-}
-
 /** Trading's internal API. */
 export interface TradingConfig {
-  /** Base URL without a trailing slash, for example http://trading:8081. */
+  /** Without a trailing slash, for example http://trading:8081. */
   baseUrl: string;
 }
 
-/** How one funding call to trading is guarded. */
+/** The identity provider's client `markets`, a service account that fetches the token trading expects. */
+export interface KeycloakConfig {
+  /** Without a trailing slash. */
+  url: string;
+  realm: string;
+  clientId: string;
+  /** Never logged and never part of a message. */
+  clientSecret: string;
+}
+
+/** How a funding call to trading is guarded. */
 export interface FundingPolicyConfig {
-  /** Per attempt, token request included. */
+  /** For one attempt, the token request included. */
   timeoutMs: number;
-  /** Repeats after the first attempt. */
+  /** Attempts after the first one. */
   retries: number;
-  /** Failed calls in a row that open the circuit. */
+  /** Consecutive failures that open the circuit. */
   circuitFailures: number;
-  /** How long the circuit stays open before it lets one call through. */
+  /** How long the circuit stays open before it lets a single call through. */
   circuitHalfOpenMs: number;
 }
 
-/** The longest one funding call can take: every attempt runs into its timeout and every wait is the longest. */
-export function worstFundingCallMs(policy: Pick<FundingPolicyConfig, "timeoutMs" | "retries">): number {
-  return (policy.retries + 1) * policy.timeoutMs + policy.retries * FUNDING_RETRY_MAX_DELAY_MS;
-}
-
-/** The token endpoint of the client's realm. */
-export function keycloakTokenUrl(keycloak: Pick<KeycloakConfig, "url" | "realm">): string {
-  return `${keycloak.url}/realms/${encodeURIComponent(keycloak.realm)}/protocol/openid-connect/token`;
-}
-
-/** The settings of a running service that its operator may want to change. */
+/** What an operator may change on a running service. */
 export interface RuntimeSettings {
   logLevel: string;
   marketRules: MarketRules;
 }
 
 export interface Config {
-  /** "local" allows in-memory fallbacks; any other value (default "production") requires every setting. */
+  /** "local" allows in-memory fallbacks; any other value (default "production") needs every setting. */
   appEnv: string;
   isLocal: boolean;
   port: number;
   logLevel: string;
   marketRules: MarketRules;
-  auth: AuthConfig;
-  /** Null only in a local run that has no TRADING_URL: a fake funding client answers instead. */
-  trading: TradingConfig | null;
-  /** Set exactly when `trading` is: the token settings are read only for the trading call. */
-  keycloak: KeycloakConfig | null;
-  funding: FundingPolicyConfig;
-  /** How the fake funding client answers; only APP_ENV=local may set it. */
-  fakeFundingMode: FakeFundingMode;
-  /** How often the outbox relay polls for unpublished events. */
-  outboxPollMs: number;
   /**
-   * How long the broker keeps published events (STREAM_MAX_AGE_DAYS, 1 to 365 days, default 30). main.ts turns it into
-   * one number for everything that needs it, so they agree.
-   */
-  streamMaxAgeDays: number;
-  /** How often the opening-retry worker looks for due pending openings. */
-  openingRetryIntervalMs: number;
-  /**
-   * After SIGTERM the service first answers 503 on the readiness probe and keeps serving for this long, so that the
-   * load balancer stops sending requests; only then does it close the server.
+   * After SIGTERM the readiness probe answers 503 and the service keeps serving for this long, so that the load
+   * balancer stops sending requests before the server closes.
    */
   shutdownDelayMs: number;
+  auth: AuthConfig;
+  /** Null only in a local run without TRADING_URL, where a fake funding client answers. */
+  trading: TradingConfig | null;
+  /** Set exactly when `trading` is; the token settings are only read for the trading call. */
+  keycloak: KeycloakConfig | null;
+  funding: FundingPolicyConfig;
+  /** The answers of the fake funding client; only APP_ENV=local may set it. */
+  fakeFundingMode: FakeFundingMode;
+  /** PostgreSQL connection string with its login, never logged. Null only in a local run, which keeps data in memory. */
+  databaseUrl: string | null;
+  databasePoolMax: number;
+  /** Null only in a local run, which logs its events instead of publishing them. */
+  natsUrl: string | null;
+  /** How often the outbox relay looks for unpublished events. */
+  outboxPollMs: number;
+  /** How long the broker keeps events, in days; main.ts turns it into one number that everything shares. */
+  streamMaxAgeDays: number;
+  /** How often the worker looks for pending openings that are due. */
+  openingRetryIntervalMs: number;
 }
 
-// Defaults of the token settings in local mode: a Keycloak on port 8081. Tokens are always verified.
+// Token settings of a local run: Keycloak on port 8081. Tokens are verified in every mode.
+const LOCAL_ISSUER = "http://localhost:8081/realms/chance";
 export const LOCAL_AUTH = {
-  jwksUrl: "http://localhost:8081/realms/chance/protocol/openid-connect/certs",
-  issuer: "http://localhost:8081/realms/chance",
+  jwksUrl: `${LOCAL_ISSUER}/protocol/openid-connect/certs`,
+  issuer: LOCAL_ISSUER,
   audience: "chance",
 };
 
@@ -124,142 +115,179 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   marketRules: { fundingMin: 100, fundingMax: 100_000, minLeadMs: 5 * 60_000 },
 };
 
-type Source = Readonly<Record<string, string | undefined>>;
-
-/** Readers of one source of settings. Each records its problems instead of throwing, so all of them are reported. */
-function readerOf(source: Source, problems: string[]) {
-  const text = (name: string): string | undefined => {
-    const value = source[name]?.trim();
-    return value ? value : undefined;
-  };
-  const integer = (name: string, fallback: number, min: number, max: number): number => {
-    const raw = text(name);
-    if (raw === undefined) return fallback;
-    const value = Number(raw);
-    if (!Number.isInteger(value) || value < min || value > max) {
-      problems.push(`${name} must be an integer from ${min} to ${max}`);
-      return fallback;
-    }
-    return value;
-  };
-  const choice = <T extends string>(name: string, allowed: readonly T[], fallback: T): T => {
-    const raw = text(name);
-    if (raw === undefined) return fallback;
-    if ((allowed as readonly string[]).includes(raw)) return raw as T;
-    problems.push(`${name} must be one of: ${allowed.join(", ")}`);
-    return fallback;
-  };
-  /** The value as it is when it is a URL of one of the protocols without a login in it; otherwise null. */
-  const url = (name: string, protocols: readonly string[], value: string | undefined): string | null => {
-    if (value === undefined) return null;
-    try {
-      const parsed = new URL(value);
-      if (protocols.includes(parsed.protocol) && parsed.username === "" && parsed.password === "") return value;
-    } catch {
-      // Reported below.
-    }
-    problems.push(`${name} must be a URL starting with ${protocols.map((protocol) => `${protocol}//`).join(" or ")}, without a user name or password`);
-    return null;
-  };
-  /** The settings that may change while the service runs, read on top of `base`; the minimum must not exceed the maximum. */
-  const runtime = (base: RuntimeSettings): RuntimeSettings => {
-    const logLevel = choice("LOG_LEVEL", LOG_LEVELS, base.logLevel);
-    let fundingMin = integer("MARKET_FUNDING_MIN", base.marketRules.fundingMin, 1, FUNDING_AMOUNT_LIMIT);
-    let fundingMax = integer("MARKET_FUNDING_MAX", base.marketRules.fundingMax, 1, FUNDING_AMOUNT_LIMIT);
-    const minLeadMs = integer("MARKET_MIN_LEAD_MS", base.marketRules.minLeadMs, 0, MAX_MIN_LEAD_MS);
-    if (fundingMin > fundingMax) {
-      problems.push("MARKET_FUNDING_MIN must not be greater than MARKET_FUNDING_MAX");
-      fundingMin = base.marketRules.fundingMin;
-      fundingMax = base.marketRules.fundingMax;
-    }
-    return { logLevel, marketRules: { fundingMin, fundingMax, minLeadMs } };
-  };
-  return { text, integer, choice, url, runtime };
+/** Every attempt runs into its timeout and every wait is the longest one: the most a funding call can take. */
+export function worstFundingCallMs({ timeoutMs, retries }: Pick<FundingPolicyConfig, "timeoutMs" | "retries">): number {
+  const attempts = retries + 1;
+  return attempts * timeoutMs + retries * FUNDING_RETRY_MAX_DELAY_MS;
 }
 
-const stripTrailingSlashes = (value: string): string => value.replace(/\/+$/, "");
+/** The token endpoint of the client's realm. */
+export function keycloakTokenUrl({ url, realm }: Pick<KeycloakConfig, "url" | "realm">): string {
+  return [url, "realms", encodeURIComponent(realm), "protocol/openid-connect/token"].join("/");
+}
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
-  const problems: string[] = [];
-  const read = readerOf(env, problems);
-  const { text, integer, url, choice } = read;
+/** The runtime part of a configuration, copied so that changing one does not change the other. */
+export function runtimeSettingsOf(config: Config): RuntimeSettings {
+  return { logLevel: config.logLevel, marketRules: { ...config.marketRules } };
+}
 
-  const appEnv = text("APP_ENV") ?? "production";
-  if (!/^[a-z][a-z0-9-]{0,31}$/.test(appEnv)) problems.push("APP_ENV must be lowercase letters, digits and dashes");
-  const isLocal = appEnv === "local";
+interface IntegerRange {
+  fallback: number;
+  min: number;
+  max: number;
+}
 
-  /** A setting that only APP_ENV=local may leave out, unless `mandatory` says it is needed in this run too. */
-  const needed = (name: string, hint: string, mandatory = !isLocal): string | undefined => {
-    const value = text(name);
-    if (value === undefined && mandatory) {
-      problems.push(`${name} is required (${hint})${isLocal ? "" : "; only APP_ENV=local may leave it out"}`);
-    }
-    return value;
-  };
-  /** Like `needed`, with the value a local run falls back to. */
-  const required = (name: string, hint: string, local: string): string => needed(name, hint) ?? local;
+const between = (fallback: number, min: number, max: number): IntegerRange => ({ fallback, min, max });
+const stripSlashes = (address: string): string => address.replace(/\/+$/, "");
 
-  const runtime = read.runtime(DEFAULT_RUNTIME_SETTINGS);
-  const auth: AuthConfig = {
-    jwksUrl: url("AUTH_JWKS_URL", ["http:", "https:"], required("AUTH_JWKS_URL", "the JWKS URL of the identity provider", LOCAL_AUTH.jwksUrl)) ?? LOCAL_AUTH.jwksUrl,
-    issuer: required("AUTH_ISSUER", "the issuer (iss) of the tokens", LOCAL_AUTH.issuer),
-    audience: required("AUTH_AUDIENCE", "the audience (aud) of the tokens", LOCAL_AUTH.audience),
-    rolesClaim: text("AUTH_ROLES_CLAIM") ?? "realm_access.roles",
-    tenantClaim: text("AUTH_TENANT_CLAIM") ?? "organization",
-  };
+/** Typed access to the environment. A bad value is noted in `problems` and replaced by its fallback, so all are reported. */
+class Env {
+  readonly problems: string[] = [];
 
-  // A deployed service always calls trading. A local one does so only when TRADING_URL is set; otherwise it uses the fake.
-  const callsTrading = !isLocal || text("TRADING_URL") !== undefined;
-  const tradingUrl = url("TRADING_URL", ["http:", "https:"], needed("TRADING_URL", "the base URL of trading's internal API"));
-  const keycloakUrl = url("KEYCLOAK_URL", ["http:", "https:"], needed("KEYCLOAK_URL", "the base URL of the identity provider", callsTrading));
-  const realm = needed("KEYCLOAK_REALM", "the realm of the identity provider", callsTrading);
-  const clientSecret = needed("MARKETS_CLIENT_SECRET", "the secret of the client that asks for trading's token", callsTrading);
-  const clientId = text("MARKETS_CLIENT_ID") ?? "markets";
-  const trading: TradingConfig | null = tradingUrl !== null ? { baseUrl: stripTrailingSlashes(tradingUrl) } : null;
-  const keycloak: KeycloakConfig | null =
-    trading !== null && keycloakUrl !== null && realm !== undefined && clientSecret !== undefined
-      ? { url: stripTrailingSlashes(keycloakUrl), realm, clientId, clientSecret }
-      : null;
+  constructor(private readonly vars: Readonly<Record<string, string | undefined>>) {}
 
-  const funding: FundingPolicyConfig = {
-    timeoutMs: integer("FUNDING_TIMEOUT_MS", 3000, 100, 60_000),
-    retries: integer("FUNDING_RETRIES", 2, 0, 10),
-    circuitFailures: integer("FUNDING_CIRCUIT_FAILURES", 5, 1, 100),
-    circuitHalfOpenMs: integer("FUNDING_CIRCUIT_HALF_OPEN_MS", 10_000, 1000, 600_000),
-  };
-  // Another instance may claim an opening whose lease has run out, so a call has to end well inside the lease.
-  const worstCallMs = worstFundingCallMs(funding);
-  if (worstCallMs + FUNDING_LEASE_MARGIN_MS > OPENING_LEASE_MS) {
-    problems.push(
-      `FUNDING_TIMEOUT_MS and FUNDING_RETRIES allow a funding call of ${worstCallMs} ms, which with a margin of ${FUNDING_LEASE_MARGIN_MS} ms does not fit in the ${OPENING_LEASE_MS} ms lease of an opening`,
-    );
+  /** The trimmed value; an empty one counts as unset, as the production chart leaves some settings empty. */
+  text(name: string): string | undefined {
+    const value = this.vars[name]?.trim();
+    return value === "" ? undefined : value;
   }
 
-  const fakeFundingMode = choice("FAKE_FUNDING_MODE", FAKE_FUNDING_MODES, "funded");
-  if (!isLocal && text("FAKE_FUNDING_MODE") !== undefined) problems.push("FAKE_FUNDING_MODE is only allowed with APP_ENV=local");
+  integer(name: string, { fallback, min, max }: IntegerRange): number {
+    const raw = this.text(name);
+    if (raw === undefined) return fallback;
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed >= min && parsed <= max) return parsed;
+    this.problems.push(`${name} must be an integer from ${min} to ${max}`);
+    return fallback;
+  }
+
+  choice<T extends string>(name: string, allowed: readonly T[], fallback: T): T {
+    const raw = this.text(name);
+    if (raw === undefined) return fallback;
+    const match = allowed.find((option) => option === raw);
+    if (match !== undefined) return match;
+    this.problems.push(`${name} must be one of: ${allowed.join(", ")}`);
+    return fallback;
+  }
+
+  /** `raw` when it is a URL of one of the protocols, else null. Only a connection string may carry a login. */
+  address(name: string, protocols: readonly string[], raw: string | undefined, allowLogin = false): string | null {
+    if (raw === undefined) return null;
+    const parsed = URL.parse(raw);
+    const hasLogin = parsed !== null && (parsed.username !== "" || parsed.password !== "");
+    if (parsed !== null && protocols.includes(parsed.protocol) && (allowLogin || !hasLogin)) return raw;
+    const schemes = protocols.map((protocol) => `${protocol}//`).join(" or ");
+    this.problems.push(`${name} must be a URL starting with ${schemes}${allowLogin ? "" : ", without a user name or password"}`);
+    return null;
+  }
+
+  /** The market rules and log level, on top of `base`. A minimum above the maximum keeps both of `base`. */
+  runtime(base: RuntimeSettings): RuntimeSettings {
+    const { fundingMin, fundingMax, minLeadMs } = base.marketRules;
+    const logLevel = this.choice("LOG_LEVEL", LOG_LEVELS, base.logLevel);
+    const min = this.integer("MARKET_FUNDING_MIN", between(fundingMin, 1, FUNDING_AMOUNT_LIMIT));
+    const max = this.integer("MARKET_FUNDING_MAX", between(fundingMax, 1, FUNDING_AMOUNT_LIMIT));
+    const lead = this.integer("MARKET_MIN_LEAD_MS", between(minLeadMs, 0, MAX_MIN_LEAD_MS));
+    if (min > max) {
+      this.problems.push("MARKET_FUNDING_MIN must not be greater than MARKET_FUNDING_MAX");
+      return { logLevel, marketRules: { fundingMin, fundingMax, minLeadMs: lead } };
+    }
+    return { logLevel, marketRules: { fundingMin: min, fundingMax: max, minLeadMs: lead } };
+  }
+}
+
+/** A setting that only a local run may leave out, unless `mandatory` demands it in this run as well. */
+function demand(env: Env, isLocal: boolean, name: string, hint: string, mandatory = !isLocal): string | undefined {
+  const value = env.text(name);
+  if (value === undefined && mandatory) {
+    const note = isLocal ? "" : "; only APP_ENV=local may leave it out";
+    env.problems.push(`${name} is required (${hint})${note}`);
+  }
+  return value;
+}
+
+function readAuth(env: Env, isLocal: boolean): AuthConfig {
+  const need = (name: string, hint: string, local: string): string => demand(env, isLocal, name, hint) ?? local;
+  const jwks = need("AUTH_JWKS_URL", "the JWKS URL of the identity provider", LOCAL_AUTH.jwksUrl);
+  return {
+    jwksUrl: env.address("AUTH_JWKS_URL", ["http:", "https:"], jwks) ?? LOCAL_AUTH.jwksUrl,
+    issuer: need("AUTH_ISSUER", "the issuer (iss) of the tokens", LOCAL_AUTH.issuer),
+    audience: need("AUTH_AUDIENCE", "the audience (aud) of the tokens", LOCAL_AUTH.audience),
+    rolesClaim: env.text("AUTH_ROLES_CLAIM") ?? "realm_access.roles",
+    tenantClaim: env.text("AUTH_TENANT_CLAIM") ?? "organization",
+  };
+}
+
+/** Trading and the identity provider that signs the token for it. A deployed service always calls trading; a local one only with TRADING_URL. */
+function readTrading(env: Env, isLocal: boolean): Pick<Config, "trading" | "keycloak"> {
+  const web = ["http:", "https:"];
+  const callsTrading = !isLocal || env.text("TRADING_URL") !== undefined;
+  const tradingUrl = env.address("TRADING_URL", web, demand(env, isLocal, "TRADING_URL", "the base URL of trading's internal API"));
+  const keycloakUrl = env.address("KEYCLOAK_URL", web, demand(env, isLocal, "KEYCLOAK_URL", "the base URL of the identity provider", callsTrading));
+  const realm = demand(env, isLocal, "KEYCLOAK_REALM", "the realm of the identity provider", callsTrading);
+  const clientSecret = demand(env, isLocal, "MARKETS_CLIENT_SECRET", "the secret of the client that asks for trading's token", callsTrading);
+  const clientId = env.text("MARKETS_CLIENT_ID") ?? "markets";
+
+  if (tradingUrl === null) return { trading: null, keycloak: null };
+  const trading = { baseUrl: stripSlashes(tradingUrl) };
+  if (keycloakUrl === null || realm === undefined || clientSecret === undefined) return { trading, keycloak: null };
+  return { trading, keycloak: { url: stripSlashes(keycloakUrl), realm, clientId, clientSecret } };
+}
+
+function readFunding(env: Env): FundingPolicyConfig {
+  const policy: FundingPolicyConfig = {
+    timeoutMs: env.integer("FUNDING_TIMEOUT_MS", between(3000, 100, 60_000)),
+    retries: env.integer("FUNDING_RETRIES", between(2, 0, 10)),
+    circuitFailures: env.integer("FUNDING_CIRCUIT_FAILURES", between(5, 1, 100)),
+    circuitHalfOpenMs: env.integer("FUNDING_CIRCUIT_HALF_OPEN_MS", between(10_000, 1000, 600_000)),
+  };
+  // Another instance may claim an opening once its lease has run out, so a funding call must end well inside the lease.
+  const worstCase = worstFundingCallMs(policy);
+  if (worstCase + FUNDING_LEASE_MARGIN_MS > OPENING_LEASE_MS) {
+    env.problems.push(
+      `FUNDING_TIMEOUT_MS and FUNDING_RETRIES allow a funding call of ${worstCase} ms, which with a margin of ${FUNDING_LEASE_MARGIN_MS} ms does not fit in the ${OPENING_LEASE_MS} ms lease of an opening`,
+    );
+  }
+  return policy;
+}
+
+export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
+  const env = new Env(vars);
+
+  const appEnv = env.text("APP_ENV") ?? "production";
+  if (!/^[a-z][a-z0-9-]{0,31}$/.test(appEnv)) env.problems.push("APP_ENV must be lowercase letters, digits and dashes");
+  const isLocal = appEnv === "local";
+
+  const { logLevel, marketRules } = env.runtime(DEFAULT_RUNTIME_SETTINGS);
+  const auth = readAuth(env, isLocal);
+  const { trading, keycloak } = readTrading(env, isLocal);
+  const funding = readFunding(env);
+
+  const databaseUrl = env.address("DATABASE_URL", ["postgres:", "postgresql:"], demand(env, isLocal, "DATABASE_URL", "the connection string of the PostgreSQL database"), true);
+  const natsUrl = env.address("NATS_URL", ["nats:", "tls:"], demand(env, isLocal, "NATS_URL", "the address of the NATS server"));
+  const fakeFundingMode = env.choice("FAKE_FUNDING_MODE", FAKE_FUNDING_MODES, "funded");
+  if (!isLocal && env.text("FAKE_FUNDING_MODE") !== undefined) env.problems.push("FAKE_FUNDING_MODE is only allowed with APP_ENV=local");
 
   const config: Config = {
     appEnv,
     isLocal,
-    port: integer("PORT", 8080, 1, 65535),
-    logLevel: runtime.logLevel,
-    marketRules: runtime.marketRules,
+    port: env.integer("PORT", between(8080, 1, 65535)),
+    logLevel,
+    marketRules,
     auth,
     trading,
     keycloak,
     funding,
     fakeFundingMode,
-    outboxPollMs: integer("OUTBOX_POLL_MS", 300, 50, 60_000),
-    streamMaxAgeDays: integer("STREAM_MAX_AGE_DAYS", DEFAULT_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS),
-    openingRetryIntervalMs: integer("OPENING_RETRY_INTERVAL_MS", 5000, 100, 600_000),
-    // Nobody routes traffic to a local run, so it does not wait.
-    shutdownDelayMs: integer("SHUTDOWN_DELAY_MS", isLocal ? 0 : 5000, 0, MAX_SHUTDOWN_DELAY_MS),
+    databaseUrl,
+    databasePoolMax: env.integer("DATABASE_POOL_MAX", between(5, 1, 50)),
+    natsUrl,
+    outboxPollMs: env.integer("OUTBOX_POLL_MS", between(300, 50, 60_000)),
+    streamMaxAgeDays: env.integer("STREAM_MAX_AGE_DAYS", between(DEFAULT_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS)),
+    openingRetryIntervalMs: env.integer("OPENING_RETRY_INTERVAL_MS", between(5000, 100, 600_000)),
+    // Nobody sends traffic to a local run, so it has nothing to wait for.
+    shutdownDelayMs: env.integer("SHUTDOWN_DELAY_MS", between(isLocal ? 0 : 5000, 0, MAX_SHUTDOWN_DELAY_MS)),
   };
-  if (problems.length > 0) throw new ConfigError(problems);
+  if (env.problems.length > 0) throw new ConfigError(env.problems);
   return config;
-}
-
-/** The startup values of the runtime settings. */
-export function runtimeSettingsOf(config: Config): RuntimeSettings {
-  return { logLevel: config.logLevel, marketRules: { ...config.marketRules } };
 }

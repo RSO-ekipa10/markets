@@ -1,0 +1,329 @@
+import pg from "pg";
+import type { CloudEvent } from "../../domain/events.js";
+import type { Market, MarketStatus, Outcome } from "../../domain/market.js";
+import { isTenantId, tenantSchemaIdentifier } from "../../domain/tenant.js";
+import type {
+  InboxRepository,
+  Logger,
+  MarketRepository,
+  OutboxRepository,
+  OutboxRow,
+  PendingOpening,
+  PendingOpeningRepository,
+  SharedRepositories,
+  Store,
+  TenantRegistry,
+  TenantRepositories,
+  TenantStore,
+} from "../../usecases/ports.js";
+import { provisionTenantSchema } from "./migrate.js";
+
+/** A pool, or a connection that belongs to one open transaction. */
+type Db = Pick<pg.Pool, "query">;
+
+/** Advisory lock that lets one relay at a time claim outbox rows. The migration lock (migrate.ts) is the number before. */
+export const OUTBOX_RELAY_LOCK_KEY = 727_002;
+
+/** A stored error text is cut here, so a long message cannot bloat a row. */
+const ERROR_TEXT_LIMIT = 2000;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const quiet: Logger = { info: () => undefined, warn: () => undefined, error: () => undefined };
+
+const affected = (result: pg.QueryResult): number => result.rowCount ?? 0;
+
+const clip = (text: string): string => text.slice(0, ERROR_TEXT_LIMIT);
+
+// Shared tables are always named with the prefix "shared."; a tenant's tables with the quoted schema name that
+// tenantSchemaIdentifier builds from a validated tenant id. Request text never becomes part of a statement.
+
+// ---------------------------------------------------------------------------------------------------------------
+// Outbox
+
+type OutboxColumns = {
+  id: string; aggregate_id: string; subject: string; type: string; payload: CloudEvent<unknown>;
+  created_at: Date; published_at: Date | null; attempts: number; last_error: string | null;
+};
+
+function outboxRowOf(row: OutboxColumns): OutboxRow {
+  return {
+    id: row.id, aggregateId: row.aggregate_id, subject: row.subject, type: row.type, payload: row.payload,
+    createdAt: row.created_at, publishedAt: row.published_at, attempts: row.attempts, lastError: row.last_error,
+  };
+}
+
+function outboxOver(db: Db): OutboxRepository {
+  return {
+    async add(message) {
+      await db.query("INSERT INTO shared.outbox (id, aggregate_id, subject, type, payload, created_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6)", [
+        message.id, message.aggregateId, message.subject, message.type, JSON.stringify(message.payload), message.createdAt,
+      ]);
+    },
+    async claimBatch(max) {
+      // The lock lives as long as the caller's transaction and is dropped with it, also when the connection dies, so a
+      // crashed relay cannot hold it. It must not be taken outside a transaction: it would be gone before the SELECT.
+      const lock = await db.query<{ got: boolean }>("SELECT pg_try_advisory_xact_lock($1) AS got", [OUTBOX_RELAY_LOCK_KEY]);
+      if (lock.rows[0]?.got !== true) return [];
+      const unsent = await db.query<OutboxColumns>(
+        "SELECT * FROM shared.outbox WHERE published_at IS NULL ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED",
+        [max],
+      );
+      return unsent.rows.map(outboxRowOf);
+    },
+    async markPublished(id, when) {
+      await db.query("UPDATE shared.outbox SET published_at = $2 WHERE id = $1", [id, when]);
+    },
+    async markFailed(id, reason) {
+      await db.query("UPDATE shared.outbox SET attempts = attempts + 1, last_error = $2 WHERE id = $1", [id, clip(reason)]);
+    },
+    async purgePublished(cutoff) {
+      return affected(await db.query("DELETE FROM shared.outbox WHERE published_at < $1", [cutoff]));
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Inbox
+
+function inboxOver(db: Db): InboxRepository {
+  return {
+    async record(item) {
+      const written = await db.query(
+        "INSERT INTO shared.inbox (consumer, event_id, event_type, processed_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        [item.consumer, item.eventId, item.eventType, item.processedAt],
+      );
+      return affected(written) === 1;
+    },
+    async purge(cutoff) {
+      return affected(await db.query("DELETE FROM shared.inbox WHERE processed_at < $1", [cutoff]));
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Tenant registry
+
+/** `provision` creates a schema and takes a transaction-bound lock, so it only works on a connection inside a transaction. */
+function registryOver(db: Db, withinTransaction: boolean, logger: Logger): TenantRegistry {
+  return {
+    async provision(tenantId, now) {
+      if (!withinTransaction) throw new Error("A tenant is provisioned inside a transaction only");
+      await provisionTenantSchema(db, tenantId, now, logger);
+    },
+    async isRegistered(id) {
+      if (!isTenantId(id)) return false;
+      const found = await db.query("SELECT 1 FROM shared.tenant_registry WHERE tenant_id = $1", [id.toLowerCase()]);
+      return affected(found) > 0;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pending openings
+
+type PendingColumns = {
+  tenant_id: string; market_id: string; correlation_id: string; causation_id: string; attempts: number;
+  next_attempt_at: Date; lease_until: Date | null; last_error: string | null; created_at: Date;
+};
+
+const PENDING_COLUMNS = "tenant_id, market_id, correlation_id, causation_id, attempts, next_attempt_at, lease_until, last_error, created_at";
+
+const pendingOpeningOf = (row: PendingColumns): PendingOpening => ({
+  tenantId: row.tenant_id, marketId: row.market_id, correlationId: row.correlation_id, causationId: row.causation_id,
+  attempts: row.attempts, nextAttemptAt: row.next_attempt_at, leaseUntil: row.lease_until, lastError: row.last_error,
+  createdAt: row.created_at,
+});
+
+function pendingOpeningsOver(db: Db): PendingOpeningRepository {
+  return {
+    async add(row) {
+      // A plain INSERT: a market has at most one row while it is opening, and a second one is a bug that should fail.
+      await db.query(
+        `INSERT INTO shared.pending_openings (tenant_id, market_id, correlation_id, causation_id, next_attempt_at, lease_until, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $5, $5)`,
+        [row.tenantId, row.marketId, row.correlationId, row.causationId, row.now, row.leaseUntil],
+      );
+    },
+    async remove(tenantId, marketId) {
+      await db.query("DELETE FROM shared.pending_openings WHERE tenant_id = $1 AND market_id = $2", [tenantId, marketId]);
+    },
+    async reschedule(tenantId, marketId, retryAt, reason) {
+      // The port has no clock; updated_at takes the database's time, which is only informative.
+      await db.query(
+        `UPDATE shared.pending_openings
+            SET attempts = attempts + 1, next_attempt_at = $3, lease_until = NULL, last_error = $4, updated_at = now()
+          WHERE tenant_id = $1 AND market_id = $2`,
+        [tenantId, marketId, retryAt, clip(reason)],
+      );
+    },
+    async claim(max, until, at) {
+      // Select and lease in one statement. SKIP LOCKED passes rows another claim is working on right now, and a row
+      // leased and committed in between fails the WHERE again when it is re-read under its lock, so no row goes to
+      // two workers. The due time stays, because it orders the claims.
+      const claimed = await db.query<PendingColumns>(
+        `UPDATE shared.pending_openings SET lease_until = $2, updated_at = $3
+          WHERE (tenant_id, market_id) IN (
+                  SELECT tenant_id, market_id FROM shared.pending_openings
+                   WHERE next_attempt_at <= $3 AND (lease_until IS NULL OR lease_until <= $3)
+                   ORDER BY next_attempt_at, tenant_id, market_id
+                   LIMIT $1
+                   FOR UPDATE SKIP LOCKED)
+        RETURNING ${PENDING_COLUMNS}`,
+        [max, until, at],
+      );
+      // RETURNING has no order of its own.
+      return claimed.rows.map(pendingOpeningOf).sort((a, b) => a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime());
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Markets
+
+type MarketColumns = {
+  id: string; tenant_id: string; question: string; description: string; close_time: Date;
+  /** pg returns numeric as text. */
+  starting_price: string;
+  funding_amount: number; status: MarketStatus; outcome: Outcome | null; version: number; created_by: string;
+  created_at: Date; updated_at: Date; opened_at: Date | null; closed_at: Date | null; closed_by: string | null;
+  resolved_at: Date | null; resolved_by: string | null;
+};
+
+/** Every column of the table in insert order; `valuesOf` below lists the values in the same order. */
+const MARKET_COLUMNS = [
+  "id", "tenant_id", "question", "description", "close_time", "starting_price", "funding_amount", "status", "outcome",
+  "version", "created_by", "created_at", "updated_at", "opened_at", "closed_at", "closed_by", "resolved_at", "resolved_by",
+] as const;
+
+const SELECT_LIST = MARKET_COLUMNS.join(", ");
+const PLACEHOLDERS = MARKET_COLUMNS.map((_, index) => `$${index + 1}`).join(", ");
+
+const valuesOf = (m: Market): unknown[] => [
+  m.id, m.tenantId, m.question, m.description, m.closeTime, m.startingPrice, m.fundingAmount, m.status, m.outcome,
+  m.version, m.createdBy, m.createdAt, m.updatedAt, m.openedAt, m.closedAt, m.closedBy, m.resolvedAt, m.resolvedBy,
+];
+
+const marketOf = (row: MarketColumns): Market => ({
+  id: row.id, tenantId: row.tenant_id, question: row.question, description: row.description, closeTime: row.close_time,
+  startingPrice: Number(row.starting_price), fundingAmount: row.funding_amount, status: row.status, outcome: row.outcome,
+  version: row.version, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
+  openedAt: row.opened_at, closedAt: row.closed_at, closedBy: row.closed_by, resolvedAt: row.resolved_at, resolvedBy: row.resolved_by,
+});
+
+function marketsOver(db: Db, tenantId: string): MarketRepository {
+  const table = `${tenantSchemaIdentifier(tenantId)}.markets`;
+  return {
+    async insert(market) {
+      await db.query(`INSERT INTO ${table} (${SELECT_LIST}) VALUES (${PLACEHOLDERS})`, valuesOf(market));
+    },
+    async findById(id, options) {
+      // Something that is no UUID is no id; asking would only make the driver raise a type error.
+      if (!UUID.test(id)) return null;
+      const lock = options?.lock === true ? " FOR UPDATE" : "";
+      const found = await db.query<MarketColumns>(`SELECT ${SELECT_LIST} FROM ${table} WHERE id = $1${lock}`, [id]);
+      const row = found.rows[0];
+      return row === undefined ? null : marketOf(row);
+    },
+    async list({ statuses, limit, beforeId }) {
+      if (beforeId !== null && !UUID.test(beforeId)) return [];
+      const found = await db.query<MarketColumns>(
+        `SELECT ${SELECT_LIST} FROM ${table} WHERE status = ANY($1::text[]) AND ($3::uuid IS NULL OR id < $3::uuid) ORDER BY id DESC LIMIT $2`,
+        [[...statuses], limit, beforeId],
+      );
+      return found.rows.map(marketOf);
+    },
+    async update(market, expected) {
+      // Compare and swap on status and version (DM-04, DM-19): of two writers that read the same row, one matches.
+      const written = await db.query(
+        `UPDATE ${table}
+            SET status = $4, outcome = $5, version = $6, updated_at = $7,
+                opened_at = $8, closed_at = $9, closed_by = $10, resolved_at = $11, resolved_by = $12
+          WHERE id = $1 AND status = $2 AND version = $3`,
+        [
+          market.id, expected.status, expected.version,
+          market.status, market.outcome, market.version, market.updatedAt,
+          market.openedAt, market.closedAt, market.closedBy, market.resolvedAt, market.resolvedBy,
+        ],
+      );
+      return affected(written) === 1;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The store
+
+function sharedOver(db: Db, withinTransaction: boolean, logger: Logger): SharedRepositories {
+  return {
+    outbox: outboxOver(db),
+    inbox: inboxOver(db),
+    tenants: registryOver(db, withinTransaction, logger),
+    pendingOpenings: pendingOpeningsOver(db),
+  };
+}
+
+function tenantOver(db: Db, withinTransaction: boolean, tenantId: string, logger: Logger): TenantRepositories {
+  return { ...sharedOver(db, withinTransaction, logger), markets: marketsOver(db, tenantId) };
+}
+
+export class PostgresStore implements Store {
+  readonly repositories: SharedRepositories;
+  /** A registration is never undone, so a tenant found once is not looked up again. */
+  private readonly known = new Set<string>();
+
+  constructor(
+    private readonly pool: pg.Pool,
+    private readonly logger: Logger = quiet,
+  ) {
+    this.repositories = sharedOver(pool, false, logger);
+  }
+
+  transaction<T>(work: (repositories: SharedRepositories) => Promise<T>): Promise<T> {
+    return this.withTransaction((connection) => work(sharedOver(connection, true, this.logger)));
+  }
+
+  async forTenant(tenantId: string): Promise<TenantStore | null> {
+    if (!isTenantId(tenantId)) return null;
+    const id = tenantId.toLowerCase();
+    if (!this.known.has(id)) {
+      if (!(await this.repositories.tenants.isRegistered(id))) return null;
+      this.known.add(id);
+    }
+    return {
+      tenantId: id,
+      repositories: tenantOver(this.pool, false, id, this.logger),
+      transaction: (work) => this.withTransaction((connection) => work(tenantOver(connection, true, id, this.logger))),
+    };
+  }
+
+  async ping(): Promise<void> {
+    await this.pool.query("SELECT 1");
+  }
+
+  /** BEGIN, the work and COMMIT on one connection; any throw rolls back. */
+  private async withTransaction<T>(work: (connection: pg.PoolClient) => Promise<T>): Promise<T> {
+    const connection = await this.pool.connect();
+    try {
+      await connection.query("BEGIN");
+      const result = await work(connection);
+      await connection.query("COMMIT");
+      return result;
+    } catch (error) {
+      await connection.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+}
+
+/**
+ * The connection pool. A server that drops an idle connection makes the pool emit "error", which would end the
+ * process if nobody listened; here it is logged and the pool connects again when it is next needed.
+ */
+export function createPool(connectionString: string, max: number, logger: Logger = quiet): pg.Pool {
+  const pool = new pg.Pool({ connectionString, max, connectionTimeoutMillis: 3000, idleTimeoutMillis: 30_000 });
+  pool.on("error", (error) => logger.warn({ err: error }, "An idle database connection failed"));
+  return pool;
+}

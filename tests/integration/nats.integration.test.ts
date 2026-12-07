@@ -1,0 +1,360 @@
+import { AckPolicy, DeliverPolicy, JetStreamApiCodes, JetStreamApiError, RetentionPolicy, StorageType, jetstream, jetstreamManager } from "@nats-io/jetstream";
+import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
+import { connect, nanos } from "@nats-io/transport-node";
+import type { NatsConnection } from "@nats-io/transport-node";
+import { GenericContainer, Wait } from "testcontainers";
+import type { StartedTestContainer } from "testcontainers";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { NatsEventPublisher, STREAM_NAME } from "../../src/adapters/nats/nats-event-publisher.js";
+import { CONSUMER_NAME, TENANTS_STREAM, TENANT_CREATED_FILTER, TenantCreatedConsumer } from "../../src/adapters/nats/tenant-created-consumer.js";
+import { streamMaxAgeMs } from "../../src/adapters/retention.js";
+import { EVENT_SOURCE, eventSubject, eventType, marketSubject } from "../../src/domain/events.js";
+import type { CloudEvent } from "../../src/domain/events.js";
+import { TENANT_CREATED_TYPE } from "../../src/domain/tenant.js";
+import type { TenantCreatedNotice } from "../../src/domain/tenant.js";
+import type { ProvisionTenantResult, ProvisionTenantUseCase } from "../../src/usecases/use-cases.js";
+import { RecordingLogger, TENANT_A, TENANT_B } from "../support/fakes.js";
+
+// Needs a running Docker daemon: `npm run test:integration`. The calls to the broker are what the adapters consist of,
+// so these tests run against a real NATS server with JetStream.
+
+let container: StartedTestContainer;
+let url: string;
+let connection: NatsConnection;
+let manager: JetStreamManager;
+let streams: JetStreamClient;
+
+beforeAll(async () => {
+  container = await new GenericContainer("nats:2.15.2-alpine")
+    .withCommand(["--jetstream"])
+    .withExposedPorts(4222)
+    .withWaitStrategy(Wait.forLogMessage(/Server is ready/))
+    .start();
+  url = `nats://${container.getHost()}:${String(container.getMappedPort(4222))}`;
+  connection = await connect({ servers: url });
+  manager = await jetstreamManager(connection);
+  streams = jetstream(connection);
+}, 180_000);
+
+afterAll(async () => {
+  await connection?.drain().catch(() => undefined);
+  await container?.stop();
+});
+
+async function waitUntil(condition: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error("the condition did not hold in time");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+const isMissing = (error: unknown): boolean => error instanceof JetStreamApiError && error.apiError().err_code === JetStreamApiCodes.StreamNotFound;
+
+async function deleteStream(name: string): Promise<void> {
+  try {
+    await manager.streams.delete(name);
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
+}
+
+/** The stream of the tenants service, as it creates it. */
+const createTenantsStream = (): Promise<unknown> =>
+  manager.streams.add({ name: TENANTS_STREAM, subjects: ["chance.tenants.>"], retention: RetentionPolicy.Limits, storage: StorageType.File });
+
+const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(typeof value === "string" ? value : JSON.stringify(value));
+
+// A max age other than the default shows that the configured value is the one that reaches the stream.
+const MAX_AGE_MS = streamMaxAgeMs(45);
+
+describe("NatsEventPublisher", () => {
+  const logger = new RecordingLogger();
+  let publisher: NatsEventPublisher;
+  const publisherWith = (maxAgeMs = MAX_AGE_MS, address = url): NatsEventPublisher => (publisher = new NatsEventPublisher({ url: address, logger, maxAgeMs }));
+
+  const marketClosed = (id: string, tenantId = TENANT_A): CloudEvent<unknown> => ({
+    specversion: "1.0",
+    id,
+    source: EVENT_SOURCE,
+    type: eventType("MarketClosed"),
+    subject: marketSubject("018f3c1e-7a00-7000-8000-000000000123"),
+    time: "2026-11-01T10:00:00.000Z",
+    datacontenttype: "application/json",
+    tenantid: tenantId,
+    correlationid: "corr-1",
+    causationid: "req-1",
+    data: { marketId: "018f3c1e-7a00-7000-8000-000000000123", version: 3, closedAt: "2026-11-01T10:00:00.000Z", closedBy: "admin-1" },
+  });
+
+  beforeEach(async () => {
+    logger.lines.length = 0;
+    await deleteStream(STREAM_NAME);
+    publisherWith();
+  });
+  afterEach(async () => {
+    await publisher.close();
+  });
+
+  it("creates the stream MARKETS with the configured max age when it connects", async () => {
+    await publisher.ready();
+
+    const { config, state } = await manager.streams.info(STREAM_NAME);
+    expect(config).toMatchObject({
+      name: "MARKETS",
+      subjects: ["chance.markets.>"],
+      retention: RetentionPolicy.Limits,
+      storage: StorageType.File,
+      max_age: nanos(MAX_AGE_MS),
+      duplicate_window: nanos(120_000),
+    });
+    expect(state.messages).toBe(0);
+  });
+
+  it("brings a stream that exists to the configured max age and keeps its messages", async () => {
+    await publisherWith(streamMaxAgeMs(30)).ready();
+    await publisher.publish(eventSubject("MarketClosed", TENANT_A), marketClosed("018f3c1e-7a00-7000-8000-000000000e01"), "018f3c1e-7a00-7000-8000-000000000e01");
+    await publisher.close();
+
+    await publisherWith(MAX_AGE_MS).ready();
+
+    const { config, state } = await manager.streams.info(STREAM_NAME);
+    expect(config.max_age).toBe(nanos(MAX_AGE_MS));
+    expect(state.messages).toBe(1);
+  });
+
+  it("publishes the event as JSON on its subject and stores a repeated message id once", async () => {
+    const event = marketClosed("018f3c1e-7a00-7000-8000-000000000e02", TENANT_B);
+    const subject = eventSubject("MarketClosed", TENANT_B);
+
+    await publisher.publish(subject, event, event.id);
+    await publisher.publish(subject, event, event.id);
+
+    const { state } = await manager.streams.info(STREAM_NAME);
+    expect(state.messages).toBe(1);
+    const stored = await manager.streams.getMessage(STREAM_NAME, { seq: 1 });
+    expect(stored?.subject).toBe(`chance.markets.MarketClosed.${TENANT_B}`);
+    expect(stored?.json()).toEqual(event);
+    expect(stored?.header.get("Nats-Msg-Id")).toBe(event.id);
+  });
+
+  it("keeps the events of two ids apart", async () => {
+    await publisher.publish(eventSubject("MarketClosed", TENANT_A), marketClosed("018f3c1e-7a00-7000-8000-000000000e03"), "018f3c1e-7a00-7000-8000-000000000e03");
+    await publisher.publish(eventSubject("MarketClosed", TENANT_A), marketClosed("018f3c1e-7a00-7000-8000-000000000e04"), "018f3c1e-7a00-7000-8000-000000000e04");
+
+    expect((await manager.streams.info(STREAM_NAME)).state.messages).toBe(2);
+  });
+
+  it("connects again on the next publish after the connection was closed", async () => {
+    await publisher.ready();
+    await publisher.close();
+
+    await publisher.publish(eventSubject("MarketClosed", TENANT_A), marketClosed("018f3c1e-7a00-7000-8000-000000000e05"), "018f3c1e-7a00-7000-8000-000000000e05");
+
+    expect((await manager.streams.info(STREAM_NAME)).state.messages).toBe(1);
+  });
+
+  it("opens one connection when several publishes start together", async () => {
+    const connects = (): number => logger.messages("info").filter((message) => message === "Connected to NATS and prepared the stream").length;
+    const before = connects();
+
+    await Promise.all(
+      [6, 7, 8].map((n) => publisher.publish(eventSubject("MarketClosed", TENANT_A), marketClosed(`018f3c1e-7a00-7000-8000-000000000e0${String(n)}`), `018f3c1e-7a00-7000-8000-000000000e0${String(n)}`)),
+    );
+
+    expect((await manager.streams.info(STREAM_NAME)).state.messages).toBe(3);
+    expect(connects() - before).toBe(1);
+  });
+
+  it("rejects while the broker cannot be reached, so that the event stays in the outbox", async () => {
+    const unreachable = publisherWith(MAX_AGE_MS, "nats://127.0.0.1:1");
+
+    await expect(unreachable.publish(eventSubject("MarketClosed", TENANT_A), marketClosed("018f3c1e-7a00-7000-8000-000000000e09"), "x")).rejects.toThrow();
+    await expect(unreachable.ready()).rejects.toThrow();
+  });
+});
+
+/** Stands in for the use case: records what it is given, and can fail or wait on demand. */
+class Provisioning implements ProvisionTenantUseCase {
+  readonly notices: TenantCreatedNotice[] = [];
+  failures = 0;
+  gate: Promise<void> | null = null;
+  async execute(notice: TenantCreatedNotice): Promise<ProvisionTenantResult> {
+    this.notices.push(notice);
+    if (this.failures > 0) {
+      this.failures -= 1;
+      throw new Error("database is down");
+    }
+    await this.gate;
+    return "provisioned";
+  }
+}
+
+describe("TenantCreatedConsumer", () => {
+  const logger = new RecordingLogger();
+  let provisioning: Provisioning;
+  let consumer: TenantCreatedConsumer;
+  const startConsumer = (options: { ackWaitMs?: number; redeliverDelayMs?: number; retryDelayMs?: number } = {}): void => {
+    consumer = new TenantCreatedConsumer({ url, provision: provisioning, logger, redeliverDelayMs: 50, retryDelayMs: 100, ...options });
+    consumer.start();
+  };
+
+  const event = (id: string, tenantId: string, changes: Record<string, unknown> = {}): Record<string, unknown> => ({
+    specversion: "1.0",
+    id,
+    source: "/chance/tenants",
+    type: TENANT_CREATED_TYPE,
+    subject: `tenant/${tenantId}`,
+    time: "2026-11-01T10:00:00.000Z",
+    datacontenttype: "application/json",
+    tenantid: tenantId,
+    correlationid: "corr-1",
+    causationid: "req-1",
+    data: { tenantId, name: "Acme", slug: "acme", createdAt: "2026-11-01T10:00:00.000Z" },
+    ...changes,
+  });
+  const publish = (body: unknown, tenantId = TENANT_A, name = "TenantCreated") =>
+    streams.publish(`chance.tenants.${name}.${tenantId}`, bytes(body), { msgID: typeof body === "object" && body !== null && "id" in body ? String(body.id) : undefined });
+  const eventIdsSeen = (): string[] => provisioning.notices.map((notice) => notice.eventId);
+  const pendingAtBroker = async (): Promise<number> => {
+    const info = await manager.consumers.info(TENANTS_STREAM, CONSUMER_NAME);
+    return info.num_pending + info.num_ack_pending;
+  };
+
+  const E1 = "018f3c1e-7a00-7000-8000-000000000f01";
+  const E2 = "018f3c1e-7a00-7000-8000-000000000f02";
+  const E3 = "018f3c1e-7a00-7000-8000-000000000f03";
+
+  beforeEach(async () => {
+    logger.lines.length = 0;
+    await deleteStream(TENANTS_STREAM);
+    await createTenantsStream();
+    provisioning = new Provisioning();
+  });
+  afterEach(async () => {
+    await consumer?.stop();
+  });
+
+  it("declares the durable consumer, reads the events that were there before it started and acknowledges them", async () => {
+    await publish(event(E1, TENANT_A));
+    await publish(event(E2, TENANT_B), TENANT_B);
+
+    startConsumer();
+    await waitUntil(() => provisioning.notices.length === 2);
+    await waitUntil(async () => (await pendingAtBroker()) === 0);
+
+    expect(provisioning.notices).toEqual([
+      { eventId: E1, eventType: TENANT_CREATED_TYPE, tenantId: TENANT_A, correlationId: "corr-1" },
+      { eventId: E2, eventType: TENANT_CREATED_TYPE, tenantId: TENANT_B, correlationId: "corr-1" },
+    ]);
+    const { config } = await manager.consumers.info(TENANTS_STREAM, CONSUMER_NAME);
+    expect(config).toMatchObject({
+      durable_name: "markets",
+      ack_policy: AckPolicy.Explicit,
+      deliver_policy: DeliverPolicy.All,
+      filter_subject: TENANT_CREATED_FILTER,
+      max_deliver: -1,
+      max_ack_pending: 10,
+    });
+  });
+
+  it("brings a consumer that exists to the settings of the service", async () => {
+    await manager.consumers.add(TENANTS_STREAM, { durable_name: CONSUMER_NAME, ack_policy: AckPolicy.Explicit, ack_wait: nanos(5000), filter_subject: "chance.tenants.>", max_ack_pending: 100 });
+
+    startConsumer({ ackWaitMs: 20_000 });
+    await publish(event(E1, TENANT_A));
+    await waitUntil(() => provisioning.notices.length === 1);
+
+    const { config } = await manager.consumers.info(TENANTS_STREAM, CONSUMER_NAME);
+    expect(config).toMatchObject({ ack_wait: nanos(20_000), filter_subject: TENANT_CREATED_FILTER, max_ack_pending: 10 });
+  });
+
+  it("reads only TenantCreated, and takes events that are published while it runs", async () => {
+    startConsumer();
+    await waitUntil(() => logger.messages("info").includes("Reading TenantCreated events"));
+
+    await publish({ ...event(E1, TENANT_A), type: "si.chance.tenants.MemberJoined.v1" }, TENANT_A, "MemberJoined");
+    await publish(event(E2, TENANT_A));
+
+    await waitUntil(() => provisioning.notices.length === 1);
+    expect(eventIdsSeen()).toEqual([E2]);
+  });
+
+  it("logs a poison message and acknowledges it, and goes on with the next one", async () => {
+    await streams.publish(`chance.tenants.TenantCreated.${TENANT_A}`, bytes("{this is not json"));
+    await publish(event(E1, TENANT_A, { specversion: "0.3" }));
+    await publish(event(E2, TENANT_A));
+
+    startConsumer();
+    await waitUntil(() => provisioning.notices.length === 1);
+    await waitUntil(async () => (await pendingAtBroker()) === 0);
+
+    expect(eventIdsSeen()).toEqual([E2]);
+    expect(logger.messages("warn").filter((message) => message?.startsWith("A message of the TENANTS stream"))).toHaveLength(2);
+  });
+
+  it("is given a message again after the use case failed, and then acknowledges it", async () => {
+    provisioning.failures = 1;
+    await publish(event(E1, TENANT_A));
+
+    startConsumer();
+    await waitUntil(() => provisioning.notices.length === 2);
+    await waitUntil(async () => (await pendingAtBroker()) === 0);
+
+    expect(eventIdsSeen()).toEqual([E1, E1]);
+  });
+
+  it("handles messages one at a time, in order, and finishes the one in hand when it is stopped", async () => {
+    let open: () => void = () => undefined;
+    provisioning.gate = new Promise<void>((resolve) => (open = resolve));
+    await publish(event(E1, TENANT_A));
+    await publish(event(E2, TENANT_B), TENANT_B);
+    startConsumer();
+    await waitUntil(() => provisioning.notices.length === 1);
+
+    let stopped = false;
+    const stopping = consumer.stop().then(() => (stopped = true));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(stopped).toBe(false);
+    open();
+    await stopping;
+
+    expect(eventIdsSeen()).toEqual([E1]);
+    // The message in hand was acknowledged; the one behind it was not taken.
+    expect((await manager.consumers.info(TENANTS_STREAM, CONSUMER_NAME)).num_ack_pending).toBe(0);
+  });
+
+  it("waits for a TENANTS stream that does not exist yet, and reads it once it does", async () => {
+    await deleteStream(TENANTS_STREAM);
+
+    startConsumer();
+    await waitUntil(() => logger.messages("warn").includes("The TenantCreated consumer failed; trying again"));
+    await createTenantsStream();
+    await publish(event(E1, TENANT_A));
+
+    await waitUntil(() => provisioning.notices.length === 1);
+  });
+
+  it("goes on reading after the TENANTS stream was deleted and created again", async () => {
+    startConsumer();
+    await publish(event(E1, TENANT_A));
+    await waitUntil(() => provisioning.notices.length === 1);
+
+    await deleteStream(TENANTS_STREAM);
+    await createTenantsStream();
+    await publish(event(E3, TENANT_B), TENANT_B);
+
+    await waitUntil(() => provisioning.notices.length === 2, 20_000);
+    expect(eventIdsSeen()).toEqual([E1, E3]);
+  });
+
+  it("can be started again after it was stopped", async () => {
+    startConsumer();
+    await consumer.stop();
+    await publish(event(E1, TENANT_A));
+
+    consumer.start();
+
+    await waitUntil(() => provisioning.notices.length === 1);
+  });
+});

@@ -1,40 +1,40 @@
-import {
-  BrokenCircuitError,
-  ConsecutiveBreaker,
-  ExponentialBackoff,
-  IsolatedCircuitError,
-  TaskCancelledError,
-  TimeoutStrategy,
-  circuitBreaker,
-  handleWhen,
-  retry,
-  timeout,
-  wrap,
-} from "cockatiel";
-import { FUNDING_RETRY_MAX_DELAY_MS } from "../../config.js";
-import type { FundingPolicyConfig } from "../../config.js";
 import type { FundingClient, FundingRequest, FundingResult, Logger } from "../../usecases/ports.js";
 import { TokenUnavailable } from "./token-provider.js";
 import type { AccessTokenSource } from "./token-provider.js";
+import { FUNDING_RETRY_MAX_DELAY_MS } from "../../config.js";
+import type { FundingPolicyConfig } from "../../config.js";
+import {
+  retry,
+  wrap,
+  timeout,
+  TimeoutStrategy,
+  circuitBreaker,
+  ConsecutiveBreaker,
+  BrokenCircuitError,
+  IsolatedCircuitError,
+  TaskCancelledError,
+  ExponentialBackoff,
+  handleWhen,
+} from "cockatiel";
 
 export interface TradingFundingClientOptions {
+  tokens: AccessTokenSource;
+  logger: Logger;
+  policy: FundingPolicyConfig;
   /** Base URL of trading's internal API, for example http://trading:8081. */
   baseUrl: string;
-  tokens: AccessTokenSource;
-  policy: FundingPolicyConfig;
-  logger: Logger;
   fetch?: typeof fetch;
-  /** Wait before the first repeat; the waits grow with jitter up to `retryMaxDelayMs`. Default 250. */
-  retryInitialDelayMs?: number;
   /** Default FUNDING_RETRY_MAX_DELAY_MS. */
   retryMaxDelayMs?: number;
+  /** Wait before the first repeat; the waits grow with jitter up to `retryMaxDelayMs`. Default 250. */
+  retryInitialDelayMs?: number;
 }
 
-const ENDPOINT = "/v1/internal/market-funding";
-const INSUFFICIENT_CREDITS_CODE = "insufficient_credits";
-const INSUFFICIENT_CREDITS_TYPE = "urn:chance:problem:insufficient-credits";
+const FUNDING_PATH = "/v1/internal/market-funding";
+const CREDITS_PROBLEM_CODE = "insufficient_credits";
+const CREDITS_PROBLEM_TYPE = "urn:chance:problem:insufficient-credits";
 /** A 409 while the first call with the same Idempotency-Key is still running: a wait, not a refusal. */
-const IN_PROGRESS_CODE = "idempotency_in_progress";
+const STILL_RUNNING_CODE = "idempotency_in_progress";
 /** Without a token nothing is sent; a caller is told to come back after this many seconds. */
 const NO_TOKEN_RETRY_AFTER_SECONDS = 5;
 /** How much of trading's text is kept for logs and for the detail of a refusal. */
@@ -44,9 +44,10 @@ const BODY_MAX_LENGTH = 8192;
 
 /** An answer that says "not now": the same call may work a moment later. */
 class RetryableStatus extends Error {
+  override readonly name = "RetryableStatus";
+
   constructor(readonly status: number) {
     super(`trading answered ${status}`);
-    this.name = "RetryableStatus";
   }
 }
 
@@ -55,7 +56,7 @@ const isTimeoutOrAbort = (error: unknown): boolean => error instanceof Error && 
 /** Worth another attempt: trading was not reached, was too slow, or said it cannot take the call now. */
 function isRetryable(error: unknown): boolean {
   // fetch rejects with a TypeError when the network fails.
-  return error instanceof RetryableStatus || error instanceof TaskCancelledError || error instanceof TypeError || isTimeoutOrAbort(error);
+  return [RetryableStatus, TaskCancelledError, TypeError].some((type) => error instanceof type) || isTimeoutOrAbort(error);
 }
 
 /** A short text for the log and for the reason of an unknown outcome. It never holds a token. */
@@ -67,37 +68,53 @@ function describeFailure(error: unknown): string {
     const code = typeof cause === "object" && cause !== null && "code" in cause ? String(cause.code) : error.message;
     return `trading cannot be reached (${code})`;
   }
-  return error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 300) : String(error).slice(0, 300);
+  const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  return text.slice(0, 300);
 }
 
-interface ProblemFields {
+interface Problem {
   code: string | null;
   type: string | null;
   text: string | null;
 }
 
+const NO_PROBLEM: Problem = { code: null, type: null, text: null };
+
 /** The code, type and text of an RFC 9457 body. A body that is not one gives nulls. */
-async function readProblem(response: Response): Promise<ProblemFields> {
-  const nothing: ProblemFields = { code: null, type: null, text: null };
+async function readProblem(response: Response): Promise<Problem> {
+  let body: unknown;
   try {
-    const body: unknown = JSON.parse((await response.text()).slice(0, BODY_MAX_LENGTH));
-    if (typeof body !== "object" || body === null || Array.isArray(body)) return nothing;
-    const field = (name: string): string | null => {
-      const value = (body as Record<string, unknown>)[name];
-      return typeof value === "string" && value !== "" ? value : null;
-    };
-    return { code: field("code"), type: field("type"), text: field("detail") ?? field("title") };
+    body = JSON.parse((await response.text()).slice(0, BODY_MAX_LENGTH));
   } catch {
-    return nothing;
+    return NO_PROBLEM;
   }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return NO_PROBLEM;
+  const members = body as Record<string, unknown>;
+  const text = (name: string): string | null => {
+    const value = members[name];
+    return typeof value === "string" && value !== "" ? value : null;
+  };
+  return { code: text("code"), type: text("type"), text: text("detail") ?? text("title") };
 }
 
-/** What happened during one `fund` call, as far as the next decision needs to know. */
-interface CallState {
-  attempts: number;
+/** How a status that is not a refusal is handled: `funded` and `unexpected` end the call, `retry` repeats it. */
+function classifyStatus(status: number): "funded" | "retry" | "unexpected" | "refused" {
+  if (status === 200 || status === 201) return "funded";
+  if (status === 408 || status === 429 || status >= 500) return "retry";
+  return status < 400 ? "unexpected" : "refused";
+}
+
+/** What is known about one `fund` call while it runs, and the fields every log line of it carries. */
+class CallTrace {
+  attempts = 0;
   /** Set when a request carrying the funding has left this process: from then on a failure is unknown, never "not sent". */
-  sent: boolean;
-  lastFailure: string;
+  sent = false;
+  lastFailure = "";
+  readonly ids: { tenantId: string; marketId: string };
+
+  constructor(request: FundingRequest) {
+    this.ids = { tenantId: request.tenantId, marketId: request.marketId };
+  }
 }
 
 /**
@@ -115,43 +132,45 @@ interface CallState {
  * unknown outcome with the same key, which is safe.
  */
 export class TradingFundingClient implements FundingClient {
-  private readonly url: string;
-  private readonly http: typeof fetch;
-  private readonly policy;
+  private readonly endpoint: string;
+  private readonly send: typeof fetch;
+  private readonly resilience;
 
   constructor(private readonly options: TradingFundingClientOptions) {
-    this.url = `${options.baseUrl.replace(/\/+$/, "")}${ENDPOINT}`;
-    this.http = options.fetch ?? fetch;
+    this.endpoint = options.baseUrl.replace(/\/+$/, "") + FUNDING_PATH;
+    this.send = options.fetch ?? fetch;
     const { retries, circuitFailures, circuitHalfOpenMs, timeoutMs } = options.policy;
-    this.policy = wrap(
-      retry(handleWhen(isRetryable), {
-        maxAttempts: retries,
-        backoff: new ExponentialBackoff({ initialDelay: options.retryInitialDelayMs ?? 250, maxDelay: options.retryMaxDelayMs ?? FUNDING_RETRY_MAX_DELAY_MS }),
-      }),
-      circuitBreaker(handleWhen(isRetryable), { halfOpenAfter: circuitHalfOpenMs, breaker: new ConsecutiveBreaker(circuitFailures) }),
+    const backoff = new ExponentialBackoff({
+      initialDelay: options.retryInitialDelayMs ?? 250,
+      maxDelay: options.retryMaxDelayMs ?? FUNDING_RETRY_MAX_DELAY_MS,
+    });
+    const failures = handleWhen(isRetryable);
+    this.resilience = wrap(
+      retry(failures, { maxAttempts: retries, backoff }),
+      circuitBreaker(failures, { halfOpenAfter: circuitHalfOpenMs, breaker: new ConsecutiveBreaker(circuitFailures) }),
       timeout(timeoutMs, TimeoutStrategy.Aggressive),
     );
   }
 
   async fund(request: FundingRequest, idempotencyKey: string): Promise<FundingResult> {
-    const fields = { tenantId: request.tenantId, marketId: request.marketId };
-    const state: CallState = { attempts: 0, sent: false, lastFailure: "" };
+    const trace = new CallTrace(request);
+    let result: FundingResult;
     try {
-      const result = await this.policy.execute(({ signal }) => this.attempt(request, idempotencyKey, signal, state));
-      this.logAnswer(fields, state.attempts, result);
-      return result;
+      result = await this.resilience.execute(({ signal }) => this.attempt(request, idempotencyKey, signal, trace));
     } catch (error) {
-      return this.fail(error, fields, state);
+      return this.resultOfFailure(error, trace);
     }
+    this.logAnswer(result, trace);
+    return result;
   }
 
-  private async attempt(request: FundingRequest, idempotencyKey: string, signal: AbortSignal, state: CallState): Promise<FundingResult> {
-    state.attempts += 1;
+  private async attempt(request: FundingRequest, idempotencyKey: string, signal: AbortSignal, trace: CallTrace): Promise<FundingResult> {
+    trace.attempts += 1;
     try {
       const token = await this.options.tokens.token();
-      const isRepeat = state.sent;
-      state.sent = true;
-      const response = await this.http(this.url, {
+      const afterEarlierAttempt = trace.sent;
+      trace.sent = true;
+      const response = await this.send(this.endpoint, {
         method: "POST",
         headers: {
           authorization: `Bearer ${token}`,
@@ -164,87 +183,86 @@ export class TradingFundingClient implements FundingClient {
         redirect: "manual",
         signal,
       });
-      return await this.interpret(response, isRepeat);
+      return await this.interpret(response, afterEarlierAttempt);
     } catch (error) {
-      state.lastFailure = describeFailure(error);
+      trace.lastFailure = describeFailure(error);
       throw error;
     }
   }
 
   /** One answer as a result, or a RetryableStatus for the answers worth repeating. */
-  private async interpret(response: Response, isRepeat: boolean): Promise<FundingResult> {
+  private async interpret(response: Response, afterEarlierAttempt: boolean): Promise<FundingResult> {
     const { status } = response;
-    if (status === 200 || status === 201) {
-      await response.body?.cancel();
-      return { kind: "funded" };
-    }
-    if (status === 408 || status === 429 || status >= 500) {
-      await response.body?.cancel();
-      throw new RetryableStatus(status);
-    }
-    if (status < 400) {
-      // Nothing in the contract: what trading did is not known.
-      await response.body?.cancel();
-      return { kind: "unknown", reason: `trading answered with the unexpected status ${status}` };
-    }
+    const disposition = classifyStatus(status);
+    if (disposition === "refused") return this.interpretRefusal(response, afterEarlierAttempt);
 
+    await response.body?.cancel();
+    if (disposition === "funded") return { kind: "funded" };
+    if (disposition === "retry") throw new RetryableStatus(status);
+    // Nothing in the contract: what trading did is not known.
+    return { kind: "unknown", reason: `trading answered with the unexpected status ${status}` };
+  }
+
+  private async interpretRefusal(response: Response, afterEarlierAttempt: boolean): Promise<FundingResult> {
+    const { status } = response;
     const problem = await readProblem(response);
-    if (status === 409 && (problem.code === INSUFFICIENT_CREDITS_CODE || problem.type === INSUFFICIENT_CREDITS_TYPE)) {
-      return { kind: "insufficient_credits" };
+    if (status === 409) {
+      if (problem.code === CREDITS_PROBLEM_CODE || problem.type === CREDITS_PROBLEM_TYPE) return { kind: "insufficient_credits" };
+      if (problem.code === STILL_RUNNING_CODE) throw new RetryableStatus(status);
     }
-    if (status === 409 && problem.code === IN_PROGRESS_CODE) throw new RetryableStatus(status);
+    const authFailure = status === 401 || status === 403;
     // The token may have been revoked: the next call asks for a new one.
     if (status === 401) this.options.tokens.invalidate?.();
-    if (isRepeat && (status === 401 || status === 403)) {
+    if (authFailure && afterEarlierAttempt) {
       return { kind: "unknown", reason: `trading refused the authentication (${status}) of a repeat; an earlier attempt may have been booked` };
     }
     return { kind: "rejected", status, detail: (problem.text ?? `trading answered ${status}`).slice(0, DETAIL_MAX_LENGTH) };
   }
 
   /** The result for an error that ended the policy. */
-  private fail(error: unknown, fields: object, state: CallState): FundingResult {
+  private resultOfFailure(error: unknown, trace: CallTrace): FundingResult {
     if (error instanceof BrokenCircuitError || error instanceof IsolatedCircuitError) {
-      return this.notSent(fields, state, "the circuit to trading is open", Math.ceil(this.options.policy.circuitHalfOpenMs / 1000));
+      const waitSeconds = Math.ceil(this.options.policy.circuitHalfOpenMs / 1000);
+      return this.notSent(trace, "the circuit to trading is open", waitSeconds);
     }
     if (error instanceof TokenUnavailable) {
-      return this.notSent(fields, state, `no service token for trading: ${error.message}`, NO_TOKEN_RETRY_AFTER_SECONDS);
+      return this.notSent(trace, `no service token for trading: ${error.message}`, NO_TOKEN_RETRY_AFTER_SECONDS);
     }
+    const { logger } = this.options;
+    const logged = { ...trace.ids, attempts: trace.attempts };
     const reason = describeFailure(error);
     if (isRetryable(error)) {
-      this.options.logger.warn({ ...fields, attempts: state.attempts, reason }, "The funding outcome is unknown after the retries");
+      logger.warn({ ...logged, reason }, "The funding outcome is unknown after the retries");
     } else {
       // A defect on our side, not a failure of trading: the market stays opening and the worker repeats the call.
-      this.options.logger.error({ ...fields, attempts: state.attempts, err: error }, "The funding call failed in an unexpected way");
+      logger.error({ ...logged, err: error }, "The funding call failed in an unexpected way");
     }
     return { kind: "unknown", reason };
   }
 
   /** Nothing was sent, unless an earlier attempt of this call was: then the outcome is unknown. */
-  private notSent(fields: object, state: CallState, reason: string, retryAfterSeconds: number): FundingResult {
+  private notSent(trace: CallTrace, reason: string, retryAfterSeconds: number): FundingResult {
     const { logger } = this.options;
-    if (state.sent) {
-      const cutOff = `${reason} after an attempt was sent (last failure: ${state.lastFailure || "none"})`;
-      logger.warn({ ...fields, attempts: state.attempts, reason: cutOff }, "The funding outcome is unknown: the call was cut off");
-      return { kind: "unknown", reason: cutOff };
+    const logged = { ...trace.ids, attempts: trace.attempts };
+    if (!trace.sent) {
+      logger.warn({ ...logged, reason, retryAfterSeconds }, "The funding call was not sent");
+      return { kind: "not_sent", reason, retryAfterSeconds };
     }
-    logger.warn({ ...fields, attempts: state.attempts, reason, retryAfterSeconds }, "The funding call was not sent");
-    return { kind: "not_sent", reason, retryAfterSeconds };
+    const cutOff = `${reason} after an attempt was sent (last failure: ${trace.lastFailure || "none"})`;
+    logger.warn({ ...logged, reason: cutOff }, "The funding outcome is unknown: the call was cut off");
+    return { kind: "unknown", reason: cutOff };
   }
 
-  private logAnswer(fields: object, attempts: number, result: FundingResult): void {
+  /** One line per answer; a not_sent is logged where it arises, with the wait it asks for. */
+  private logAnswer(result: FundingResult, trace: CallTrace): void {
     const { logger } = this.options;
-    switch (result.kind) {
-      case "funded":
-      case "insufficient_credits":
-        logger.info({ ...fields, attempts, outcome: result.kind }, "Trading answered the funding call");
-        break;
-      case "rejected":
-        logger.warn({ ...fields, attempts, status: result.status, detail: result.detail }, "Trading rejected the funding call");
-        break;
-      case "unknown":
-        logger.warn({ ...fields, attempts, reason: result.reason }, "The funding call has no usable answer");
-        break;
-      // not_sent never gets here: it is logged where it arises, with the wait it asks for.
+    const logged = { ...trace.ids, attempts: trace.attempts };
+    if (result.kind === "funded" || result.kind === "insufficient_credits") {
+      logger.info({ ...logged, outcome: result.kind }, "Trading answered the funding call");
+    } else if (result.kind === "rejected") {
+      logger.warn({ ...logged, status: result.status, detail: result.detail }, "Trading rejected the funding call");
+    } else if (result.kind === "unknown") {
+      logger.warn({ ...logged, reason: result.reason }, "The funding call has no usable answer");
     }
   }
 }

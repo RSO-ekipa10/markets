@@ -162,6 +162,17 @@ describe("probes", () => {
     });
   });
 
+  it("report not ready, not a 500, when the store check throws before it returns a promise", async () => {
+    await withOwnHarness(async (own) => {
+      own.core.store.ping = () => {
+        throw new Error("the pool is closed");
+      };
+      const ready = await call(own, "GET", "/health/ready", { token: null });
+      expect(ready.status).toBe(503);
+      expect(ready.body).toMatchObject({ status: 503, code: "not_ready" });
+    });
+  });
+
   it("report not ready as soon as the process drains, while the rest keeps answering", async () => {
     await withOwnHarness(async (own) => {
       own.setDraining(true);

@@ -1,27 +1,40 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { TENANT_A, TENANT_B } from "../support/fakes.js";
 import { asAdmin, asTrader, call, createHarness, draftMarket, expectContract, validMarket } from "../support/harness.js";
-import type { Harness } from "../support/harness.js";
+import type { Answer, Harness } from "../support/harness.js";
+import type { TokenOptions } from "../support/tokens.js";
 
 const UNPROVISIONED = "018f3c1e-7a00-7000-8000-0000000000cc";
+const ABSENT_MARKET = "018f3c1e-7a00-7000-8000-0000000000f2";
+const COLLECTION = "/v1/markets";
+const PROBLEM_JSON = "application/problem+json";
 
 let h: Harness;
 beforeEach(async () => {
   h = await createHarness();
 });
 
+const createMarket = (body?: unknown, token: TokenOptions = asAdmin()) => call(h, "POST", COLLECTION, { token, body });
+const listMarkets = (query = "", token: TokenOptions = asAdmin()) => call(h, "GET", query === "" ? COLLECTION : `${COLLECTION}?${query}`, { token });
+const idsOf = (answer: Answer): string[] => (answer.body?.["items"] as Array<{ id: string }>).map((item) => item.id);
+const fieldsOf = (answer: Answer): string[] => (answer.body?.["errors"] as Array<{ field: string }>).map((error) => error.field);
+const storedMarkets = () => h.core.store.snapshot().markets;
+
 describe("POST /v1/markets", () => {
-  it("creates a draft at version 1 for the caller's tenant, answers 201 with Location and the contract's body", async () => {
-    const answer = await call(h, "POST", "/v1/markets", { token: asAdmin("admin-7"), body: validMarket(h, { question: "  Will the new bridge open before 2027?  " }) });
+  it("stores a trimmed draft for the caller's tenant and answers 201 with a Location header", async () => {
+    const answer = await createMarket(validMarket(h, { question: "  Will the new bridge open before 2027?  " }), asAdmin("admin-7"));
+    const created = answer.body;
 
     expect(answer.status).toBe(201);
-    expect(answer.headers["location"]).toBe(`/v1/markets/${answer.body?.["id"]}`);
-    expect(answer.body).toMatchObject({
+    expect(answer.headers["location"]).toBe(`${COLLECTION}/${created?.["id"]}`);
+    expect(created).toMatchObject({
       tenantId: TENANT_A,
       question: "Will the new bridge open before 2027?",
       description: "Counts the first day the bridge is open to traffic.",
       startingPrice: 0.4,
       fundingAmount: 500,
+    });
+    expect(created).toMatchObject({
       status: "draft",
       outcome: null,
       version: 1,
@@ -32,234 +45,287 @@ describe("POST /v1/markets", () => {
       resolvedAt: null,
       resolvedBy: null,
     });
-    expect(answer.body?.["closeTime"]).toBe(validMarket(h)["closeTime"]);
-    expect(answer.body?.["createdAt"]).toBe("2026-11-01T10:00:00.000Z");
-    expect(answer.body).not.toHaveProperty("sharing");
-    expectContract("/v1/markets", "POST", answer);
+    expect(created?.["closeTime"]).toBe(validMarket(h)["closeTime"]);
+    expect(created?.["createdAt"]).toBe("2026-11-01T10:00:00.000Z");
+    expect(created).not.toHaveProperty("sharing");
+    expectContract(COLLECTION, "POST", answer);
   });
 
-  it("defaults the description to an empty text", async () => {
-    const { description: _unused, ...withoutDescription } = validMarket(h);
-    const answer = await call(h, "POST", "/v1/markets", { body: withoutDescription });
+  it("stores an empty description when none is sent", async () => {
+    const { description: _omitted, ...request } = validMarket(h);
+    const answer = await createMarket(request);
     expect(answer.status).toBe(201);
     expect(answer.body?.["description"]).toBe("");
   });
 
-  it("answers 400 and names every field the schema refuses: missing, unknown and mistyped", async () => {
-    const answer = await call(h, "POST", "/v1/markets", { body: { question: 12, bogus: true, startingPrice: "high" } });
+  it("names every field the schema refuses: missing, unknown and mistyped ones", async () => {
+    const answer = await createMarket({ question: 12, bogus: true, startingPrice: "high" });
+
     expect(answer.status).toBe(400);
-    expect(answer.headers["content-type"]).toContain("application/problem+json");
+    expect(answer.headers["content-type"]).toContain(PROBLEM_JSON);
     expect(answer.body).toMatchObject({ status: 400, code: "validation_failed", type: "urn:chance:problem:validation-failed" });
-    const fields = (answer.body?.["errors"] as Array<{ field: string }>).map((error) => error.field);
-    expect(fields).toEqual(expect.arrayContaining(["bogus", "closeTime", "fundingAmount"]));
-    expectContract("/v1/markets", "POST", answer);
+    expect(fieldsOf(answer)).toEqual(expect.arrayContaining(["bogus", "closeTime", "fundingAmount"]));
+    expectContract(COLLECTION, "POST", answer);
   });
 
-  it("answers 400 for a body that is not an object, and for malformed JSON, as problem details", async () => {
-    const notObject = await call(h, "POST", "/v1/markets", { body: [] });
-    expect(notObject.status).toBe(400);
-    const malformed = await h.app.inject({
+  it("answers 400 when the body is a JSON array", async () => {
+    expect((await createMarket([])).status).toBe(400);
+  });
+
+  it("answers 400 as problem details for malformed JSON", async () => {
+    const response = await h.app.inject({
       method: "POST",
-      url: "/v1/markets",
+      url: COLLECTION,
       headers: { ...(await h.bearer(asAdmin())), "content-type": "application/json" },
       payload: '{"question": ',
     });
-    expect(malformed.statusCode).toBe(400);
-    expect(malformed.headers["content-type"]).toContain("application/problem+json");
+    expect(response.statusCode).toBe(400);
+    expect(response.headers["content-type"]).toContain(PROBLEM_JSON);
   });
 
-  it("answers 413 as problem details for a body over the limit", async () => {
-    const answer = await call(h, "POST", "/v1/markets", { body: validMarket(h, { description: "x".repeat(20_000) }) });
+  it("answers 413 as problem details when the body is over the limit", async () => {
+    const answer = await createMarket(validMarket(h, { description: "x".repeat(20_000) }));
     expect(answer.status).toBe(413);
     expect(answer.body).toMatchObject({ status: 413 });
   });
 
-  it.each([
-    ["a question that is too short", { question: "Short?" }, "question"],
-    ["a question of only spaces", { question: "               " }, "question"],
-    ["a question over 200 characters", { question: "q".repeat(201) }, "question"],
-    ["a question with a control character", { question: "Will it\u0000 rain tomorrow?" }, "question"],
-    ["a description over 2000 characters", { description: "d".repeat(2001) }, "description"],
-    // The contract says number, integer and string: a value of another type is refused, not converted.
-    ["a starting price sent as text", { startingPrice: "0.35" }, "startingPrice"],
-    ["a funding amount sent as text", { fundingAmount: "500" }, "fundingAmount"],
-    ["a question sent as a number", { question: 1_234_567_890 }, "question"],
-    ["a description that is null", { description: null }, "description"],
-    ["a starting price of 0", { startingPrice: 0 }, "startingPrice"],
-    ["a starting price of 1", { startingPrice: 1 }, "startingPrice"],
-    ["a starting price with three decimals", { startingPrice: 0.123 }, "startingPrice"],
-    ["a funding amount below the minimum", { fundingAmount: 99 }, "fundingAmount"],
-    ["a funding amount above the maximum", { fundingAmount: 100_001 }, "fundingAmount"],
-    ["a funding amount that is not a whole number", { fundingAmount: 100.5 }, "fundingAmount"],
-    ["a close time that is not a date", { closeTime: "next tuesday" }, "closeTime"],
-    ["a close time without a time zone", { closeTime: "2027-01-01T10:00:00" }, "closeTime"],
-    ["a close time inside the minimum lead (4 minutes ahead)", { closeTime: new Date(Date.parse("2026-11-01T10:04:00.000Z")).toISOString() }, "closeTime"],
-    ["a close time in the past", { closeTime: "2026-10-01T10:00:00.000Z" }, "closeTime"],
-    ["a close time more than 366 days ahead", { closeTime: "2028-01-01T10:00:00.000Z" }, "closeTime"],
-  ])("answers 400 naming the field for %s", async (_name, override, field) => {
-    const answer = await call(h, "POST", "/v1/markets", { body: validMarket(h, override) });
-    expect(answer.status).toBe(400);
-    expect(answer.body).toMatchObject({ code: "validation_failed" });
-    expect((answer.body?.["errors"] as Array<{ field: string }>).map((error) => error.field)).toContain(field);
-    expectContract("/v1/markets", "POST", answer);
-    expect(h.core.store.snapshot().markets).toEqual([]);
+  // The contract says number, integer and string: a value of another type is refused, not converted.
+  const REFUSED_VALUES: Record<string, Array<[string, Record<string, unknown>]>> = {
+    question: [
+      ["is too short", { question: "Short?" }],
+      ["is only spaces", { question: "               " }],
+      ["is over 200 characters", { question: "q".repeat(201) }],
+      ["has a control character", { question: "Will it\u0000 rain tomorrow?" }],
+      ["is a number", { question: 1_234_567_890 }],
+    ],
+    description: [
+      ["is over 2000 characters", { description: "d".repeat(2001) }],
+      ["is null", { description: null }],
+    ],
+    startingPrice: [
+      ["is text", { startingPrice: "0.35" }],
+      ["is 0", { startingPrice: 0 }],
+      ["is 1", { startingPrice: 1 }],
+      ["has three decimals", { startingPrice: 0.123 }],
+    ],
+    fundingAmount: [
+      ["is text", { fundingAmount: "500" }],
+      ["is below the minimum", { fundingAmount: 99 }],
+      ["is above the maximum", { fundingAmount: 100_001 }],
+      ["is not a whole number", { fundingAmount: 100.5 }],
+    ],
+    closeTime: [
+      ["is not a date", { closeTime: "next tuesday" }],
+      ["has no time zone", { closeTime: "2027-01-01T10:00:00" }],
+      ["is 4 minutes ahead, inside the minimum lead", { closeTime: "2026-11-01T10:04:00.000Z" }],
+      ["is in the past", { closeTime: "2026-10-01T10:00:00.000Z" }],
+      ["is more than 366 days ahead", { closeTime: "2028-01-01T10:00:00.000Z" }],
+    ],
+  };
+
+  describe.each(Object.entries(REFUSED_VALUES))("when the %s", (field, cases) => {
+    it.each(cases)("answers 400 for a value that %s", async (_reason, patch) => {
+      const answer = await createMarket(validMarket(h, patch));
+
+      expect(answer.status).toBe(400);
+      expect(answer.body).toMatchObject({ code: "validation_failed" });
+      expect(fieldsOf(answer)).toContain(field);
+      expectContract(COLLECTION, "POST", answer);
+      expect(storedMarkets()).toEqual([]);
+    });
   });
 
-  it("answers 400 validation_failed, not a framework error, for Content-Type: application/json with an empty body", async () => {
-    const answer = await call(h, "POST", "/v1/markets", { headers: { "content-type": "application/json" } });
+  it("answers 400 validation_failed, not a framework error, for an empty body sent as application/json", async () => {
+    const answer = await call(h, "POST", COLLECTION, { headers: { "content-type": "application/json" } });
+
     expect(answer.status).toBe(400);
     expect(answer.body).toMatchObject({ code: "validation_failed" });
-    expectContract("/v1/markets", "POST", answer);
+    expectContract(COLLECTION, "POST", answer);
   });
 
-  it("uses the funding bounds in force at the moment of the request", async () => {
+  it("applies the funding bounds that are in force when the request arrives", async () => {
     h.core.rules.set({ ...h.core.rules.get(), marketRules: { fundingMin: 10, fundingMax: 50, minLeadMs: 60_000 } });
-    expect((await call(h, "POST", "/v1/markets", { body: validMarket(h, { fundingAmount: 60 }) })).status).toBe(400);
-    expect((await call(h, "POST", "/v1/markets", { body: validMarket(h, { fundingAmount: 20 }) })).status).toBe(201);
+
+    const tooMuch = await createMarket(validMarket(h, { fundingAmount: 60 }));
+    const withinBounds = await createMarket(validMarket(h, { fundingAmount: 20 }));
+
+    expect(tooMuch.status).toBe(400);
+    expect(withinBounds.status).toBe(201);
   });
 });
 
 describe("GET /v1/markets", () => {
-  it("lists newest first and pages with the cursor of the response", async () => {
+  it("lists the newest market first and pages on with the cursor of each response", async () => {
     const created: string[] = [];
     for (let n = 0; n < 5; n += 1) created.push((await draftMarket(h))["id"] as string);
+    const nextPage = (previous: Answer) => listMarkets(`limit=2&cursor=${encodeURIComponent(previous.body?.["nextCursor"])}`);
 
-    const first = await call(h, "GET", "/v1/markets?limit=2");
+    const first = await listMarkets("limit=2");
     expect(first.status).toBe(200);
-    expect(first.body?.["items"].map((m: { id: string }) => m.id)).toEqual([created[4], created[3]]);
+    expect(idsOf(first)).toEqual([created[4], created[3]]);
     expect(first.body?.["nextCursor"]).toEqual(expect.any(String));
-    expectContract("/v1/markets", "GET", first);
+    expectContract(COLLECTION, "GET", first);
 
-    const second = await call(h, "GET", `/v1/markets?limit=2&cursor=${encodeURIComponent(first.body?.["nextCursor"])}`);
-    expect(second.body?.["items"].map((m: { id: string }) => m.id)).toEqual([created[2], created[1]]);
-    const third = await call(h, "GET", `/v1/markets?limit=2&cursor=${encodeURIComponent(second.body?.["nextCursor"])}`);
-    expect(third.body).toMatchObject({ items: [{ id: created[0] }], nextCursor: null });
-    expectContract("/v1/markets", "GET", third);
+    const second = await nextPage(first);
+    expect(idsOf(second)).toEqual([created[2], created[1]]);
+
+    const last = await nextPage(second);
+    expect(last.body).toMatchObject({ items: [{ id: created[0] }], nextCursor: null });
+    expectContract(COLLECTION, "GET", last);
   });
 
-  it("returns 20 markets by default, and coerces the querystring, which arrives as text", async () => {
+  it("returns 20 markets when no limit is given and reads limit from the querystring, where it arrives as text", async () => {
     for (let n = 0; n < 21; n += 1) await draftMarket(h);
-    const page = await call(h, "GET", "/v1/markets");
-    expect(page.body?.["items"]).toHaveLength(20);
-    expect(page.body?.["nextCursor"]).toEqual(expect.any(String));
-    expect((await call(h, "GET", "/v1/markets?limit=1")).body?.["items"]).toHaveLength(1);
-    expect((await call(h, "GET", "/v1/markets?limit=abc")).status).toBe(400);
+
+    const defaultPage = await listMarkets();
+    expect(defaultPage.body?.["items"]).toHaveLength(20);
+    expect(defaultPage.body?.["nextCursor"]).toEqual(expect.any(String));
+    expect((await listMarkets("limit=1")).body?.["items"]).toHaveLength(1);
+    expect((await listMarkets("limit=abc")).status).toBe(400);
   });
 
-  it("shows a tenant admin every market and filters by status", async () => {
+  it("shows a tenant admin every market, and narrows the list by status", async () => {
     const draft = await draftMarket(h);
-    expect((await call(h, "GET", "/v1/markets")).body?.["items"].map((m: { id: string }) => m.id)).toEqual([draft["id"]]);
-    expect((await call(h, "GET", "/v1/markets?status=draft")).body?.["items"]).toHaveLength(1);
-    expect((await call(h, "GET", "/v1/markets?status=resolved")).body?.["items"]).toEqual([]);
+
+    expect(idsOf(await listMarkets())).toEqual([draft["id"]]);
+    expect((await listMarkets("status=draft")).body?.["items"]).toHaveLength(1);
+    expect((await listMarkets("status=resolved")).body?.["items"]).toEqual([]);
   });
 
-  it("leaves draft markets out of a trader's list, and answers 403 when a trader asks for them", async () => {
+  it("keeps drafts out of a trader's list and answers 403 when a trader filters for them", async () => {
     await draftMarket(h);
     const trader = asTrader();
-    expect((await call(h, "GET", "/v1/markets", { token: trader })).body?.["items"]).toEqual([]);
+
+    expect((await listMarkets("", trader)).body?.["items"]).toEqual([]);
     for (const status of ["draft", "opening"]) {
-      const forbidden = await call(h, "GET", `/v1/markets?status=${status}`, { token: trader });
-      expect(forbidden.status, status).toBe(403);
-      expect(forbidden.body).toMatchObject({ code: "forbidden" });
-      expectContract("/v1/markets", "GET", forbidden);
+      const refused = await listMarkets(`status=${status}`, trader);
+      expect(refused.status, status).toBe(403);
+      expect(refused.body).toMatchObject({ code: "forbidden" });
+      expectContract(COLLECTION, "GET", refused);
     }
-    expect((await call(h, "GET", "/v1/markets?status=open", { token: trader })).status).toBe(200);
+    expect((await listMarkets("status=open", trader)).status).toBe(200);
   });
 
-  it("shows a tenant only its own markets", async () => {
-    const mine = await draftMarket(h, asAdmin("admin-a", TENANT_A));
-    const theirs = await draftMarket(h, asAdmin("admin-b", TENANT_B));
-    const listA = await call(h, "GET", "/v1/markets", { token: asAdmin("admin-a", TENANT_A) });
-    const listB = await call(h, "GET", "/v1/markets", { token: asAdmin("admin-b", TENANT_B) });
-    expect(listA.body?.["items"].map((m: { id: string }) => m.id)).toEqual([mine["id"]]);
-    expect(listB.body?.["items"].map((m: { id: string }) => m.id)).toEqual([theirs["id"]]);
-    expect(listB.body?.["items"][0].tenantId).toBe(TENANT_B);
+  it("shows each tenant only its own markets", async () => {
+    const adminA = asAdmin("admin-a", TENANT_A);
+    const adminB = asAdmin("admin-b", TENANT_B);
+    const ofA = await draftMarket(h, adminA);
+    const ofB = await draftMarket(h, adminB);
+
+    const seenByA = await listMarkets("", adminA);
+    const seenByB = await listMarkets("", adminB);
+
+    expect(idsOf(seenByA)).toEqual([ofA["id"]]);
+    expect(idsOf(seenByB)).toEqual([ofB["id"]]);
+    expect(seenByB.body?.["items"][0].tenantId).toBe(TENANT_B);
   });
 
   it.each([
-    ["a limit of 0", "limit=0"],
-    ["a limit over 100", "limit=101"],
-    ["a limit that is not a number", "limit=many"],
-    ["an unknown status", "status=pending"],
-    ["a cursor that is not one of ours", "cursor=AAAA"],
-    ["an unknown query parameter", "sort=asc"],
-  ])("answers 400 for %s", async (_name, query) => {
-    const answer = await call(h, "GET", `/v1/markets?${query}`);
+    ["limit=0", "a limit of 0"],
+    ["limit=101", "a limit over 100"],
+    ["limit=many", "a limit that is not a number"],
+    ["status=pending", "an unknown status"],
+    ["cursor=AAAA", "a cursor that is not one of ours"],
+    ["sort=asc", "an unknown query parameter"],
+  ])("answers 400 for ?%s (%s)", async (query) => {
+    const answer = await listMarkets(query);
+
     expect(answer.status).toBe(400);
     expect(answer.body).toMatchObject({ code: "validation_failed" });
-    expectContract("/v1/markets", "GET", answer);
+    expectContract(COLLECTION, "GET", answer);
   });
 });
 
 describe("GET /v1/markets/{id}", () => {
-  it("returns a draft to a tenant admin, and answers 404 to a trader", async () => {
+  it("returns a draft to a tenant admin", async () => {
     const draft = await draftMarket(h);
-    const asAdminAnswer = await call(h, "GET", `/v1/markets/${draft["id"]}`);
-    expect(asAdminAnswer.status).toBe(200);
-    expect(asAdminAnswer.body).toEqual(draft);
-    expectContract("/v1/markets/{id}", "GET", asAdminAnswer);
+    const answer = await call(h, "GET", `${COLLECTION}/${draft["id"]}`);
 
-    const asTraderAnswer = await call(h, "GET", `/v1/markets/${draft["id"]}`, { token: asTrader() });
-    expect(asTraderAnswer.status).toBe(404);
-    expect(asTraderAnswer.body).toMatchObject({ code: "not_found", status: 404 });
-    expectContract("/v1/markets/{id}", "GET", asTraderAnswer);
+    expect(answer.status).toBe(200);
+    expect(answer.body).toEqual(draft);
+    expectContract("/v1/markets/{id}", "GET", answer);
   });
 
-  it("answers 404, never 403, for a market of another tenant, exactly like one that does not exist", async () => {
-    const theirs = await draftMarket(h, asAdmin("admin-b", TENANT_B));
-    const other = await call(h, "GET", `/v1/markets/${theirs["id"]}`, { token: asAdmin("admin-a", TENANT_A) });
-    const missing = await call(h, "GET", "/v1/markets/018f3c1e-7a00-7000-8000-0000000000f2", { token: asAdmin("admin-a", TENANT_A) });
-    expect(other.status).toBe(404);
-    expect({ ...other.body, instance: "", detail: "" }).toEqual({ ...missing.body, instance: "", detail: "" });
+  it("hides a draft from a trader behind 404", async () => {
+    const draft = await draftMarket(h);
+    const answer = await call(h, "GET", `${COLLECTION}/${draft["id"]}`, { token: asTrader() });
+
+    expect(answer.status).toBe(404);
+    expect(answer.body).toMatchObject({ code: "not_found", status: 404 });
+    expectContract("/v1/markets/{id}", "GET", answer);
   });
 
-  it("accepts a market id in upper case and answers 400 for an id that is not a UUID", async () => {
+  it("answers 404, never 403, for a market of another tenant, exactly as for one that does not exist", async () => {
+    const foreign = await draftMarket(h, asAdmin("admin-b", TENANT_B));
+    const caller = asAdmin("admin-a", TENANT_A);
+
+    const ofOtherTenant = await call(h, "GET", `${COLLECTION}/${foreign["id"]}`, { token: caller });
+    const missing = await call(h, "GET", `${COLLECTION}/${ABSENT_MARKET}`, { token: caller });
+
+    expect(ofOtherTenant.status).toBe(404);
+    expect({ ...ofOtherTenant.body, instance: "", detail: "" }).toEqual({ ...missing.body, instance: "", detail: "" });
+  });
+
+  it("accepts the id in upper case", async () => {
     const draft = await draftMarket(h);
-    expect((await call(h, "GET", `/v1/markets/${String(draft["id"]).toUpperCase()}`)).status).toBe(200);
-    const bad = await call(h, "GET", "/v1/markets/not-a-uuid");
-    expect(bad.status).toBe(400);
-    expect(bad.body).toMatchObject({ code: "validation_failed" });
-    expectContract("/v1/markets/{id}", "GET", bad);
+    const answer = await call(h, "GET", `${COLLECTION}/${String(draft["id"]).toUpperCase()}`);
+    expect(answer.status).toBe(200);
+  });
+
+  it("answers 400 for an id that is not a UUID", async () => {
+    const answer = await call(h, "GET", `${COLLECTION}/not-a-uuid`);
+
+    expect(answer.status).toBe(400);
+    expect(answer.body).toMatchObject({ code: "validation_failed" });
+    expectContract("/v1/markets/{id}", "GET", answer);
   });
 });
 
-describe("a tenant that is not set up yet (503)", () => {
+describe("a tenant that is not set up yet", () => {
+  const SOME_MARKET = `${COLLECTION}/018f3c1e-7a00-7000-8000-0000000000f3`;
+  const tenantCreated = {
+    eventId: "018f3c1e-7a00-7000-8000-0000000000e1",
+    eventType: "si.chance.tenants.TenantCreated.v1",
+    tenantId: UNPROVISIONED,
+    correlationId: null,
+  };
+
   it("answers 503 tenant_not_ready with Retry-After on every endpoint, and creates nothing", async () => {
     const token = asAdmin("admin-c", UNPROVISIONED);
-    const requests = [
-      ["GET", "/v1/markets", "/v1/markets", undefined],
-      ["GET", "/v1/markets/018f3c1e-7a00-7000-8000-0000000000f3", "/v1/markets/{id}", undefined],
-      ["POST", "/v1/markets", "/v1/markets", validMarket(h)],
-      ["POST", "/v1/markets/018f3c1e-7a00-7000-8000-0000000000f3/open", "/v1/markets/{id}/open", undefined],
-      ["POST", "/v1/markets/018f3c1e-7a00-7000-8000-0000000000f3/close", "/v1/markets/{id}/close", undefined],
-      ["POST", "/v1/markets/018f3c1e-7a00-7000-8000-0000000000f3/resolve", "/v1/markets/{id}/resolve", { outcome: "NO" }],
+    const endpoints = [
+      { method: "GET", url: COLLECTION, contractPath: COLLECTION },
+      { method: "GET", url: SOME_MARKET, contractPath: "/v1/markets/{id}" },
+      { method: "POST", url: COLLECTION, contractPath: COLLECTION, body: validMarket(h) },
+      { method: "POST", url: `${SOME_MARKET}/open`, contractPath: "/v1/markets/{id}/open" },
+      { method: "POST", url: `${SOME_MARKET}/close`, contractPath: "/v1/markets/{id}/close" },
+      { method: "POST", url: `${SOME_MARKET}/resolve`, contractPath: "/v1/markets/{id}/resolve", body: { outcome: "NO" } },
     ] as const;
-    for (const [method, url, path, body] of requests) {
-      const answer = await call(h, method, url, { token, ...(body === undefined ? {} : { body }) });
-      expect(answer.status, `${method} ${url}`).toBe(503);
+
+    for (const endpoint of endpoints) {
+      const answer = await call(h, endpoint.method, endpoint.url, { token, body: "body" in endpoint ? endpoint.body : undefined });
+
+      expect(answer.status, `${endpoint.method} ${endpoint.url}`).toBe(503);
       expect(answer.headers["retry-after"]).toBe("5");
-      expect(answer.headers["content-type"]).toContain("application/problem+json");
+      expect(answer.headers["content-type"]).toContain(PROBLEM_JSON);
       expect(answer.body).toMatchObject({ code: "tenant_not_ready", type: "urn:chance:problem:tenant-not-ready", status: 503 });
-      expectContract(path, method, answer);
+      expectContract(endpoint.contractPath, endpoint.method, answer);
     }
-    expect(h.core.store.snapshot().markets).toEqual([]);
+    expect(storedMarkets()).toEqual([]);
   });
 
-  it("serves the tenant as soon as its TenantCreated has been processed", async () => {
+  it("serves the tenant once its TenantCreated event has been processed", async () => {
     const token = asAdmin("admin-c", UNPROVISIONED);
-    expect((await call(h, "GET", "/v1/markets", { token })).status).toBe(503);
-    await h.core.useCases.provisionTenant.execute({
-      eventId: "018f3c1e-7a00-7000-8000-0000000000e1",
-      eventType: "si.chance.tenants.TenantCreated.v1",
-      tenantId: UNPROVISIONED,
-      correlationId: null,
-    });
-    expect((await call(h, "GET", "/v1/markets", { token })).status).toBe(200);
+    expect((await listMarkets("", token)).status).toBe(503);
+
+    await h.core.useCases.provisionTenant.execute(tenantCreated);
+
+    expect((await listMarkets("", token)).status).toBe(200);
   });
 
-  it("provisions a tenant on its first request when the store runs in local mode", async () => {
+  it("provisions the tenant on its first request when the store runs in local mode", async () => {
     const local = await createHarness({ autoProvision: true, provision: false });
-    const answer = await call(local, "POST", "/v1/markets", { token: asAdmin("admin-c", UNPROVISIONED), body: validMarket(local) });
+    const answer = await call(local, "POST", COLLECTION, { token: asAdmin("admin-c", UNPROVISIONED), body: validMarket(local) });
+
     expect(answer.status).toBe(201);
     await local.app.close();
   });

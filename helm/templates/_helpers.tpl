@@ -8,6 +8,7 @@ app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{/* Part of the ConfigMap text, so of checksum/config: a reorder restarts the Pods. */}}
 {{- define "markets.labels" -}}
 {{ include "markets.matchLabels" . }}
 app.kubernetes.io/version: {{ quote (trimSuffix "-" (trunc 63 .Values.image.tag)) }}

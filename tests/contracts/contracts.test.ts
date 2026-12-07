@@ -134,16 +134,16 @@ describe("contracts/asyncapi.yaml", () => {
   };
 
   const market = (status: Market["status"], extra: Partial<Market> = {}): Market => ({
+    status,
+    outcome: null,
+    version: 3,
     id: "018f3c1e-7a00-7000-8000-000000000011",
     tenantId: TENANT_A,
     question: "Will the new bridge open before 2027?",
     description: "",
-    closeTime: new Date("2026-12-01T10:00:00.000Z"),
     startingPrice: 0.4,
     fundingAmount: 500,
-    status,
-    outcome: null,
-    version: 3,
+    closeTime: new Date("2026-12-01T10:00:00.000Z"),
     createdBy: "admin-1",
     createdAt: ctx.now,
     updatedAt: ctx.now,

@@ -2,28 +2,24 @@ import type { RuntimeSettings } from "../config.js";
 import type { MarketRules } from "../domain/market.js";
 import type { MarketRulesSource } from "../usecases/ports.js";
 
-const copyOf = (settings: RuntimeSettings): RuntimeSettings => ({
-  logLevel: settings.logLevel,
-  marketRules: { ...settings.marketRules },
-});
-
-/** The settings now in force; the use cases read the market rules from it on every request. */
+/** The settings in force. Use cases ask it for the market rules on every request, so a change applies at once. */
 export class RuntimeSettingsHolder implements MarketRulesSource {
-  private settings: RuntimeSettings;
+  #settings: RuntimeSettings;
 
-  constructor(startup: RuntimeSettings) {
-    this.settings = copyOf(startup);
-  }
-
-  current(): MarketRules {
-    return this.settings.marketRules;
+  // Copies on the way in, so the caller's object (the defaults, for one) stays untouched.
+  constructor(initial: RuntimeSettings) {
+    this.#settings = structuredClone(initial);
   }
 
   get(): RuntimeSettings {
-    return this.settings;
+    return this.#settings;
   }
 
-  set(settings: RuntimeSettings): void {
-    this.settings = copyOf(settings);
+  set(next: RuntimeSettings): void {
+    this.#settings = structuredClone(next);
+  }
+
+  current(): MarketRules {
+    return this.#settings.marketRules;
   }
 }

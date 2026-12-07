@@ -18,13 +18,6 @@ trading:
   host: trading
   port: 8081
 
-resources:
-  requests:
-    cpu: 50m
-    memory: 96Mi
-  limits:
-    memory: 256Mi
-
 probes:
   startup:
     path: /health/startup
@@ -38,6 +31,13 @@ probes:
     path: /health/ready
     periodSeconds: 10
     failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 96Mi
+  limits:
+    memory: 256Mi
 
 smokeTest:
   image: docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4

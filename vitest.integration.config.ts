@@ -1,14 +1,14 @@
 import { defineConfig } from "vitest/config";
 
-// Tests against real servers started by Testcontainers (a running Docker daemon is needed). Each file starts its own
-// containers, so one file runs at a time.
+// Real PostgreSQL and NATS servers, started by Testcontainers, so a Docker daemon has to be running. Every file starts
+// its own containers; the files therefore run one after the other.
 export default defineConfig({
   test: {
-    fileParallelism: false,
-    maxWorkers: 1,
-    // Starting a container may first pull its image.
-    hookTimeout: 240_000,
-    testTimeout: 30_000,
     include: ["tests/integration/**/*.test.ts"],
+    maxWorkers: 1,
+    fileParallelism: false,
+    testTimeout: 30_000,
+    // The first start of a container may include pulling its image.
+    hookTimeout: 240_000,
   },
 });

@@ -1,19 +1,19 @@
 {
   "name": "markets",
-  "description": "Prediction markets of Chance, per tenant: create, open (funded by trading), close and resolve.",
   "version": "0.1.0",
+  "description": "Prediction markets for Chance: each tenant creates, opens (funded through trading), closes and resolves its own markets.",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "lint": "eslint .",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:integration": "vitest run --config vitest.integration.config.ts",
     "build": "tsc -p tsconfig.build.json",
-    "start": "node dist/main.js"
+    "start": "node dist/main.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
     "@nats-io/jetstream": "^3.4.0",

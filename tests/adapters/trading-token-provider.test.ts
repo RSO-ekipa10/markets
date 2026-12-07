@@ -154,6 +154,8 @@ describe("ClientCredentialsTokenProvider", () => {
     const cases: Array<[string, () => Response, string]> = [
       ["not JSON", () => new Response("<html>secret-page</html>", { status: 200 }), "The token response is not JSON"],
       ["a JSON list", () => tokenAnswer([]), "The token response has no access_token"],
+      ["JSON null", () => new Response("null", { status: 200 }), "The token response has no access_token"],
+      ["a JSON text", () => new Response('"token-1"', { status: 200 }), "The token response has no access_token"],
       ["no access_token", () => tokenAnswer({ expires_in: 300 }), "The token response has no access_token"],
       ["an empty access_token", () => tokenAnswer({ access_token: "", expires_in: 300 }), "The token response has no access_token"],
       ["another token type", () => tokenAnswer({ access_token: "token-1", token_type: "mac", expires_in: 300 }), "The token response is not a bearer token"],

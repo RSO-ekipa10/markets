@@ -2,7 +2,7 @@ import { beginOpening } from "../domain/market.js";
 import type { Market } from "../domain/market.js";
 import { Forbidden, FundingRejected, InsufficientCredits, NotFound, TradingUnavailable, guardDomain, invalidState } from "./errors.js";
 import type { Actor, TenantStore, UseCaseDeps } from "./ports.js";
-import { OPENING_LEASE_MS, requireTenantAdmin, requireTenantStore } from "./support.js";
+import { OPENING_LEASE_MS, requireActiveTenant, requireTenantAdmin } from "./support.js";
 import type { FinishOpeningOutcome, FinishOpeningUseCase, MarketInput, OpenMarketResult, OpenMarketUseCase } from "./use-cases.js";
 
 /** The ids that follow an opening from the request through every funding call and retry. */
@@ -44,7 +44,7 @@ export class OpenMarket implements OpenMarketUseCase {
   async execute(input: MarketInput): Promise<OpenMarketResult> {
     const { actor } = input;
     requireTenantAdmin(actor.role);
-    const tenant = await requireTenantStore(this.deps.store, actor.tenantId);
+    const tenant = await requireActiveTenant(this.deps.store, actor.tenantId);
     const market = await tenant.repositories.markets.findById(input.marketId);
     if (market === null) throw new NotFound();
     if (market.createdBy !== actor.userId) throw new Forbidden("Only the creator of a market can open it: their credits fund it");

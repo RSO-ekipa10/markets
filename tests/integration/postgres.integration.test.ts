@@ -916,6 +916,20 @@ describe("the use cases over PostgreSQL", () => {
     expect(app.funding.calls).toHaveLength(1);
   });
 
+  it("refuses to create or open a market while the tenant's registry row says suspended, and serves it again once it is active", async () => {
+    const app = services();
+    const draft = await newDraft(app);
+    await store.transaction((repositories) => repositories.tenants.applyStatus(T1, "suspended", 10));
+
+    await expect(newDraft(app)).rejects.toMatchObject({ code: "tenant_suspended" });
+    await expect(app.open.execute({ actor: admin, marketId: draft.id })).rejects.toMatchObject({ code: "tenant_suspended" });
+    expect(app.funding.calls).toEqual([]);
+    expect((await (await store.forTenant(T1))!.repositories.markets.findById(draft.id))?.status).toBe("draft");
+
+    await store.transaction((repositories) => repositories.tenants.applyStatus(T1, "active", 11));
+    expect((await app.open.execute({ actor: admin, marketId: draft.id })).state).toBe("open");
+  });
+
   it("provisions a tenant from one TenantCreated notice, also when it is delivered twice at once", async () => {
     const provisioning = new ProvisionTenant({ store, clock: new TestClock(now), logger });
     const notice = { eventId: marketId(700), eventType: "si.chance.tenants.TenantCreated.v1", tenantId: "00000000-0000-7000-8000-0000000000a1", correlationId: null };

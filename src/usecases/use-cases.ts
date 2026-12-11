@@ -31,7 +31,7 @@ export type CreateMarketInput = {
   startingPrice: number; fundingAmount: number;
 };
 
-/** Tenant admins only; stores a draft at version 1. Errors: Forbidden, ValidationFailed, TenantNotReady. */
+/** Tenant admins only; stores a draft at version 1. Errors: Forbidden, ValidationFailed, TenantNotReady, TenantSuspended. */
 export type CreateMarketUseCase = UseCase<CreateMarketInput, Market>;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -46,11 +46,11 @@ export type OpenMarketResult = {
 /**
  * The opening saga (DM-19), run by the creator, who has to be a tenant admin. A market already opening answers
  * "opening" and triggers no further funding call. Errors: Forbidden, NotFound, Conflict invalid_state,
- * InsufficientCredits, FundingRejected, TradingUnavailable, TenantNotReady.
+ * InsufficientCredits, FundingRejected, TradingUnavailable, TenantNotReady, TenantSuspended.
  */
 export type OpenMarketUseCase = UseCase<MarketInput, OpenMarketResult>;
 
-/** open -> closed by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, TenantNotReady. */
+/** open -> closed by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, TenantNotReady, TenantSuspended. */
 export type CloseMarketUseCase = UseCase<MarketInput, Market>;
 
 export type ResolveMarketInput = MarketInput & {
@@ -58,7 +58,7 @@ export type ResolveMarketInput = MarketInput & {
   outcome: string;
 };
 
-/** closed -> resolved by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, ValidationFailed, TenantNotReady. */
+/** closed -> resolved by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, ValidationFailed, TenantNotReady, TenantSuspended. */
 export type ResolveMarketUseCase = UseCase<ResolveMarketInput, Market>;
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { TENANT_A, TENANT_B } from "../support/fakes.js";
-import { asAdmin, asTrader, call, createHarness, draftMarket, expectContract, validMarket } from "../support/harness.js";
+import { changeTenantStatus } from "../support/core.js";
+import { asAdmin, asTrader, call, closedMarket, createHarness, draftMarket, expectContract, openedMarket, validMarket } from "../support/harness.js";
 import type { Answer, Harness } from "../support/harness.js";
 import type { TokenOptions } from "../support/tokens.js";
 
@@ -328,5 +329,55 @@ describe("a tenant that is not set up yet", () => {
 
     expect(answer.status).toBe(201);
     await local.app.close();
+  });
+});
+
+describe("a suspended tenant", () => {
+  const suspend = (tenantId = TENANT_A) => changeTenantStatus(h.core, tenantId, "suspended", 1);
+
+  it("answers 403 tenant_suspended to create, open, close and resolve, and changes nothing", async () => {
+    const draft = await draftMarket(h);
+    const open = await openedMarket(h);
+    const closed = await closedMarket(h);
+    await suspend();
+    const before = h.core.store.snapshot();
+    const endpoints = [
+      { method: "POST", url: COLLECTION, body: validMarket(h) },
+      { method: "POST", url: `${COLLECTION}/${draft["id"]}/open`, contractPath: "/v1/markets/{id}/open" },
+      { method: "POST", url: `${COLLECTION}/${open["id"]}/close`, contractPath: "/v1/markets/{id}/close" },
+      { method: "POST", url: `${COLLECTION}/${closed["id"]}/resolve`, contractPath: "/v1/markets/{id}/resolve", body: { outcome: "YES" } },
+    ] as const;
+
+    for (const endpoint of endpoints) {
+      const answer = await call(h, endpoint.method, endpoint.url, { body: "body" in endpoint ? endpoint.body : undefined });
+
+      expect(answer.status, endpoint.url).toBe(403);
+      expect(answer.headers["content-type"]).toContain(PROBLEM_JSON);
+      expect(answer.headers["retry-after"]).toBeUndefined();
+      expect(answer.body).toMatchObject({ status: 403, code: "tenant_suspended", type: "urn:chance:problem:tenant-suspended", instance: endpoint.url });
+      expectContract("contractPath" in endpoint ? endpoint.contractPath : COLLECTION, endpoint.method, answer);
+    }
+    expect(h.core.store.snapshot()).toEqual(before);
+  });
+
+  it("still lists and reads markets, for admins and traders", async () => {
+    const open = await openedMarket(h);
+    await suspend();
+
+    const list = await listMarkets("", asTrader());
+    expect(list.status).toBe(200);
+    expect(idsOf(list)).toEqual([open["id"]]);
+    expectContract(COLLECTION, "GET", list);
+    expect((await call(h, "GET", `${COLLECTION}/${open["id"]}`, { token: asAdmin() })).status).toBe(200);
+  });
+
+  it("does not touch the other tenants, and serves the tenant again after the reactivation", async () => {
+    const open = await openedMarket(h);
+    await suspend();
+    expect((await createMarket(validMarket(h), asAdmin("admin-1", TENANT_B))).status).toBe(201);
+
+    await changeTenantStatus(h.core, TENANT_A, "active", 2);
+
+    expect((await call(h, "POST", `${COLLECTION}/${open["id"]}/close`)).status).toBe(200);
   });
 });

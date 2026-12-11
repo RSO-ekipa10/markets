@@ -20,6 +20,11 @@ info:
     - Traders see open, closed and resolved markets. Draft and opening markets are left out of their list and answer
       `404` when read by id. A trader who asks for `status=draft` or `status=opening` gets `403`.
 
+    Suspended organizations
+    - The platform admin can suspend a tenant. Until it is reactivated, creating, opening, closing and resolving a
+      market answer `403` with the code `tenant_suspended`. Reading markets works as before. An opening that was already
+      under way still settles.
+
     Opening a market (DM-19)
     - Opening is a saga. The market moves to `opening`, then trading's funding endpoint is called with the market id
       as `Idempotency-Key`. The market ends up `open` (200), back in `draft` (409, 502 or 503), or stays `opening`
@@ -116,7 +121,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Forbidden"
+          $ref: "#/components/responses/ForbiddenOrSuspended"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/markets/{id}:
@@ -196,7 +201,9 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          description: The caller is not a tenant admin or did not create the market (code `forbidden`)
+          description: |
+            The caller is not a tenant admin or did not create the market (code `forbidden`), or the tenant is
+            suspended (code `tenant_suspended`).
           content:
             application/problem+json:
               schema:
@@ -246,7 +253,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Forbidden"
+          $ref: "#/components/responses/ForbiddenOrSuspended"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
@@ -285,7 +292,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Forbidden"
+          $ref: "#/components/responses/ForbiddenOrSuspended"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
@@ -434,6 +441,15 @@ components:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/Problem"
+    ForbiddenOrSuspended:
+      description: |
+        The caller may not do this (code `forbidden`: the token lacks the role, belongs to a platform admin or has no
+        tenant), or the tenant's organization is suspended (code `tenant_suspended`). A suspended tenant can still read
+        its markets.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
     NotFound:
       description: |
         The tenant has no such market (code `not_found`). A trader gets this for a draft or opening market too.
@@ -509,6 +525,7 @@ components:
             - validation_failed
             - not_found
             - tenant_not_ready
+            - tenant_suspended
         errors:
           type: array
           description: The fields that failed validation, present on a 400

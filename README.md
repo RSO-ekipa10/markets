@@ -52,6 +52,12 @@ TenantSuspended and TenantReactivated set the tenant's `status` (`active` or `su
 Inbox entries are deleted by the outbox relay once they are older than `STREAM_MAX_AGE_DAYS` plus a day, by which time the broker no longer holds the event.
 
 The migrator and the consumer take the same advisory lock, so a start that migrates every registered schema and a tenant that arrives meanwhile never interleave. A tenant whose schema exists already only gets the files it lacks. The first time a process serves a tenant it checks that tenant's schema against the files under the same lock and applies what is missing, so a schema that an older instance provisioned during a rollout is brought up to date by the new one; later requests skip the check. Files are applied in the order of their numbers, so `1000_x.sql` follows `999_x.sql`.
+## Suspended organizations
+
+The platform admin can suspend an organization. The tenants service publishes `TenantSuspended` and `TenantReactivated`, and the service keeps each tenant's status in the tenant registry (see "Consuming tenant events"). While a tenant is suspended, creating, opening, closing and resolving one of its markets answer `403` with the code `tenant_suspended` (`urn:chance:problem:tenant-suspended`), and nothing is written. Listing and reading markets work as before, so members can still see them. The status is read at each request, so a suspension holds from the next request on, and a reactivation lifts it the same way.
+
+An opening that was already under way when the tenant was suspended is not undone: the funding call has been or may have been made, so the market is settled (open, or back in draft) by the request in flight or by the retry worker.
+
 ## Opening a market (saga, DM-19)
 
 Opening needs credits from the creator, which another service holds, so it is a saga with a state that survives a crash:
@@ -105,7 +111,7 @@ On SIGTERM (Kubernetes) or SIGINT (a terminal):
 
 - readiness answers 503 at once, and the process keeps serving for `SHUTDOWN_DELAY_MS` so the load balancer can stop sending requests;
 - the HTTP server then closes, so requests in flight finish;
-- the TenantCreated consumer finishes the message in hand and closes its connection;
+- the tenant events consumer finishes the message in hand and closes its connection;
 - the opening-retry worker and the outbox relay stop after the row or batch in progress;
 - the publisher's NATS connection drains and closes;
 - the database connections close;
@@ -148,7 +154,7 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 |---|---|
 | `src/domain` | The market and its rules, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
-| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the TenantCreated consumer, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
+| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |

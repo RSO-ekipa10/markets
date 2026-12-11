@@ -48,6 +48,13 @@ export class Forbidden extends UseCaseError {
   }
 }
 
+/** The tenant's organization is suspended: it can read its markets but not change them. */
+export class TenantSuspended extends UseCaseError {
+  constructor() {
+    super({ kind: "forbidden", code: "tenant_suspended" }, "This organization is suspended; its markets cannot be changed until it is reactivated");
+  }
+}
+
 /** There is no such market for this tenant. A trader gets the same answer for a market that is not visible yet. */
 export class NotFound extends UseCaseError {
   constructor(message = "There is no such market") {

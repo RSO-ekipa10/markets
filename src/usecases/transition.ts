@@ -2,7 +2,7 @@ import type { CloudEvent, EventName } from "../domain/events.js";
 import type { Market } from "../domain/market.js";
 import { NotFound, invalidState } from "./errors.js";
 import type { TenantStore, UseCaseDeps } from "./ports.js";
-import { outboxMessage, requireTenantAdmin, requireTenantStore } from "./support.js";
+import { outboxMessage, requireActiveTenant, requireTenantAdmin } from "./support.js";
 import type { MarketInput } from "./use-cases.js";
 
 /** What an admin transition decided for one market: its new state, the event that announces it and what to log. */
@@ -22,7 +22,7 @@ async function lostRace(tenant: TenantStore, marketId: string) {
 }
 
 /**
- * The part close and resolve have in common: admin only, the market has to exist, the caller's `plan` applies the
+ * The part close and resolve have in common: admin only, the tenant not suspended, the market has to exist, the caller's `plan` applies the
  * domain rule and builds the event, and then the new state and the event are stored in one transaction (REL-01).
  * The update only matches the status and version that were read, so of two racing calls one wins and the other gets
  * a 409.
@@ -34,7 +34,7 @@ export async function runAdminTransition(
 ): Promise<Market> {
   const { actor, marketId } = input;
   requireTenantAdmin(actor.role);
-  const tenant = await requireTenantStore(deps.store, actor.tenantId);
+  const tenant = await requireActiveTenant(deps.store, actor.tenantId);
   const current = await tenant.repositories.markets.findById(marketId);
   if (current === null) throw new NotFound();
 

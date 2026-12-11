@@ -87,7 +87,7 @@ export async function requireTenantStore(store: Store, tenantId: string): Promis
  * The caller's tenant store for a use case that changes markets: TenantNotReady while the tenant has no schema here,
  * TenantSuspended while its organization is suspended. Reads use requireTenantStore and are never refused. The status is
  * read per call, so a suspension applies from the next request; work that was already started (an opening whose funding
- * is settling) and system work such as closing at the close time do not ask.
+ * is settling) does not ask.
  */
 export async function requireActiveTenant(store: Store, tenantId: string): Promise<TenantStore> {
   const tenant = await requireTenantStore(store, tenantId);

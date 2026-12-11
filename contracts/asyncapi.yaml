@@ -487,6 +487,6 @@ components:
               description: If present it has to equal `tenantid`. Otherwise the event is malformed and skipped.
             statusVersion:
               type: integer
-              minimum: 1
+              minimum: 2
               maximum: 2147483647
               description: Applied only when above the version stored for the tenant (DM-04).

@@ -77,6 +77,14 @@ describe("MemoryStore tenant registry", () => {
     expect(await tenants.isSuspended(TENANT_A)).toBe(false);
   });
 
+  it("finds the status under an upper-case id, like the PostgreSQL store", async () => {
+    const { tenants } = new MemoryStore().repositories;
+    await tenants.provision(TENANT_A, START);
+    await tenants.applyStatus(TENANT_A, "suspended", 1);
+
+    expect(await tenants.isSuspended(TENANT_A.toUpperCase())).toBe(true);
+  });
+
   it("refuses a status for a tenant that is not registered, and does not call it suspended", async () => {
     const { tenants } = new MemoryStore().repositories;
 

@@ -269,8 +269,8 @@ describe("TenantCreatedConsumer", () => {
     });
   });
 
-  it("brings a consumer that exists to the settings of the service", async () => {
-    await manager.consumers.add(TENANTS_STREAM, { durable_name: CONSUMER_NAME, ack_policy: AckPolicy.Explicit, ack_wait: nanos(5000), filter_subject: "chance.tenants.>", max_ack_pending: 100 });
+  it("brings a consumer declared by an older version, with the one filter TenantCreated.*, to the settings of the service", async () => {
+    await manager.consumers.add(TENANTS_STREAM, { durable_name: CONSUMER_NAME, ack_policy: AckPolicy.Explicit, ack_wait: nanos(5000), filter_subject: "chance.tenants.TenantCreated.*", max_ack_pending: 100 });
 
     startConsumer({ ackWaitMs: 20_000 });
     await publish(event(E1, TENANT_A));

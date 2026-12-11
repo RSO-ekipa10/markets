@@ -22,8 +22,9 @@ async function lostRace(tenant: TenantStore, marketId: string) {
 }
 
 /**
- * The part close and resolve have in common: admin only, the tenant not suspended, the market has to exist, the caller's `plan` applies the
- * domain rule and builds the event, and then the new state and the event are stored in one transaction (REL-01).
+ * The part close and resolve have in common: admin only, the tenant not suspended, the market has to exist, the
+ * caller's `plan` applies the domain rule and builds the event, and then the new state and the event are stored in one
+ * transaction (REL-01).
  * The update only matches the status and version that were read, so of two racing calls one wins and the other gets
  * a 409.
  */

@@ -114,7 +114,7 @@ function registryOn(lane: Lane): TenantRegistry {
         data.tenantStatuses[tenantId] = { status, statusVersion };
         return true;
       }),
-    isSuspended: (id) => lane.exec((data) => data.tenantStatuses[id]?.status === "suspended"),
+    isSuspended: (id) => lane.exec((data) => data.tenantStatuses[id.toLowerCase()]?.status === "suspended"),
   };
 }
 

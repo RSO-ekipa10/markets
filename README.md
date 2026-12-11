@@ -58,6 +58,8 @@ The platform admin can suspend an organization. The tenants service publishes `T
 
 An opening that was already under way when the tenant was suspended is not undone: the funding call has been or may have been made, so the market is settled (open, or back in draft) by the request in flight or by the retry worker.
 
+Run this version of the service before the first suspension. When the consumer's filter changes, it keeps how far it has read, so a `TenantSuspended` that was published while an older version was running can be skipped.
+
 ## Opening a market (saga, DM-19)
 
 Opening needs credits from the creator, which another service holds, so it is a saga with a state that survives a crash:

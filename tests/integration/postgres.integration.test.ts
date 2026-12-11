@@ -305,6 +305,58 @@ describe("tenant schemas", () => {
     ]);
     expect(await ledgerOf(tenantSchemaName(T3), database)).toEqual(["001_init.sql", "003_add_note.sql"]);
   });
+
+  it("run file 1000 after file 999, though it sorts first as text", async () => {
+    const database = await freshDatabase("numeric_order");
+    await runMigrations(database, logger);
+    const folder = await folderWith({
+      "001_init.sql": null,
+      "999_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n",
+      "1000_index_note.sql": "CREATE INDEX markets_note ON markets (note);\n",
+    });
+
+    const applied = await inTransaction((client) => provisionTenantSchema(client, T1, now, logger, { ...MIGRATIONS_DIRS, tenant: folder }), database);
+
+    expect(applied).toEqual(["001_init.sql", "999_add_note.sql", "1000_index_note.sql"]);
+  });
+});
+
+describe("a tenant schema on first use", () => {
+  it("is brought up to date by the first forTenant of a store with newer files, once, and not by the second", async () => {
+    const database = await freshDatabase("first_use");
+    await runMigrations(database, logger);
+    const oldPod = new PostgresStore(database, logger);
+    await oldPod.transaction((repositories) => repositories.tenants.provision(T1, now));
+    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(["001_init.sql"]);
+
+    const newer = await folderWith({ "001_init.sql": null, "003_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
+    const newPodLog = new RecordingLogger();
+    const newPod = new PostgresStore(database, newPodLog, { ...MIGRATIONS_DIRS, tenant: newer });
+
+    // Two requests at once: the schema is migrated once.
+    expect(await Promise.all([newPod.forTenant(T1), newPod.forTenant(T1)])).toEqual([expect.anything(), expect.anything()]);
+    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(["001_init.sql", "003_add_note.sql"]);
+    expect(newPodLog.messages("info").filter((message) => message === "Applied a migration")).toHaveLength(1);
+
+    // Take the file's record away: a store that checked again would apply it again.
+    await database.query(`DELETE FROM "${tenantSchemaName(T1)}".schema_migrations WHERE version = '003_add_note.sql'`);
+    await database.query(`ALTER TABLE "${tenantSchemaName(T1)}".markets DROP COLUMN note`);
+    await newPod.forTenant(T1);
+    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(["001_init.sql"]);
+  });
+
+  it("does not migrate a tenant that is not registered, and repeats a check that failed", async () => {
+    const database = await freshDatabase("first_use_failing");
+    await runMigrations(database, logger);
+    await new PostgresStore(database, logger).transaction((repositories) => repositories.tenants.provision(T1, now));
+    const broken = await folderWith({ "001_init.sql": null, "002_broken.sql": "SELECT * FROM no_such_table;\n" });
+    const store = new PostgresStore(database, logger, { ...MIGRATIONS_DIRS, tenant: broken });
+
+    expect(await store.forTenant(T2)).toBeNull();
+    expect((await database.query("SELECT 1 FROM information_schema.schemata WHERE schema_name = $1", [tenantSchemaName(T2)])).rowCount).toBe(0);
+    await expect(store.forTenant(T1)).rejects.toThrow("no_such_table");
+    await expect(store.forTenant(T1)).rejects.toThrow("no_such_table");
+  });
 });
 
 describe("the markets table", () => {

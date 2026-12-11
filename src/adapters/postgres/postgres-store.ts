@@ -17,7 +17,8 @@ import type {
   TenantStore,
 } from "../../usecases/ports.js";
 import { withClient } from "./connection.js";
-import { provisionTenantSchema } from "./migrate.js";
+import { MIGRATIONS_DIRS, migrateTenantSchema, provisionTenantSchema } from "./migrate.js";
+import type { MigrationFolders } from "./migrate.js";
 
 /** A pool, or a connection that belongs to one open transaction. */
 type Db = Pick<pg.Pool, "query">;
@@ -270,10 +271,16 @@ export class PostgresStore implements Store {
   readonly repositories: SharedRepositories;
   /** A registration is never undone, so a tenant found once is not looked up again. */
   private readonly known = new Set<string>();
+  /**
+   * Tenants whose schema this process has brought up to date, by the check that is running or has finished. An old
+   * Pod may provision a tenant during a rollout and leave its schema behind this version's files.
+   */
+  private readonly checked = new Map<string, Promise<void>>();
 
   constructor(
     private readonly pool: pg.Pool,
     private readonly logger: Logger = quiet,
+    private readonly folders: MigrationFolders = MIGRATIONS_DIRS,
   ) {
     this.repositories = sharedOver(pool, false, logger);
   }
@@ -289,11 +296,28 @@ export class PostgresStore implements Store {
       if (!(await this.repositories.tenants.isRegistered(id))) return null;
       this.known.add(id);
     }
+    await this.migrateOnFirstUse(id);
     return {
       tenantId: id,
       repositories: tenantOver(this.pool, false, id, this.logger),
       transaction: (work) => this.withTransaction((connection) => work(tenantOver(connection, true, id, this.logger))),
     };
+  }
+
+  private migrateOnFirstUse(id: string): Promise<void> {
+    let check = this.checked.get(id);
+    if (check === undefined) {
+      check = migrateTenantSchema(this.pool, id, this.logger, this.folders).then(
+        () => undefined,
+        (error: unknown) => {
+          // A failed check is repeated by the next call.
+          this.checked.delete(id);
+          throw error;
+        },
+      );
+      this.checked.set(id, check);
+    }
+    return check;
   }
 
   async withRelayLock<T>(work: (outbox: OutboxRepository) => Promise<T>): Promise<T | null> {

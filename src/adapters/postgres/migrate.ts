@@ -43,9 +43,20 @@ const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 
 const checksumOf = (sql: string): string => createHash("sha256").update(sql).digest("hex");
 
+/** File names ordered by the number before the first underscore, so `1000_x.sql` follows `999_x.sql`. */
+export function migrationOrder(names: readonly string[]): string[] {
+  const numberOf = (name: string): bigint => BigInt(name.slice(0, name.indexOf("_")));
+  return [...names].sort((a, b) => {
+    const first = numberOf(a);
+    const second = numberOf(b);
+    if (first !== second) return first < second ? -1 : 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+
 /** The scripts of a folder, ordered by their number. */
 export async function readMigrationFiles(folder: URL): Promise<Script[]> {
-  const names = (await readdir(folder)).filter((name) => SCRIPT_NAME.test(name)).sort();
+  const names = migrationOrder((await readdir(folder)).filter((name) => SCRIPT_NAME.test(name)));
   const scripts: Script[] = [];
   for (const name of names) {
     const sql = await readFile(new URL(name, folder), "utf8");
@@ -140,6 +151,21 @@ export async function runMigrations(pool: pg.Pool, logger: Logger, folders: Migr
     }
   });
   return report;
+}
+
+/**
+ * Brings the schema of a tenant that is already registered up to date. Takes the migration lock like the other
+ * migrations, so it waits for a startup run or a provisioning in progress. Returns the versions applied.
+ */
+export async function migrateTenantSchema(pool: pg.Pool, tenantId: string, logger: Logger, folders: MigrationFolders = MIGRATIONS_DIRS): Promise<string[]> {
+  const schema = tenantSchemaName(tenantId);
+  const scripts = await readMigrationFiles(folders.tenant);
+  return withClient(pool, (connection) =>
+    inOwnTransaction(connection, async () => {
+      await connection.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_KEY]);
+      return migrateSchema(connection, schema, scripts, "tenant", logger);
+    }),
+  );
 }
 
 /**

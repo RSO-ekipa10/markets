@@ -14,6 +14,9 @@ export const MAX_PAGE_SIZE = 100;
 /** Inbox name under which the TenantCreated handler records its events. */
 export const TENANT_CREATED_CONSUMER = "tenant-created";
 
+/** Inbox name of TenantSuspended and TenantReactivated; their event ids are UUIDs, so one name serves both. */
+export const TENANT_STATUS_CONSUMER = "tenant-status";
+
 // Opening saga (DM-19): a worker claims PENDING_OPENING_BATCH rows per tick and leases them for OPENING_LEASE_MS; the
 // request that starts an opening leases its own row for just as long.
 export const OPENING_LEASE_MS = 60_000;

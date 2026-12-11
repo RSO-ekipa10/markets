@@ -1,5 +1,5 @@
 import type { Market, MarketStatus } from "../domain/market.js";
-import type { TenantCreatedNotice } from "../domain/tenant.js";
+import type { TenantCreatedNotice, TenantStatusNotice } from "../domain/tenant.js";
 import type { Actor, PendingOpening } from "./ports.js";
 import type { PageInput, PageOf } from "./support.js";
 
@@ -109,6 +109,16 @@ export type ProvisionTenantResult = "provisioned" | "duplicate";
  * create and migrate the tenant's schema, and register the tenant.
  */
 export type ProvisionTenantUseCase = UseCase<TenantCreatedNotice, ProvisionTenantResult>;
+
+/** "duplicate": the event id was in the inbox already. "stale": its version is not above the one the tenant holds. */
+export type ChangeTenantStatusResult = "applied" | "stale" | "duplicate";
+
+/**
+ * Handles TenantSuspended and TenantReactivated: in one transaction record the event in the inbox, register the tenant
+ * if TenantCreated has not been handled yet (so a suspension that arrives first is not lost), and apply the status
+ * when its version is above the stored one.
+ */
+export type ChangeTenantStatusUseCase = UseCase<TenantStatusNotice, ChangeTenantStatusResult>;
 
 /** The use cases the web layer needs (src/web/context.ts). */
 export type MarketUseCases = {

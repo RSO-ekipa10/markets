@@ -9,10 +9,11 @@ import { FinishOpening } from "../../src/usecases/finish-opening.js";
 import { GetMarket } from "../../src/usecases/get-market.js";
 import { ListMarkets } from "../../src/usecases/list-markets.js";
 import { OpenMarket } from "../../src/usecases/open-market.js";
+import { ChangeTenantStatus } from "../../src/usecases/change-tenant-status.js";
 import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
 import { ResolveMarket } from "../../src/usecases/resolve-market.js";
 import { RetryOpening } from "../../src/usecases/retry-opening.js";
-import type { MarketUseCases, ProvisionTenantUseCase, RetryOpeningUseCase } from "../../src/usecases/use-cases.js";
+import type { ChangeTenantStatusUseCase, MarketUseCases, ProvisionTenantUseCase, RetryOpeningUseCase } from "../../src/usecases/use-cases.js";
 import { RecordingLogger, SequentialIds, TENANT_A, TENANT_B, TestClock } from "./fakes.js";
 
 export interface CoreOptions {
@@ -38,7 +39,7 @@ export function createCore({ autoProvision = false, fundingMode = "funded" }: Co
 
   const finishOpening = new FinishOpening({ ...shared, funding });
   const retryOpening: RetryOpeningUseCase = new RetryOpening(finishOpening, logger);
-  const useCases: MarketUseCases & { provisionTenant: ProvisionTenantUseCase } = {
+  const useCases: MarketUseCases & { provisionTenant: ProvisionTenantUseCase; changeTenantStatus: ChangeTenantStatusUseCase } = {
     createMarket: new CreateMarket(shared, rules),
     listMarkets: new ListMarkets(store),
     getMarket: new GetMarket(store),
@@ -46,6 +47,7 @@ export function createCore({ autoProvision = false, fundingMode = "funded" }: Co
     closeMarket: new CloseMarket(shared),
     resolveMarket: new ResolveMarket(shared),
     provisionTenant: new ProvisionTenant({ store, clock, logger }),
+    changeTenantStatus: new ChangeTenantStatus({ store, clock, logger }),
   };
   return { store, clock, ids, logger, rules, funding, finishOpening, retryOpening, useCases };
 }
@@ -61,4 +63,16 @@ export async function provisionTenants(core: Core, tenantIds: readonly string[] 
     correlationId: `provision-${tenantId.slice(-2)}`,
   }));
   for (const event of events) await core.useCases.provisionTenant.execute(event);
+}
+
+/** Applies a TenantSuspended (status "suspended") or TenantReactivated (status "active") event of the given version. */
+export function changeTenantStatus(core: Core, tenantId: string, status: "suspended" | "active", statusVersion: number) {
+  return core.useCases.changeTenantStatus.execute({
+    eventId: `00000000-0000-7000-8000-${String(statusVersion).padStart(12, "0")}`,
+    eventType: status === "suspended" ? "si.chance.tenants.TenantSuspended.v1" : "si.chance.tenants.TenantReactivated.v1",
+    tenantId,
+    correlationId: null,
+    status,
+    statusVersion,
+  });
 }

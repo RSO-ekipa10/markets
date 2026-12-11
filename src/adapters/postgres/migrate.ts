@@ -114,15 +114,15 @@ async function migrateSchema(db: Db, schema: string, scripts: readonly Script[],
   return applied;
 }
 
-/** One schema's migration as a transaction of its own. */
-async function inOwnTransaction<T>(db: Db, work: () => Promise<T>): Promise<T> {
+/** One schema's migration as a transaction of its own. A connection whose rollback fails is handed to `discard`. */
+async function inOwnTransaction<T>(db: Db, discard: (reason: Error) => void, work: () => Promise<T>): Promise<T> {
   await db.query("BEGIN");
   try {
     const result = await work();
     await db.query("COMMIT");
     return result;
   } catch (error) {
-    await db.query("ROLLBACK").catch(() => undefined);
+    await db.query("ROLLBACK").catch(discard);
     throw error;
   }
 }
@@ -139,10 +139,10 @@ export async function runMigrations(pool: pg.Pool, logger: Logger, folders: Migr
   await withClient(pool, async (connection, discard) => {
     await connection.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
     try {
-      report.shared = await inOwnTransaction(connection, () => migrateSchema(connection, "shared", sharedScripts, "shared", logger));
+      report.shared = await inOwnTransaction(connection, discard, () => migrateSchema(connection, "shared", sharedScripts, "shared", logger));
       const registered = await connection.query<{ schema_name: string }>("SELECT schema_name FROM shared.tenant_registry ORDER BY schema_name");
       for (const { schema_name: schema } of registered.rows) {
-        const done = await inOwnTransaction(connection, () => migrateSchema(connection, schema, tenantScripts, "tenant", logger));
+        const done = await inOwnTransaction(connection, discard, () => migrateSchema(connection, schema, tenantScripts, "tenant", logger));
         if (done.length > 0) report.tenants[schema] = done;
       }
     } finally {
@@ -160,8 +160,8 @@ export async function runMigrations(pool: pg.Pool, logger: Logger, folders: Migr
 export async function migrateTenantSchema(pool: pg.Pool, tenantId: string, logger: Logger, folders: MigrationFolders = MIGRATIONS_DIRS): Promise<string[]> {
   const schema = tenantSchemaName(tenantId);
   const scripts = await readMigrationFiles(folders.tenant);
-  return withClient(pool, (connection) =>
-    inOwnTransaction(connection, async () => {
+  return withClient(pool, (connection, discard) =>
+    inOwnTransaction(connection, discard, async () => {
       await connection.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_KEY]);
       return migrateSchema(connection, schema, scripts, "tenant", logger);
     }),

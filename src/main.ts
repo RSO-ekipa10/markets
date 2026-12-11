@@ -23,6 +23,7 @@ import { CreateMarket } from "./usecases/create-market.js";
 import { FinishOpening } from "./usecases/finish-opening.js";
 import { GetMarket } from "./usecases/get-market.js";
 import { ListMarkets } from "./usecases/list-markets.js";
+import { ChangeTenantStatus } from "./usecases/change-tenant-status.js";
 import { OpenMarket } from "./usecases/open-market.js";
 import { ProvisionTenant } from "./usecases/provision-tenant.js";
 import type { EventPublisher, FundingClient, Logger, Store } from "./usecases/ports.js";
@@ -64,7 +65,7 @@ interface StoreHandle {
   pool: pg.Pool | null;
 }
 
-/** PostgreSQL, or, without a DATABASE_URL (a local run), memory. The database is not touched before `migrate`. */
+/** PostgreSQL, or, without a DATABASE_URL (a local run), memory. The database is not touched before `migrateWhenReachable`. */
 function openStore(config: Config, logger: Logger): StoreHandle {
   if (config.databaseUrl === null) {
     logger.warn({}, "DATABASE_URL is not set: keeping all data in memory");
@@ -164,16 +165,18 @@ async function main(): Promise<void> {
     intervalMs: config.openingRetryIntervalMs,
     worstCallMs: worstFundingCallMs(config.funding),
   });
-  // Tenants come in as TenantCreated events. Without a broker only the memory store is left (a database needs
+  // Tenants and their suspensions come in as events. Without a broker only the memory store is left (a database needs
   // NATS_URL), and it registers a tenant on its first request.
-  const tenantCreated =
-    config.natsUrl === null ? null : new TenantCreatedConsumer({ url: config.natsUrl, provision: new ProvisionTenant(deps), logger });
+  const tenantEvents =
+    config.natsUrl === null
+      ? null
+      : new TenantCreatedConsumer({ url: config.natsUrl, provision: new ProvisionTenant(deps), changeStatus: new ChangeTenantStatus(deps), logger });
 
   await app.listen({ port: config.port, host: "0.0.0.0" });
   logger.info({ port: config.port }, "Listening");
   if (pool !== null) await migrateWhenReachable(pool, logger);
   started = true;
-  for (const worker of [relay, openingRetry, tenantCreated]) worker?.start();
+  for (const worker of [relay, openingRetry, tenantEvents]) worker?.start();
 
   const shutdown = createShutdown(
     {
@@ -182,7 +185,7 @@ async function main(): Promise<void> {
       },
       closeServer: () => app.close(),
       stopConsumer: async () => {
-        await tenantCreated?.stop();
+        await tenantEvents?.stop();
       },
       stopOpeningRetry: () => openingRetry.stop(),
       stopRelay: () => relay.stop(),

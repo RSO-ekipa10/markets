@@ -3,7 +3,7 @@ info:
   title: Chance markets event contract
   version: 0.1.0
   description: |
-    The events the markets service publishes to NATS JetStream, and the one event it consumes.
+    The events the markets service publishes to NATS JetStream, and the three events of the tenants service it consumes.
 
     Format
     - Every event is a CloudEvents 1.0 document in structured JSON mode. The message body is the whole CloudEvent.
@@ -21,9 +21,11 @@ info:
       than the copy it holds, and should deduplicate on the event `id`.
     - Events contain ids and never the names or e-mail addresses of people (DM-14).
 
-    Consumed event
-    - TenantCreated, from the tenants service (stream `TENANTS`), is read through the durable pull consumer
-      `markets`. It creates the tenant's schema in this service.
+    Consumed events
+    - TenantCreated, TenantSuspended and TenantReactivated, from the tenants service (stream `TENANTS`), are read
+      through the durable pull consumer `markets`. TenantCreated creates the tenant's schema in this service. The
+      other two set the tenant's status; a suspended tenant cannot create, open, close or resolve markets (403
+      `tenant_suspended`) while reads keep working.
 defaultContentType: application/json
 servers:
   nats:
@@ -63,14 +65,33 @@ channels:
     address: chance.tenants.TenantCreated.{tenantId}
     description: |
       Published by the tenants service on its stream `TENANTS`; the tenants contract is the source of truth. This
-      service reads it with the durable pull consumer `markets`: filter `chance.tenants.TenantCreated.*`, explicit
-      ack, deliver all, ack wait 30 s.
+      service reads it with the durable pull consumer `markets`: filters `chance.tenants.TenantCreated.*`,
+      `chance.tenants.TenantSuspended.*` and `chance.tenants.TenantReactivated.*`, explicit ack, deliver all, ack
+      wait 30 s.
     parameters:
       tenantId:
         description: UUID of the tenant
     messages:
       TenantCreated:
         $ref: "#/components/messages/TenantCreated"
+  tenantSuspended:
+    address: chance.tenants.TenantSuspended.{tenantId}
+    description: The platform admin froze the tenant. Read by the same consumer as TenantCreated.
+    parameters:
+      tenantId:
+        description: UUID of the tenant
+    messages:
+      TenantSuspended:
+        $ref: "#/components/messages/TenantSuspended"
+  tenantReactivated:
+    address: chance.tenants.TenantReactivated.{tenantId}
+    description: The tenant works again. Read by the same consumer as TenantCreated.
+    parameters:
+      tenantId:
+        description: UUID of the tenant
+    messages:
+      TenantReactivated:
+        $ref: "#/components/messages/TenantReactivated"
 
 operations:
   publishMarketOpened:
@@ -98,6 +119,22 @@ operations:
       schema if it is missing, applies all tenant migrations and registers the tenant. The message is acknowledged
       after the commit. A transient failure is negatively acknowledged with a delay. A malformed event or an unknown
       type is logged and acknowledged, so that it cannot block the consumer.
+  receiveTenantSuspended:
+    action: receive
+    channel:
+      $ref: "#/channels/tenantSuspended"
+    summary: Freeze the tenant
+    description: |
+      A single transaction records the event id in the inbox, registers the tenant (schema included) if TenantCreated
+      has not been handled yet, and sets the status `suspended` when `statusVersion` is above the one stored (DM-04).
+      An older or repeated event changes nothing and is acknowledged. A malformed event, such as one without a
+      `statusVersion`, is logged and acknowledged.
+  receiveTenantReactivated:
+    action: receive
+    channel:
+      $ref: "#/channels/tenantReactivated"
+    summary: Let the tenant change markets again
+    description: Handled like TenantSuspended, with the status `active`.
 
 components:
   messages:
@@ -133,6 +170,22 @@ components:
         $ref: "#/components/schemas/NatsHeaders"
       payload:
         $ref: "#/components/schemas/TenantCreatedEvent"
+    TenantSuspended:
+      name: TenantSuspended
+      title: A tenant was suspended (consumed)
+      contentType: application/json
+      headers:
+        $ref: "#/components/schemas/NatsHeaders"
+      payload:
+        $ref: "#/components/schemas/TenantSuspendedEvent"
+    TenantReactivated:
+      name: TenantReactivated
+      title: A tenant was reactivated (consumed)
+      contentType: application/json
+      headers:
+        $ref: "#/components/schemas/NatsHeaders"
+      payload:
+        $ref: "#/components/schemas/TenantReactivatedEvent"
 
   schemas:
     NatsHeaders:
@@ -353,3 +406,87 @@ components:
               type: string
               format: uuid
               description: If present it has to equal `tenantid`. Otherwise the event is malformed and skipped.
+    TenantSuspendedEvent:
+      type: object
+      description: |
+        The part of the tenants service's TenantSuspended event that this service reads; the full schema is in the
+        tenants contract. Other fields, such as `reason`, are ignored.
+      required:
+        - specversion
+        - id
+        - type
+        - tenantid
+        - data
+      properties:
+        specversion:
+          type: string
+          const: "1.0"
+        id:
+          type: string
+          format: uuid
+          description: Deduplication key for the inbox
+        type:
+          type: string
+          const: si.chance.tenants.TenantSuspended.v1
+        tenantid:
+          type: string
+          format: uuid
+          description: The tenant to freeze. Always read from here, never only from the data.
+        correlationid:
+          type: string
+        data:
+          type: object
+          required:
+            - statusVersion
+          properties:
+            tenantId:
+              type: string
+              format: uuid
+              description: If present it has to equal `tenantid`. Otherwise the event is malformed and skipped.
+            statusVersion:
+              type: integer
+              minimum: 1
+              maximum: 2147483647
+              description: Applied only when above the version stored for the tenant (DM-04). Without it the event is malformed and skipped.
+    TenantReactivatedEvent:
+      type: object
+      description: |
+        The part of the tenants service's TenantReactivated event that this service reads; the full schema is in the
+        tenants contract.
+      required:
+        - specversion
+        - id
+        - type
+        - tenantid
+        - data
+      properties:
+        specversion:
+          type: string
+          const: "1.0"
+        id:
+          type: string
+          format: uuid
+          description: Deduplication key for the inbox
+        type:
+          type: string
+          const: si.chance.tenants.TenantReactivated.v1
+        tenantid:
+          type: string
+          format: uuid
+          description: The tenant that works again. Always read from here, never only from the data.
+        correlationid:
+          type: string
+        data:
+          type: object
+          required:
+            - statusVersion
+          properties:
+            tenantId:
+              type: string
+              format: uuid
+              description: If present it has to equal `tenantid`. Otherwise the event is malformed and skipped.
+            statusVersion:
+              type: integer
+              minimum: 1
+              maximum: 2147483647
+              description: Applied only when above the version stored for the tenant (DM-04).

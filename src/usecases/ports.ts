@@ -1,5 +1,6 @@
 import type { CloudEvent } from "../domain/events.js";
 import type { Market, MarketRules, MarketStatus } from "../domain/market.js";
+import type { TenantStatus } from "../domain/tenant.js";
 
 // The edge of the use cases: what they ask of the outside world. Adapters supply the implementations (ADR-001).
 
@@ -145,7 +146,7 @@ export type InboxRepository = {
   purge(cutoff: Date): Promise<number>;
 };
 
-/** Which tenants have a schema here. */
+/** Which tenants have a schema here, and whether each one may change its markets. */
 export type TenantRegistry = {
   /**
    * Makes the tenant's schema if absent, applies the tenant migrations it misses and registers the tenant. Repeating
@@ -153,6 +154,14 @@ export type TenantRegistry = {
    */
   provision(tenantId: string, now: Date): Done;
   isRegistered(id: string): Promise<boolean>;
+  /**
+   * Moves the tenant to `status` only when `statusVersion` is above the version it holds (DM-04); a late or repeated
+   * event changes nothing. True if it was applied. The tenant must be registered. A tenant no event has changed is
+   * active at version 0.
+   */
+  applyStatus(tenantId: string, status: TenantStatus, statusVersion: number): Promise<boolean>;
+  /** True while the tenant is suspended. A tenant that is not registered is not suspended. */
+  isSuspended(id: string): Promise<boolean>;
 };
 
 /** A market stuck in "opening" until trading's funding answer is settled. */

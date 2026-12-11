@@ -5,7 +5,7 @@ The contracts are written first and the code follows them. Tests fail when the t
 | File | What it says |
 |---|---|
 | `openapi.yaml` | OpenAPI 3.1: every HTTP endpoint, the bearer JWT scheme, `application/problem+json` errors and their codes, cursor pagination, the answers of opening a market (200, 202, 409, 502, 503) |
-| `asyncapi.yaml` | AsyncAPI 3.0: the three events the service publishes (MarketOpened, MarketClosed, MarketResolved) and the one it consumes (TenantCreated of the tenants service) |
+| `asyncapi.yaml` | AsyncAPI 3.0: the three events the service publishes (MarketOpened, MarketClosed, MarketResolved) and the three it consumes (TenantCreated, TenantSuspended and TenantReactivated of the tenants service) |
 | `outgoing/trading-market-funding.openapi.yaml` | OpenAPI 3.1: the funding endpoint of trading that markets calls to open a market, with its idempotency rules and what markets does with each answer |
 
 ## For the authors of consuming services
@@ -36,12 +36,18 @@ The contracts are written first and the code follows them. Tests fail when the t
 
 ## What markets consumes
 
-TenantCreated of the tenants service (stream `TENANTS`), through the durable pull consumer `markets` (filter
-`chance.tenants.TenantCreated.*`, explicit ack, deliver all):
+TenantCreated, TenantSuspended and TenantReactivated of the tenants service (stream `TENANTS`), through the durable
+pull consumer `markets` (filters `chance.tenants.TenantCreated.*`, `chance.tenants.TenantSuspended.*` and
+`chance.tenants.TenantReactivated.*`, explicit ack, deliver all):
 
 - One transaction stores the event id in the inbox (one consumer name per kind of event), creates the tenant's
   schema if it is missing, applies every tenant migration and registers the tenant. The message is acknowledged
   only after the commit.
+- TenantSuspended and TenantReactivated set the tenant's status, each with a `data.statusVersion` (DM-04). One
+  transaction stores the event id, registers the tenant first if its TenantCreated has not been handled yet (a
+  suspension that arrives first is kept, and the later TenantCreated leaves the status alone), and applies the
+  status only when the version is above the one stored. An older or repeated event changes nothing. An event without
+  a whole `statusVersion` of at least 1 is malformed.
 - A repeat of the same event id commits nothing new and is acknowledged.
 - A transient failure (the store does not answer) is negatively acknowledged with a delay, so the event comes back.
 - A malformed event or an unknown type is logged as a warning and acknowledged: a poison message never blocks the

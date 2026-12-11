@@ -298,7 +298,7 @@ paths:
         - Health
       operationId: healthStartup
       summary: Startup probe
-      description: Succeeds as soon as the service is listening.
+      description: Succeeds once the service is listening and the database migrations are done.
       security: []
       responses:
         "200":
@@ -307,6 +307,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Health"
+        "503":
+          description: The migrations are still running (`starting`)
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
   /health/ready:
     get:
       tags:
@@ -315,7 +321,7 @@ paths:
       summary: Readiness probe
       description: |
         Checks the service's own store and nothing else, so an identity provider outage does not make it fail. It
-        answers 503 from the moment the process receives SIGTERM until it exits. That gives the load balancer time to
+        answers 503 while the migrations run, and from the moment the process receives SIGTERM until it exits. That gives the load balancer time to
         stop routing requests before the server closes.
       security: []
       responses:
@@ -326,7 +332,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Health"
         "503":
-          description: The store does not respond (`not_ready`) or the service is shutting down (`shutting_down`)
+          description: The migrations are still running (`starting`), the store does not respond (`not_ready`) or the service is shutting down (`shutting_down`)
           content:
             application/problem+json:
               schema:

@@ -160,6 +160,37 @@ describe("probes", () => {
     expectContract(`/health/${probe}`, "GET", answer);
   });
 
+  it("report 503 on the startup and readiness probes, and nowhere else, until the migrations are done", async () => {
+    await withOwnHarness(async (own) => {
+      own.setStarted(false);
+      for (const url of ["/health/startup", "/health/ready"]) {
+        const answer = await call(own, "GET", url, { token: null });
+        expect(answer.status, url).toBe(503);
+        expect(answer.body, url).toMatchObject({ status: 503, code: "starting" });
+        expectContract(url, "GET", answer);
+      }
+      expect((await call(own, "GET", "/health/live", { token: null })).status).toBe(200);
+
+      own.setStarted(true);
+      for (const url of ["/health/startup", "/health/ready"]) {
+        expect((await call(own, "GET", url, { token: null })).status, url).toBe(200);
+      }
+    });
+  });
+
+  it("do not ask the store while the migrations run", async () => {
+    await withOwnHarness(async (own) => {
+      let pings = 0;
+      own.core.store.ping = () => {
+        pings += 1;
+        return Promise.resolve();
+      };
+      own.setStarted(false);
+      await call(own, "GET", "/health/ready", { token: null });
+      expect(pings).toBe(0);
+    });
+  });
+
   it("report not ready, but alive, when the store does not answer", async () => {
     await withOwnHarness(async (own) => {
       own.core.store.ping = () => Promise.reject(new Error("the store is down"));

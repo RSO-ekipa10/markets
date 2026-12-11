@@ -14,7 +14,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 | `POST /v1/markets/{id}/open` | tenant admin, the creator | Fund and open a draft market: `200` when it is open, `202` while the funding outcome is unknown and the market stays `opening` |
 | `POST /v1/markets/{id}/close` | tenant admin | Close an open market |
 | `POST /v1/markets/{id}/resolve` | tenant admin | Resolve a closed market with `{"outcome": "YES"}` or `{"outcome": "NO"}` |
-| `GET /health/startup`, `/health/ready`, `/health/live` | Kubernetes | Probes; readiness answers `503` while the database does not answer and as soon as the process gets SIGTERM, liveness only checks the process |
+| `GET /health/startup`, `/health/ready`, `/health/live` | Kubernetes | Probes; the server listens first and the migrations run after, and startup and readiness answer `503` (`starting`) until they are done. Readiness also answers `503` while the database does not answer and as soon as the process gets SIGTERM, liveness only checks the process |
 
 Token contract v2: the token names exactly one organization (the tenant). The tenant role is that organization's group, `/tenant-admin` or `/trader`, in `organization.<alias>.groups`. A token with both groups, another group or none has no tenant role, and a realm role `trader` or `tenant-admin` counts for nothing. `platform-admin` stays a realm role. A platform admin sees no tenant's data and gets `403` on every markets endpoint, as does a token without a tenant or without a tenant role. A market of another tenant answers `404`, exactly like one that does not exist. A trader who asks for `status=draft` or `status=opening` gets `403`.
 
@@ -164,7 +164,7 @@ The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expect
 
 ## What it needs
 
-- **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for about a minute.
+- **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for about a minute, while the probes answer `503`.
 - **NATS with JetStream**: the stream `MARKETS` is created by the service itself. A broker that is not reachable at startup is retried at every publish.
 - **The tenants service**: its `TenantCreated` events on the stream `TENANTS`. A tenant has no schema here, and every request of it answers `503 tenant_not_ready`, until its event has been handled.
 - **The identity provider**: the signing keys of the tokens, and the client `markets` (a service account) whose client-credentials token goes to trading.

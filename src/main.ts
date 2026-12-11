@@ -164,7 +164,8 @@ async function main(): Promise<void> {
     intervalMs: config.openingRetryIntervalMs,
     worstCallMs: worstFundingCallMs(config.funding),
   });
-  // Tenants come in as TenantCreated events; without a broker they are registered on their first request instead.
+  // Tenants come in as TenantCreated events. Without a broker only the memory store is left (a database needs
+  // NATS_URL), and it registers a tenant on its first request.
   const tenantCreated =
     config.natsUrl === null ? null : new TenantCreatedConsumer({ url: config.natsUrl, provision: new ProvisionTenant(deps), logger });
 

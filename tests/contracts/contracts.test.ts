@@ -5,6 +5,8 @@ import { TradingFundingClient } from "../../src/adapters/trading/trading-funding
 import { eventSubject, marketClosedEvent, marketOpenedEvent, marketResolvedEvent } from "../../src/domain/events.js";
 import type { EventName } from "../../src/domain/events.js";
 import type { Market } from "../../src/domain/market.js";
+import { TENANT_CREATED_TYPE, TENANT_REACTIVATED_TYPE, TENANT_SUSPENDED_TYPE, readTenantEvent } from "../../src/domain/tenant.js";
+import type { ConsumedEvent } from "../../src/domain/tenant.js";
 import { asyncapi, eventErrors, fundingErrors, openapi, tradingFunding } from "../support/contracts.js";
 import { RecordingLogger, TENANT_A } from "../support/fakes.js";
 import { requestBody, requestUrl } from "../support/http.js";
@@ -157,16 +159,17 @@ describe("contracts/asyncapi.yaml", () => {
 
   const closedState = { closedAt: ctx.now, closedBy: "admin-2" };
 
-  it("is AsyncAPI 3.0 with one channel and one send operation per published event, and the consumed TenantCreated", () => {
+  it("is AsyncAPI 3.0 with one channel and one send operation per published event, and the three consumed tenant events", () => {
     expect(asyncapi["asyncapi"]).toMatch(/^3.0./);
 
     const published: EventName[] = ["MarketOpened", "MarketClosed", "MarketResolved"];
     const addresses = Object.values(asyncapi["channels"] as Record<string, { address: string }>).map(({ address }) => address);
-    const expectedAddresses = [...published.map((name) => eventSubject(name, "{tenantId}")), "chance.tenants.TenantCreated.{tenantId}"];
+    const consumed = ["TenantCreated", "TenantSuspended", "TenantReactivated"].map((name) => `chance.tenants.${name}.{tenantId}`);
+    const expectedAddresses = [...published.map((name) => eventSubject(name, "{tenantId}")), ...consumed];
     expect(addresses.sort()).toEqual(expectedAddresses.sort());
 
     const actions = Object.values(asyncapi["operations"] as Record<string, { action: string }>).map(({ action }) => action);
-    expect(actions.sort()).toEqual(["receive", "send", "send", "send"]);
+    expect(actions.sort()).toEqual(["receive", "receive", "receive", "send", "send", "send"]);
   });
 
   it("accepts what the three event builders produce", () => {
@@ -199,6 +202,37 @@ describe("contracts/asyncapi.yaml", () => {
       expect(row.subject).toBe(eventSubject(row.type.split(".")[3] as EventName, TENANT_A));
     }
     await h.app.close();
+  });
+
+  describe("the tenant events it consumes", () => {
+    const envelope = { specversion: "1.0", id: "018f3c1e-7a00-7000-8000-000000000e02", tenantid: TENANT_A, correlationid: "corr-1" };
+    const created = { ...envelope, type: TENANT_CREATED_TYPE, data: { tenantId: TENANT_A, name: "Acme", slug: "acme", createdAt: "2026-11-01T10:00:00Z" } };
+    const suspended = {
+      ...envelope,
+      type: TENANT_SUSPENDED_TYPE,
+      data: { tenantId: TENANT_A, reason: "spam", statusVersion: 1, suspendedAt: "2026-11-01T10:00:00Z" },
+    };
+    const reactivated = { ...envelope, type: TENANT_REACTIVATED_TYPE, data: { tenantId: TENANT_A, statusVersion: 2, reactivatedAt: "2026-11-02T10:00:00Z" } };
+
+    it("accepts the events as the tenants service publishes them, and the readers take the same events", () => {
+      const samples: Array<[string, Record<string, unknown>, ConsumedEvent["kind"]]> = [
+        ["TenantCreatedEvent", created, "tenant_created"],
+        ["TenantSuspendedEvent", suspended, "tenant_status"],
+        ["TenantReactivatedEvent", reactivated, "tenant_status"],
+      ];
+      for (const [schema, event, kind] of samples) {
+        expect(eventErrors(schema, event), schema).toEqual([]);
+        expect(readTenantEvent(event).kind, schema).toBe(kind);
+      }
+    });
+
+    it("rejects a status event without a status version, which the readers skip as well", () => {
+      for (const [schema, event] of [["TenantSuspendedEvent", suspended], ["TenantReactivatedEvent", reactivated]] as const) {
+        const broken = { ...event, data: { tenantId: TENANT_A } };
+        expect(eventErrors(schema, broken), schema).not.toEqual([]);
+        expect(readTenantEvent(broken).kind, schema).toBe("ignored");
+      }
+    });
   });
 
   describe("rejects an event that breaks the contract", () => {

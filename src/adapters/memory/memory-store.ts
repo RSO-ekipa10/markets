@@ -1,4 +1,6 @@
 import type { Market } from "../../domain/market.js";
+import { INITIAL_STATUS_VERSION } from "../../domain/tenant.js";
+import type { TenantStatus } from "../../domain/tenant.js";
 import type {
   InboxEntry,
   InboxRepository,
@@ -18,6 +20,8 @@ import type {
 /** Everything the store holds: the tenant registry, the markets, the outbox, the inbox and the pending openings. */
 export interface MemorySnapshot {
   tenants: string[];
+  /** The status of the tenants an event has changed; a tenant that is absent is active at version 0. */
+  tenantStatuses: Record<string, { status: TenantStatus; statusVersion: number }>;
   markets: Market[];
   outbox: OutboxRow[];
   inbox: InboxEntry[];
@@ -32,7 +36,7 @@ interface Lane {
   exec<T>(operation: (data: MemorySnapshot) => T): Promise<T>;
 }
 
-const blankData = (): MemorySnapshot => ({ tenants: [], markets: [], outbox: [], inbox: [], pendingOpenings: [] });
+const blankData = (): MemorySnapshot => ({ tenants: [], tenantStatuses: {}, markets: [], outbox: [], inbox: [], pendingOpenings: [] });
 
 const millis = (moment: Date): number => moment.getTime();
 const ascending = (a: string, b: string): number => (a === b ? 0 : a < b ? -1 : 1);
@@ -103,6 +107,14 @@ function registryOn(lane: Lane): TenantRegistry {
         if (!data.tenants.includes(tenantId)) data.tenants.push(tenantId);
       }),
     isRegistered: (id) => lane.exec((data) => data.tenants.includes(id)),
+    applyStatus: (tenantId, status, statusVersion) =>
+      lane.exec((data) => {
+        if (!data.tenants.includes(tenantId)) throw new Error(`The tenant ${tenantId} is not registered`);
+        if (statusVersion <= (data.tenantStatuses[tenantId]?.statusVersion ?? INITIAL_STATUS_VERSION)) return false;
+        data.tenantStatuses[tenantId] = { status, statusVersion };
+        return true;
+      }),
+    isSuspended: (id) => lane.exec((data) => data.tenantStatuses[id.toLowerCase()]?.status === "suspended"),
   };
 }
 

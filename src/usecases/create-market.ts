@@ -2,7 +2,7 @@ import { newMarket } from "../domain/market.js";
 import type { Market } from "../domain/market.js";
 import { guardDomain } from "./errors.js";
 import type { MarketRulesSource, UseCaseDeps } from "./ports.js";
-import { requireTenantAdmin, requireTenantStore } from "./support.js";
+import { requireActiveTenant, requireTenantAdmin } from "./support.js";
 import type { CreateMarketInput, CreateMarketUseCase } from "./use-cases.js";
 
 /**
@@ -19,7 +19,7 @@ export class CreateMarket implements CreateMarketUseCase {
     const { store, clock, ids, logger } = this.deps;
     // Role, then tenant, then the input: the order of the refusals tells a caller nothing about the other two.
     requireTenantAdmin(actor.role);
-    const tenantStore = await requireTenantStore(store, actor.tenantId);
+    const tenantStore = await requireActiveTenant(store, actor.tenantId);
 
     const draft = guardDomain(() =>
       newMarket({ ...terms, id: ids.newId(), tenantId: actor.tenantId, createdBy: actor.userId, now: clock.now() }, this.rules.current()),

@@ -1,5 +1,5 @@
 import type { Market, MarketStatus } from "../domain/market.js";
-import type { TenantCreatedNotice } from "../domain/tenant.js";
+import type { TenantCreatedNotice, TenantStatusNotice } from "../domain/tenant.js";
 import type { Actor, PendingOpening } from "./ports.js";
 import type { PageInput, PageOf } from "./support.js";
 
@@ -31,7 +31,7 @@ export type CreateMarketInput = {
   startingPrice: number; fundingAmount: number;
 };
 
-/** Tenant admins only; stores a draft at version 1. Errors: Forbidden, ValidationFailed, TenantNotReady. */
+/** Tenant admins only; stores a draft at version 1. Errors: Forbidden, ValidationFailed, TenantNotReady, TenantSuspended. */
 export type CreateMarketUseCase = UseCase<CreateMarketInput, Market>;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -46,11 +46,11 @@ export type OpenMarketResult = {
 /**
  * The opening saga (DM-19), run by the creator, who has to be a tenant admin. A market already opening answers
  * "opening" and triggers no further funding call. Errors: Forbidden, NotFound, Conflict invalid_state,
- * InsufficientCredits, FundingRejected, TradingUnavailable, TenantNotReady.
+ * InsufficientCredits, FundingRejected, TradingUnavailable, TenantNotReady, TenantSuspended.
  */
 export type OpenMarketUseCase = UseCase<MarketInput, OpenMarketResult>;
 
-/** open -> closed by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, TenantNotReady. */
+/** open -> closed by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, TenantNotReady, TenantSuspended. */
 export type CloseMarketUseCase = UseCase<MarketInput, Market>;
 
 export type ResolveMarketInput = MarketInput & {
@@ -58,7 +58,7 @@ export type ResolveMarketInput = MarketInput & {
   outcome: string;
 };
 
-/** closed -> resolved by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, ValidationFailed, TenantNotReady. */
+/** closed -> resolved by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, ValidationFailed, TenantNotReady, TenantSuspended. */
 export type ResolveMarketUseCase = UseCase<ResolveMarketInput, Market>;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -109,6 +109,16 @@ export type ProvisionTenantResult = "provisioned" | "duplicate";
  * create and migrate the tenant's schema, and register the tenant.
  */
 export type ProvisionTenantUseCase = UseCase<TenantCreatedNotice, ProvisionTenantResult>;
+
+/** "duplicate": the event id was in the inbox already. "stale": its version is not above the one the tenant holds. */
+export type ChangeTenantStatusResult = "applied" | "stale" | "duplicate";
+
+/**
+ * Handles TenantSuspended and TenantReactivated: in one transaction record the event in the inbox, register the tenant
+ * if TenantCreated has not been handled yet (so a suspension that arrives first is not lost), and apply the status
+ * when its version is above the stored one.
+ */
+export type ChangeTenantStatusUseCase = UseCase<TenantStatusNotice, ChangeTenantStatusResult>;
 
 /** The use cases the web layer needs (src/web/context.ts). */
 export type MarketUseCases = {

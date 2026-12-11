@@ -2,7 +2,7 @@ import { eventSubject } from "../domain/events.js";
 import type { CloudEvent, EventContext, EventName } from "../domain/events.js";
 import { MARKET_STATUSES, TRADER_VISIBLE_STATUSES } from "../domain/market.js";
 import type { MarketStatus } from "../domain/market.js";
-import { Forbidden, TenantNotReady, ValidationFailed } from "./errors.js";
+import { Forbidden, TenantNotReady, TenantSuspended, ValidationFailed } from "./errors.js";
 import type { Caller, IdGenerator, MarketRole, OutboxMessage, Store, TenantStore } from "./ports.js";
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -13,6 +13,9 @@ export const MAX_PAGE_SIZE = 100;
 
 /** Inbox name under which the TenantCreated handler records its events. */
 export const TENANT_CREATED_CONSUMER = "tenant-created";
+
+/** Inbox name of TenantSuspended and TenantReactivated; their event ids are UUIDs, so one name serves both. */
+export const TENANT_STATUS_CONSUMER = "tenant-status";
 
 // Opening saga (DM-19): a worker claims PENDING_OPENING_BATCH rows per tick and leases them for OPENING_LEASE_MS; the
 // request that starts an opening leases its own row for just as long.
@@ -78,6 +81,18 @@ export async function requireTenantStore(store: Store, tenantId: string): Promis
   const tenantStore = await store.forTenant(tenantId);
   if (tenantStore === null) throw new TenantNotReady();
   return tenantStore;
+}
+
+/**
+ * The caller's tenant store for a use case that changes markets: TenantNotReady while the tenant has no schema here,
+ * TenantSuspended while its organization is suspended. Reads use requireTenantStore and are never refused. The status is
+ * read per call, so a suspension applies from the next request; work that was already started (an opening whose funding
+ * is settling) does not ask.
+ */
+export async function requireActiveTenant(store: Store, tenantId: string): Promise<TenantStore> {
+  const tenant = await requireTenantStore(store, tenantId);
+  if (await tenant.repositories.tenants.isSuspended(tenant.tenantId)) throw new TenantSuspended();
+  return tenant;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

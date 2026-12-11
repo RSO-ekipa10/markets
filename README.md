@@ -39,17 +39,27 @@ Contract: [`contracts/asyncapi.yaml`](contracts/asyncapi.yaml) (AsyncAPI 3.0), w
 
 Events are CloudEvents 1.0 (type `si.chance.markets.<Name>.v1`, subject `chance.markets.<Name>.<tenantId>`) and carry the market's `version`. A change and its event are stored in one transaction (an outbox), so neither exists without the other. A relay publishes the stored events in the order they were written, at least once, to the JetStream stream `MARKETS` (subjects `chance.markets.>`, file storage, messages kept for `STREAM_MAX_AGE_DAYS`). The event id is the `Nats-Msg-Id`, so the broker drops a repeat within two minutes. The stream is created or brought to the configured max age at every connect, and a broker that is down only delays the events. Without `NATS_URL` (`APP_ENV=local`) the events are logged and not published.
 
-The service also consumes `TenantCreated` of the tenants service, which is how a tenant gets its schema (see below).
+The service also consumes `TenantCreated`, `TenantSuspended` and `TenantReactivated` of the tenants service: the first gives a tenant its schema, the other two freeze and release it (see below).
 
-## Consuming TenantCreated
+## Consuming tenant events
 
-A durable pull consumer `markets` reads the stream `TENANTS` (subject filter `chance.tenants.TenantCreated.*`, explicit acknowledgements, every message from the first one on). It is declared again at each connect. The service starts and serves without it: a broker that is down or a stream that does not exist yet is logged and tried again every five seconds, and when `TENANTS` is deleted and created again while the service runs, the consumer is declared on the new stream.
+A durable pull consumer `markets` reads the stream `TENANTS` (subject filters `chance.tenants.TenantCreated.*`, `chance.tenants.TenantSuspended.*` and `chance.tenants.TenantReactivated.*`, explicit acknowledgements, every message from the first one on). It is declared again at each connect. The service starts and serves without it: a broker that is down or a stream that does not exist yet is logged and tried again every five seconds, and when `TENANTS` is deleted and created again while the service runs, the consumer is declared on the new stream.
 
 Messages are handled one at a time. The inbox entry (the event id), the tenant's schema with every tenant migration and the registration of the tenant are written in one transaction, and the message is acknowledged after the commit. A redelivered event finds its id in the inbox and changes nothing. A message that is not JSON, not a CloudEvent 1.0, of another type or without a valid id or `tenantid`, or whose `data.tenantId` names another tenant, is logged and acknowledged, so it cannot block the ones behind it. When the transaction fails, nothing is written and the broker delivers the event again after a pause. The tenant comes from the `tenantid` attribute, in lower case, and no other field of the event is read.
+
+TenantSuspended and TenantReactivated set the tenant's `status` (`active` or `suspended`) in the registry, together with the event's `statusVersion` (`status_version`). An event applies only when its version is above the stored one, so a late or repeated event changes nothing; it is still noted in the inbox, under the consumer name `tenant-status`. A suspension that arrives before `TenantCreated` has been handled registers the tenant first, schema included, and applies the status; `TenantCreated` finds the tenant registered later and leaves its status alone. A status event without a whole `data.statusVersion` above 0 is malformed and skipped.
 
 Inbox entries are deleted by the outbox relay once they are older than `STREAM_MAX_AGE_DAYS` plus a day, by which time the broker no longer holds the event.
 
 The migrator and the consumer take the same advisory lock, so a start that migrates every registered schema and a tenant that arrives meanwhile never interleave. A tenant whose schema exists already only gets the files it lacks. The first time a process serves a tenant it checks that tenant's schema against the files under the same lock and applies what is missing, so a schema that an older instance provisioned during a rollout is brought up to date by the new one; later requests skip the check. Files are applied in the order of their numbers, so `1000_x.sql` follows `999_x.sql`.
+## Suspended organizations
+
+The platform admin can suspend an organization. The tenants service publishes `TenantSuspended` and `TenantReactivated`, and the service keeps each tenant's status in the tenant registry (see "Consuming tenant events"). While a tenant is suspended, creating, opening, closing and resolving one of its markets answer `403` with the code `tenant_suspended` (`urn:chance:problem:tenant-suspended`), and nothing is written. Listing and reading markets work as before, so members can still see them. The status is read at each request, so a suspension holds from the next request on, and a reactivation lifts it the same way.
+
+An opening that was already under way when the tenant was suspended is not undone: the funding call has been or may have been made, so the market is settled (open, or back in draft) by the request in flight or by the retry worker.
+
+Run this version of the service before the first suspension. When the consumer's filter changes, it keeps how far it has read, so a `TenantSuspended` that was published while an older version was running can be skipped.
+
 ## Opening a market (saga, DM-19)
 
 Opening needs credits from the creator, which another service holds, so it is a saga with a state that survives a crash:
@@ -103,7 +113,7 @@ On SIGTERM (Kubernetes) or SIGINT (a terminal):
 
 - readiness answers 503 at once, and the process keeps serving for `SHUTDOWN_DELAY_MS` so the load balancer can stop sending requests;
 - the HTTP server then closes, so requests in flight finish;
-- the TenantCreated consumer finishes the message in hand and closes its connection;
+- the tenant events consumer finishes the message in hand and closes its connection;
 - the opening-retry worker and the outbox relay stop after the row or batch in progress;
 - the publisher's NATS connection drains and closes;
 - the database connections close;
@@ -146,7 +156,7 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 |---|---|
 | `src/domain` | The market and its rules, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
-| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the TenantCreated consumer, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
+| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
@@ -166,7 +176,7 @@ The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expect
 
 - **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for up to two minutes, while the probes answer `503`; the chart's startup probe allows 150 seconds.
 - **NATS with JetStream**: the stream `MARKETS` is created by the service itself. A broker that is not reachable at startup is retried at every publish.
-- **The tenants service**: its `TenantCreated` events on the stream `TENANTS`. A tenant has no schema here, and every request of it answers `503 tenant_not_ready`, until its event has been handled.
+- **The tenants service**: its `TenantCreated`, `TenantSuspended` and `TenantReactivated` events on the stream `TENANTS`. A tenant has no schema here, and every request of it answers `503 tenant_not_ready`, until its event has been handled.
 - **The identity provider**: the signing keys of the tokens, and the client `markets` (a service account) whose client-credentials token goes to trading.
 - **Trading**: `POST /v1/internal/market-funding` on its internal port, as the outgoing contract describes.
 - **The API gateway**, which routes the prefix `/v1/markets` (the health paths are not routed).

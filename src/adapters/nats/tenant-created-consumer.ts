@@ -3,17 +3,20 @@ import type { ConsumerMessages } from "@nats-io/jetstream";
 import { connect, nanos } from "@nats-io/transport-node";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { Logger } from "../../usecases/ports.js";
-import type { ProvisionTenantUseCase } from "../../usecases/use-cases.js";
-import { handleTenantCreatedMessage } from "./tenant-created-handler.js";
+import type { TenantEventUseCases } from "./tenant-created-handler.js";
+import { handleTenantMessage } from "./tenant-created-handler.js";
 
 export const TENANTS_STREAM = "TENANTS";
 /** The broker remembers how far this consumer has read under this name, across restarts of the service. */
 export const CONSUMER_NAME = "markets";
-export const TENANT_CREATED_FILTER = "chance.tenants.TenantCreated.*";
+export const TENANT_EVENT_FILTERS = [
+  "chance.tenants.TenantCreated.*",
+  "chance.tenants.TenantSuspended.*",
+  "chance.tenants.TenantReactivated.*",
+] as const;
 
-export type TenantCreatedConsumerOptions = {
+export type TenantCreatedConsumerOptions = TenantEventUseCases & {
   url: string;
-  provision: ProvisionTenantUseCase;
   logger: Logger;
   /** How long the broker waits for an acknowledgement before it delivers a message again. Default 30 s. */
   ackWaitMs?: number;
@@ -26,8 +29,8 @@ export type TenantCreatedConsumerOptions = {
 };
 
 /**
- * Reads TenantCreated from the stream TENANTS through the durable pull consumer "markets": explicit acknowledgements,
- * every message from the first one on, so a tenant created before this service existed is not missed as long as the
+ * Reads TenantCreated, TenantSuspended and TenantReactivated from the stream TENANTS through the durable pull consumer
+ * "markets": explicit acknowledgements, every message from the first one on, so a tenant created before this service existed is not missed as long as the
  * stream still holds its event. The consumer is declared at every connect, which also brings an existing one to the
  * settings in this file.
  *
@@ -76,7 +79,7 @@ export class TenantCreatedConsumer {
       try {
         await this.readUntilInterrupted();
       } catch (error) {
-        this.options.logger.warn({ stream: TENANTS_STREAM, durable: CONSUMER_NAME, err: error }, "The TenantCreated consumer failed; trying again");
+        this.options.logger.warn({ stream: TENANTS_STREAM, durable: CONSUMER_NAME, err: error }, "The tenant events consumer failed; trying again");
       }
       if (!this.stopping) await this.pause(this.timing.retryDelayMs);
     }
@@ -91,7 +94,7 @@ export class TenantCreatedConsumer {
 
   /** One round: declare the consumer, read messages until the iterator ends or throws. */
   private async readUntilInterrupted(): Promise<void> {
-    const { provision, logger } = this.options;
+    const { provision, changeStatus, logger } = this.options;
     const { ackWaitMs, maxAckPending, redeliverDelayMs } = this.timing;
     const connection = await this.connected();
 
@@ -99,7 +102,7 @@ export class TenantCreatedConsumer {
       durable_name: CONSUMER_NAME,
       ack_policy: AckPolicy.Explicit,
       deliver_policy: DeliverPolicy.All,
-      filter_subject: TENANT_CREATED_FILTER,
+      filter_subjects: [...TENANT_EVENT_FILTERS],
       ack_wait: nanos(ackWaitMs),
       max_ack_pending: maxAckPending,
       max_deliver: -1,
@@ -113,11 +116,11 @@ export class TenantCreatedConsumer {
     this.reading = messages;
     // stop() may have run while the consumer was being set up, when there was nothing to stop yet.
     if (this.stopping) messages.stop();
-    logger.info({ stream: TENANTS_STREAM, durable: CONSUMER_NAME, filter: TENANT_CREATED_FILTER }, "Reading TenantCreated events");
+    logger.info({ stream: TENANTS_STREAM, durable: CONSUMER_NAME, filters: TENANT_EVENT_FILTERS }, "Reading tenant events");
 
     try {
       for await (const message of messages) {
-        const verdict = await handleTenantCreatedMessage(message.data, provision, logger);
+        const verdict = await handleTenantMessage(message.data, { provision, changeStatus }, logger);
         if (verdict === "ack") message.ack();
         else message.nak(redeliverDelayMs);
       }

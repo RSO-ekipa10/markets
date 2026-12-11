@@ -106,7 +106,7 @@ function inboxOver(db: Db): InboxRepository {
 
 /** `provision` creates a schema and takes a transaction-bound lock, so it only works on a connection inside a transaction. */
 function registryOver(db: Db, withinTransaction: boolean, logger: Logger): TenantRegistry {
-  return {
+  const registry: TenantRegistry = {
     async provision(tenantId, now) {
       if (!withinTransaction) throw new Error("A tenant is provisioned inside a transaction only");
       await provisionTenantSchema(db, tenantId, now, logger);
@@ -116,7 +116,23 @@ function registryOver(db: Db, withinTransaction: boolean, logger: Logger): Tenan
       const found = await db.query("SELECT 1 FROM shared.tenant_registry WHERE tenant_id = $1", [id.toLowerCase()]);
       return affected(found) > 0;
     },
+    async applyStatus(tenantId, status, statusVersion) {
+      const changed = await db.query(
+        "UPDATE shared.tenant_registry SET status = $2, status_version = $3 WHERE tenant_id = $1 AND status_version < $3",
+        [tenantId.toLowerCase(), status, statusVersion],
+      );
+      if (affected(changed) === 1) return true;
+      // Nothing matched: an older version, or a tenant that is not registered, which the caller rules out.
+      if (!(await registry.isRegistered(tenantId))) throw new Error(`The tenant ${tenantId} is not registered`);
+      return false;
+    },
+    async isSuspended(id) {
+      if (!isTenantId(id)) return false;
+      const found = await db.query<{ status: string }>("SELECT status FROM shared.tenant_registry WHERE tenant_id = $1", [id.toLowerCase()]);
+      return found.rows[0]?.status === "suspended";
+    },
   };
+  return registry;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

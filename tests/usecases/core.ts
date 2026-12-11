@@ -2,6 +2,7 @@ import type { FakeFundingMode } from "../../src/config.js";
 import type { Market, MarketRules } from "../../src/domain/market.js";
 import { FakeFundingClient } from "../../src/adapters/memory/fake-funding-client.js";
 import { MemoryStore } from "../../src/adapters/memory/memory-store.js";
+import { ChangeTenantStatus } from "../../src/usecases/change-tenant-status.js";
 import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
 import { RetryOpening } from "../../src/usecases/retry-opening.js";
 import { FinishOpening } from "../../src/usecases/finish-opening.js";
@@ -57,6 +58,7 @@ export async function createCore({ fundingMode = "funded", provision = true, fun
   const readers = { getMarket: new GetMarket(store), listMarkets: new ListMarkets(store) };
   const useCases = {
     provisionTenant: new ProvisionTenant({ store, clock, logger }),
+    changeTenantStatus: new ChangeTenantStatus({ store, clock, logger }),
     ...readers,
     createMarket: new CreateMarket(deps, rules),
     openMarket: new OpenMarket(deps, finishOpening),

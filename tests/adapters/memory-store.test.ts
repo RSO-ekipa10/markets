@@ -63,6 +63,35 @@ describe("MemoryStore tenant registry", () => {
     expect(store.snapshot().tenants).toEqual([TENANT_A]);
   });
 
+  it("applies a status only above the version it holds, and starts every tenant active at version 0", async () => {
+    const store = new MemoryStore();
+    const { tenants } = store.repositories;
+    await tenants.provision(TENANT_A, START);
+    expect(await tenants.isSuspended(TENANT_A)).toBe(false);
+
+    expect(await tenants.applyStatus(TENANT_A, "suspended", 2)).toBe(true);
+    expect(await tenants.applyStatus(TENANT_A, "active", 2)).toBe(false);
+    expect(await tenants.applyStatus(TENANT_A, "active", 1)).toBe(false);
+    expect(await tenants.isSuspended(TENANT_A)).toBe(true);
+    expect(await tenants.applyStatus(TENANT_A, "active", 3)).toBe(true);
+    expect(await tenants.isSuspended(TENANT_A)).toBe(false);
+  });
+
+  it("finds the status under an upper-case id, like the PostgreSQL store", async () => {
+    const { tenants } = new MemoryStore().repositories;
+    await tenants.provision(TENANT_A, START);
+    await tenants.applyStatus(TENANT_A, "suspended", 1);
+
+    expect(await tenants.isSuspended(TENANT_A.toUpperCase())).toBe(true);
+  });
+
+  it("refuses a status for a tenant that is not registered, and does not call it suspended", async () => {
+    const { tenants } = new MemoryStore().repositories;
+
+    await expect(tenants.applyStatus(TENANT_A, "suspended", 1)).rejects.toThrow("is not registered");
+    expect(await tenants.isSuspended(TENANT_A)).toBe(false);
+  });
+
   it("autoProvision registers each tenant on first use and logs only that first use", async () => {
     const logger = new RecordingLogger();
     const store = new MemoryStore({ autoProvision: true, logger });

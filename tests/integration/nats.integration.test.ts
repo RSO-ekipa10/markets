@@ -6,13 +6,13 @@ import { GenericContainer, Wait } from "testcontainers";
 import type { StartedTestContainer } from "testcontainers";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { NatsEventPublisher, STREAM_NAME } from "../../src/adapters/nats/nats-event-publisher.js";
-import { CONSUMER_NAME, TENANTS_STREAM, TENANT_CREATED_FILTER, TenantCreatedConsumer } from "../../src/adapters/nats/tenant-created-consumer.js";
+import { CONSUMER_NAME, TENANTS_STREAM, TENANT_EVENT_FILTERS, TenantCreatedConsumer } from "../../src/adapters/nats/tenant-created-consumer.js";
 import { streamMaxAgeMs } from "../../src/adapters/retention.js";
 import { EVENT_SOURCE, eventSubject, eventType, marketSubject } from "../../src/domain/events.js";
 import type { CloudEvent } from "../../src/domain/events.js";
-import { TENANT_CREATED_TYPE } from "../../src/domain/tenant.js";
-import type { TenantCreatedNotice } from "../../src/domain/tenant.js";
-import type { ProvisionTenantResult, ProvisionTenantUseCase } from "../../src/usecases/use-cases.js";
+import { TENANT_CREATED_TYPE, TENANT_REACTIVATED_TYPE, TENANT_SUSPENDED_TYPE } from "../../src/domain/tenant.js";
+import type { TenantCreatedNotice, TenantStatusNotice } from "../../src/domain/tenant.js";
+import type { ChangeTenantStatusResult, ChangeTenantStatusUseCase, ProvisionTenantResult, ProvisionTenantUseCase } from "../../src/usecases/use-cases.js";
 import { RecordingLogger, TENANT_A, TENANT_B } from "../support/fakes.js";
 
 // Needs a running Docker daemon: `npm run test:integration`. The calls to the broker are what the adapters consist of,
@@ -190,12 +190,22 @@ class Provisioning implements ProvisionTenantUseCase {
   }
 }
 
+/** Stands in for the status use case: records what it is given. */
+class StatusChanges implements ChangeTenantStatusUseCase {
+  readonly notices: TenantStatusNotice[] = [];
+  execute(notice: TenantStatusNotice): Promise<ChangeTenantStatusResult> {
+    this.notices.push(notice);
+    return Promise.resolve("applied");
+  }
+}
+
 describe("TenantCreatedConsumer", () => {
   const logger = new RecordingLogger();
   let provisioning: Provisioning;
+  let statusChanges: StatusChanges;
   let consumer: TenantCreatedConsumer;
   const startConsumer = (options: { ackWaitMs?: number; redeliverDelayMs?: number; retryDelayMs?: number } = {}): void => {
-    consumer = new TenantCreatedConsumer({ url, provision: provisioning, logger, redeliverDelayMs: 50, retryDelayMs: 100, ...options });
+    consumer = new TenantCreatedConsumer({ url, provision: provisioning, changeStatus: statusChanges, logger, redeliverDelayMs: 50, retryDelayMs: 100, ...options });
     consumer.start();
   };
 
@@ -230,6 +240,7 @@ describe("TenantCreatedConsumer", () => {
     await deleteStream(TENANTS_STREAM);
     await createTenantsStream();
     provisioning = new Provisioning();
+    statusChanges = new StatusChanges();
   });
   afterEach(async () => {
     await consumer?.stop();
@@ -252,32 +263,58 @@ describe("TenantCreatedConsumer", () => {
       durable_name: "markets",
       ack_policy: AckPolicy.Explicit,
       deliver_policy: DeliverPolicy.All,
-      filter_subject: TENANT_CREATED_FILTER,
+      filter_subjects: [...TENANT_EVENT_FILTERS],
       max_deliver: -1,
       max_ack_pending: 10,
     });
   });
 
-  it("brings a consumer that exists to the settings of the service", async () => {
-    await manager.consumers.add(TENANTS_STREAM, { durable_name: CONSUMER_NAME, ack_policy: AckPolicy.Explicit, ack_wait: nanos(5000), filter_subject: "chance.tenants.>", max_ack_pending: 100 });
+  it("brings a consumer declared by an older version, with the one filter TenantCreated.*, to the settings of the service", async () => {
+    await manager.consumers.add(TENANTS_STREAM, { durable_name: CONSUMER_NAME, ack_policy: AckPolicy.Explicit, ack_wait: nanos(5000), filter_subject: "chance.tenants.TenantCreated.*", max_ack_pending: 100 });
 
     startConsumer({ ackWaitMs: 20_000 });
     await publish(event(E1, TENANT_A));
     await waitUntil(() => provisioning.notices.length === 1);
 
     const { config } = await manager.consumers.info(TENANTS_STREAM, CONSUMER_NAME);
-    expect(config).toMatchObject({ ack_wait: nanos(20_000), filter_subject: TENANT_CREATED_FILTER, max_ack_pending: 10 });
+    expect(config).toMatchObject({ ack_wait: nanos(20_000), filter_subjects: [...TENANT_EVENT_FILTERS], max_ack_pending: 10 });
   });
 
-  it("reads only TenantCreated, and takes events that are published while it runs", async () => {
+  it("reads only the three tenant events it uses, and takes events that are published while it runs", async () => {
     startConsumer();
-    await waitUntil(() => logger.messages("info").includes("Reading TenantCreated events"));
+    await waitUntil(() => logger.messages("info").includes("Reading tenant events"));
 
     await publish({ ...event(E1, TENANT_A), type: "si.chance.tenants.MemberJoined.v1" }, TENANT_A, "MemberJoined");
     await publish(event(E2, TENANT_A));
 
     await waitUntil(() => provisioning.notices.length === 1);
     expect(eventIdsSeen()).toEqual([E2]);
+    expect(logger.messages("warn")).toEqual([]);
+  });
+
+  it("hands TenantSuspended and TenantReactivated to the status use case, in order with the rest, and acknowledges them", async () => {
+    const suspended = event(E2, TENANT_A, {
+      type: TENANT_SUSPENDED_TYPE,
+      data: { tenantId: TENANT_A, reason: "spam", statusVersion: 1, suspendedAt: "2026-11-01T11:00:00.000Z" },
+    });
+    const reactivated = event(E3, TENANT_A, {
+      type: TENANT_REACTIVATED_TYPE,
+      data: { tenantId: TENANT_A, statusVersion: 2, reactivatedAt: "2026-11-01T12:00:00.000Z" },
+    });
+    await publish(event(E1, TENANT_A));
+    await publish(suspended, TENANT_A, "TenantSuspended");
+
+    startConsumer();
+    await waitUntil(() => statusChanges.notices.length === 1);
+    await publish(reactivated, TENANT_A, "TenantReactivated");
+    await waitUntil(() => statusChanges.notices.length === 2);
+    await waitUntil(async () => (await pendingAtBroker()) === 0);
+
+    expect(eventIdsSeen()).toEqual([E1]);
+    expect(statusChanges.notices).toEqual([
+      { eventId: E2, eventType: TENANT_SUSPENDED_TYPE, tenantId: TENANT_A, correlationId: "corr-1", status: "suspended", statusVersion: 1 },
+      { eventId: E3, eventType: TENANT_REACTIVATED_TYPE, tenantId: TENANT_A, correlationId: "corr-1", status: "active", statusVersion: 2 },
+    ]);
   });
 
   it("logs a poison message and acknowledges it, and goes on with the next one", async () => {
@@ -328,7 +365,7 @@ describe("TenantCreatedConsumer", () => {
     await deleteStream(TENANTS_STREAM);
 
     startConsumer();
-    await waitUntil(() => logger.messages("warn").includes("The TenantCreated consumer failed; trying again"));
+    await waitUntil(() => logger.messages("warn").includes("The tenant events consumer failed; trying again"));
     await createTenantsStream();
     await publish(event(E1, TENANT_A));
 

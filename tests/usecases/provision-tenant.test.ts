@@ -25,6 +25,7 @@ function withFlakyProvisioning(memory: MemoryStore, broken: { on: boolean }): St
   return {
     repositories: memory.repositories,
     forTenant: (tenantId) => memory.forTenant(tenantId),
+    withRelayLock: (work) => memory.withRelayLock(work),
     ping: () => memory.ping(),
     transaction: (work) =>
       memory.transaction((repositories: SharedRepositories) => {

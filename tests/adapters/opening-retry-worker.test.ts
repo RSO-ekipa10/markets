@@ -194,6 +194,7 @@ describe("OpeningRetryWorker in the background", () => {
         },
       },
       transaction: (work) => core.store.transaction(work),
+      withRelayLock: (work) => core.store.withRelayLock(work),
       forTenant: (tenantId) => core.store.forTenant(tenantId),
       ping: () => core.store.ping(),
     };

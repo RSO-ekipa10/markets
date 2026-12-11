@@ -162,6 +162,7 @@ describe("FinishOpening, one funding call", () => {
       ...core.store,
       repositories: core.store.repositories,
       transaction: (work) => core.store.transaction(work),
+      withRelayLock: (work) => core.store.withRelayLock(work),
       ping: () => core.store.ping(),
       async forTenant(tenantId) {
         const tenant = await core.store.forTenant(tenantId);

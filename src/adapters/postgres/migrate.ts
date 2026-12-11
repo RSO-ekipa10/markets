@@ -3,6 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import type pg from "pg";
 import { tenantSchemaName } from "../../domain/tenant.js";
 import type { Logger } from "../../usecases/ports.js";
+import { withClient } from "./connection.js";
 
 /**
  * Advisory lock of everything that changes the schemas: the startup migration holds it for its whole run, and the
@@ -42,9 +43,20 @@ const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 
 const checksumOf = (sql: string): string => createHash("sha256").update(sql).digest("hex");
 
+/** File names ordered by the number before the first underscore, so `1000_x.sql` follows `999_x.sql`. */
+export function migrationOrder(names: readonly string[]): string[] {
+  const numberOf = (name: string): bigint => BigInt(name.slice(0, name.indexOf("_")));
+  return [...names].sort((a, b) => {
+    const first = numberOf(a);
+    const second = numberOf(b);
+    if (first !== second) return first < second ? -1 : 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+
 /** The scripts of a folder, ordered by their number. */
 export async function readMigrationFiles(folder: URL): Promise<Script[]> {
-  const names = (await readdir(folder)).filter((name) => SCRIPT_NAME.test(name)).sort();
+  const names = migrationOrder((await readdir(folder)).filter((name) => SCRIPT_NAME.test(name)));
   const scripts: Script[] = [];
   for (const name of names) {
     const sql = await readFile(new URL(name, folder), "utf8");
@@ -124,21 +136,36 @@ export async function runMigrations(pool: pg.Pool, logger: Logger, folders: Migr
   const sharedScripts = await readMigrationFiles(folders.shared);
   const tenantScripts = await readMigrationFiles(folders.tenant);
   const report: MigrationReport = { shared: [], tenants: {} };
-  const connection = await pool.connect();
-  try {
+  await withClient(pool, async (connection, discard) => {
     await connection.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
-    report.shared = await inOwnTransaction(connection, () => migrateSchema(connection, "shared", sharedScripts, "shared", logger));
-    const registered = await connection.query<{ schema_name: string }>("SELECT schema_name FROM shared.tenant_registry ORDER BY schema_name");
-    for (const { schema_name: schema } of registered.rows) {
-      const done = await inOwnTransaction(connection, () => migrateSchema(connection, schema, tenantScripts, "tenant", logger));
-      if (done.length > 0) report.tenants[schema] = done;
+    try {
+      report.shared = await inOwnTransaction(connection, () => migrateSchema(connection, "shared", sharedScripts, "shared", logger));
+      const registered = await connection.query<{ schema_name: string }>("SELECT schema_name FROM shared.tenant_registry ORDER BY schema_name");
+      for (const { schema_name: schema } of registered.rows) {
+        const done = await inOwnTransaction(connection, () => migrateSchema(connection, schema, tenantScripts, "tenant", logger));
+        if (done.length > 0) report.tenants[schema] = done;
+      }
+    } finally {
+      // A session lock outlives the work; if it cannot be dropped, the connection is destroyed instead of pooled.
+      await connection.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]).catch(discard);
     }
-  } finally {
-    // A session lock outlives the work; if it cannot be dropped, the connection is destroyed instead of pooled.
-    const unlocked = await connection.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]).then(() => true, () => false);
-    connection.release(!unlocked);
-  }
+  });
   return report;
+}
+
+/**
+ * Brings the schema of a tenant that is already registered up to date. Takes the migration lock like the other
+ * migrations, so it waits for a startup run or a provisioning in progress. Returns the versions applied.
+ */
+export async function migrateTenantSchema(pool: pg.Pool, tenantId: string, logger: Logger, folders: MigrationFolders = MIGRATIONS_DIRS): Promise<string[]> {
+  const schema = tenantSchemaName(tenantId);
+  const scripts = await readMigrationFiles(folders.tenant);
+  return withClient(pool, (connection) =>
+    inOwnTransaction(connection, async () => {
+      await connection.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_KEY]);
+      return migrateSchema(connection, schema, scripts, "tenant", logger);
+    }),
+  );
 }
 
 /**

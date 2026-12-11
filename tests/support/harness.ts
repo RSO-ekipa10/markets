@@ -52,12 +52,13 @@ export async function createHarness(options: CoreOptions & { provision?: boolean
   const resolver = breakableKeyResolver(keys);
   const log = collectingSink();
   let draining = false;
+  let started = true;
 
   const app = buildApp({
     logger: createLogger("info", log.sink),
     useCases: core.useCases,
     auth: { issuer: ISSUER, audience: AUDIENCE, getKey: resolver.getKey, rolesClaim: "realm_access.roles", tenantClaim: "organization" },
-    health: { ping: () => core.store.ping(), isDraining: () => draining },
+    health: { ping: () => core.store.ping(), isDraining: () => draining, isStarted: () => started },
   });
   await app.ready();
 
@@ -75,6 +76,10 @@ export async function createHarness(options: CoreOptions & { provision?: boolean
     /** Pretends the process got SIGTERM and is in the drain delay (or runs again). */
     setDraining: (value: boolean): void => {
       draining = value;
+    },
+    /** Pretends the migrations are still running (or done). */
+    setStarted: (value: boolean): void => {
+      started = value;
     },
   };
 }

@@ -64,20 +64,14 @@ interface StoreHandle {
   pool: pg.Pool | null;
 }
 
-/** PostgreSQL, or, without a DATABASE_URL (a local run), memory. */
-async function openStore(config: Config, logger: Logger): Promise<StoreHandle> {
+/** PostgreSQL, or, without a DATABASE_URL (a local run), memory. The database is not touched before `migrate`. */
+function openStore(config: Config, logger: Logger): StoreHandle {
   if (config.databaseUrl === null) {
     logger.warn({}, "DATABASE_URL is not set: keeping all data in memory");
     // No TenantCreated event reaches a service without a database, so a tenant is registered on its first request.
     return { store: new MemoryStore({ autoProvision: true, logger }), pool: null };
   }
   const pool = createPool(config.databaseUrl, config.databasePoolMax, logger);
-  try {
-    await migrateWhenReachable(pool, logger);
-  } catch (error) {
-    await pool.end().catch(() => undefined);
-    throw error;
-  }
   return { store: new PostgresStore(pool, logger), pool };
 }
 
@@ -119,7 +113,7 @@ async function main(): Promise<void> {
   const logger = createLogger(config.logLevel);
   logger.info({ appEnv: config.appEnv }, "Starting markets");
 
-  const { store, pool } = await openStore(config, logger);
+  const { store, pool } = openStore(config, logger);
   const deps = { store, clock: systemClock, ids: randomIds, logger };
   const rules = new RuntimeSettingsHolder(runtimeSettingsOf(config));
 
@@ -131,6 +125,8 @@ async function main(): Promise<void> {
   const finishOpening = new FinishOpening({ ...deps, funding: createFunding(config, logger) });
 
   let draining = false;
+  // The server listens before the migrations run, so the probes can answer 503 meanwhile.
+  let started = false;
   const app = buildApp({
     logger,
     useCases: {
@@ -148,7 +144,7 @@ async function main(): Promise<void> {
       rolesClaim: auth.rolesClaim,
       tenantClaim: auth.tenantClaim,
     },
-    health: { ping: () => store.ping(), isDraining: () => draining },
+    health: { ping: () => store.ping(), isDraining: () => draining, isStarted: () => started },
   });
 
   // Background work: publishing the outbox, and settling openings whose funding call went unanswered.
@@ -168,13 +164,16 @@ async function main(): Promise<void> {
     intervalMs: config.openingRetryIntervalMs,
     worstCallMs: worstFundingCallMs(config.funding),
   });
-  // Tenants come in as TenantCreated events; without a broker they are registered on their first request instead.
+  // Tenants come in as TenantCreated events. Without a broker only the memory store is left (a database needs
+  // NATS_URL), and it registers a tenant on its first request.
   const tenantCreated =
     config.natsUrl === null ? null : new TenantCreatedConsumer({ url: config.natsUrl, provision: new ProvisionTenant(deps), logger });
 
   await app.listen({ port: config.port, host: "0.0.0.0" });
-  for (const worker of [relay, openingRetry, tenantCreated]) worker?.start();
   logger.info({ port: config.port }, "Listening");
+  if (pool !== null) await migrateWhenReachable(pool, logger);
+  started = true;
+  for (const worker of [relay, openingRetry, tenantCreated]) worker?.start();
 
   const shutdown = createShutdown(
     {

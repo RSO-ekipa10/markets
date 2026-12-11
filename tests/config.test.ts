@@ -118,6 +118,14 @@ describe("loadConfig", () => {
     }
   });
 
+  it("refuses DATABASE_URL without NATS_URL in a local run", () => {
+    expect(problemsOf({ APP_ENV: "local", DATABASE_URL })).toEqual([expect.stringMatching(/^NATS_URL is required \(.*DATABASE_URL/)]);
+    expect(problemsOf({ APP_ENV: "local", DATABASE_URL, NATS_URL: "" })).toHaveLength(1);
+    expect(loadConfig({ APP_ENV: "local", DATABASE_URL, NATS_URL: "nats://localhost:4222" }).natsUrl).toBe("nats://localhost:4222");
+    expect(loadConfig({ APP_ENV: "local", NATS_URL: "nats://localhost:4222" }).databaseUrl).toBeNull();
+    expect(loadConfig({ APP_ENV: "local" }).natsUrl).toBeNull();
+  });
+
   it("treats an empty value as missing, as the production chart leaves AUTH_ISSUER", () => {
     expect(problemsOf({ ...production, AUTH_ISSUER: "" })).toEqual([expect.stringContaining("AUTH_ISSUER is required")]);
   });

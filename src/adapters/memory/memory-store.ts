@@ -59,7 +59,7 @@ function outboxOn(lane: Lane): OutboxRepository {
       lane.exec((data) => {
         data.outbox.push({ ...message, publishedAt: null, attempts: 0, lastError: null });
       }),
-    // Transactions run one at a time, so a claim cannot overlap another and needs no hold on the rows.
+    // The relay polls one batch at a time, so a claim needs no hold on the rows.
     claimBatch: (max) =>
       lane.exec((data) => {
         const unsent = data.outbox.filter((row) => row.publishedAt === null);
@@ -212,6 +212,11 @@ export class MemoryStore implements Store {
 
   transaction<T>(work: (repositories: SharedRepositories) => Promise<T>): Promise<T> {
     return this.transact((lane) => work(sharedOn(lane)));
+  }
+
+  // One relay per process, and its operations already queue behind transactions.
+  withRelayLock<T>(work: (outbox: OutboxRepository) => Promise<T>): Promise<T | null> {
+    return work(outboxOn(this.queued));
   }
 
   async forTenant(tenantId: string): Promise<TenantStore | null> {

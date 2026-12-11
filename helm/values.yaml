@@ -19,10 +19,12 @@ trading:
   port: 8081
 
 probes:
+  # The probe answers 503 while migrations run. failureThreshold x periodSeconds (150 s) must exceed MIGRATION_ATTEMPTS
+  # in src/main.ts times its pause plus the connect timeout (20 x (3 s + 3 s) = 120 s), with a margin.
   startup:
     path: /health/startup
     periodSeconds: 2
-    failureThreshold: 30
+    failureThreshold: 75
   liveness:
     path: /health/live
     periodSeconds: 10

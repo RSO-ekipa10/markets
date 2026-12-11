@@ -264,7 +264,9 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
   const funding = readFunding(env);
 
   const databaseUrl = env.address("DATABASE_URL", ["postgres:", "postgresql:"], demand(env, isLocal, "DATABASE_URL", "the connection string of the PostgreSQL database"), true);
-  const natsUrl = env.address("NATS_URL", ["nats:", "tls:"], demand(env, isLocal, "NATS_URL", "the address of the NATS server"));
+  // With a database no tenant is ever registered without the broker's TenantCreated events, and every request answers 503.
+  const natsHint = isLocal ? "the address of the NATS server; with DATABASE_URL set, tenants are registered by TenantCreated events only" : "the address of the NATS server";
+  const natsUrl = env.address("NATS_URL", ["nats:", "tls:"], demand(env, isLocal, "NATS_URL", natsHint, !isLocal || env.text("DATABASE_URL") !== undefined));
   const fakeFundingMode = env.choice("FAKE_FUNDING_MODE", FAKE_FUNDING_MODES, "funded");
   if (!isLocal && env.text("FAKE_FUNDING_MODE") !== undefined) env.problems.push("FAKE_FUNDING_MODE is only allowed with APP_ENV=local");
 

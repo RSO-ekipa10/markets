@@ -3,6 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import type pg from "pg";
 import { tenantSchemaName } from "../../domain/tenant.js";
 import type { Logger } from "../../usecases/ports.js";
+import { withClient } from "./connection.js";
 
 /**
  * Advisory lock of everything that changes the schemas: the startup migration holds it for its whole run, and the
@@ -124,20 +125,20 @@ export async function runMigrations(pool: pg.Pool, logger: Logger, folders: Migr
   const sharedScripts = await readMigrationFiles(folders.shared);
   const tenantScripts = await readMigrationFiles(folders.tenant);
   const report: MigrationReport = { shared: [], tenants: {} };
-  const connection = await pool.connect();
-  try {
+  await withClient(pool, async (connection, discard) => {
     await connection.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
-    report.shared = await inOwnTransaction(connection, () => migrateSchema(connection, "shared", sharedScripts, "shared", logger));
-    const registered = await connection.query<{ schema_name: string }>("SELECT schema_name FROM shared.tenant_registry ORDER BY schema_name");
-    for (const { schema_name: schema } of registered.rows) {
-      const done = await inOwnTransaction(connection, () => migrateSchema(connection, schema, tenantScripts, "tenant", logger));
-      if (done.length > 0) report.tenants[schema] = done;
+    try {
+      report.shared = await inOwnTransaction(connection, () => migrateSchema(connection, "shared", sharedScripts, "shared", logger));
+      const registered = await connection.query<{ schema_name: string }>("SELECT schema_name FROM shared.tenant_registry ORDER BY schema_name");
+      for (const { schema_name: schema } of registered.rows) {
+        const done = await inOwnTransaction(connection, () => migrateSchema(connection, schema, tenantScripts, "tenant", logger));
+        if (done.length > 0) report.tenants[schema] = done;
+      }
+    } finally {
+      // A session lock outlives the work; if it cannot be dropped, the connection is destroyed instead of pooled.
+      await connection.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]).catch(discard);
     }
-  } finally {
-    // A session lock outlives the work; if it cannot be dropped, the connection is destroyed instead of pooled.
-    const unlocked = await connection.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]).then(() => true, () => false);
-    connection.release(!unlocked);
-  }
+  });
   return report;
 }
 

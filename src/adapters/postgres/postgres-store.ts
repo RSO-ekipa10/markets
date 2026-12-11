@@ -16,12 +16,13 @@ import type {
   TenantRepositories,
   TenantStore,
 } from "../../usecases/ports.js";
+import { withClient } from "./connection.js";
 import { provisionTenantSchema } from "./migrate.js";
 
 /** A pool, or a connection that belongs to one open transaction. */
 type Db = Pick<pg.Pool, "query">;
 
-/** Advisory lock that lets one relay at a time claim outbox rows. The migration lock (migrate.ts) is the number before. */
+/** Advisory lock that lets one relay at a time publish outbox rows. The migration lock (migrate.ts) is the number before. */
 export const OUTBOX_RELAY_LOCK_KEY = 727_002;
 
 /** A stored error text is cut here, so a long message cannot bloat a row. */
@@ -61,12 +62,10 @@ function outboxOver(db: Db): OutboxRepository {
       ]);
     },
     async claimBatch(max) {
-      // The lock lives as long as the caller's transaction and is dropped with it, also when the connection dies, so a
-      // crashed relay cannot hold it. It must not be taken outside a transaction: it would be gone before the SELECT.
-      const lock = await db.query<{ got: boolean }>("SELECT pg_try_advisory_xact_lock($1) AS got", [OUTBOX_RELAY_LOCK_KEY]);
-      if (lock.rows[0]?.got !== true) return [];
+      // No row lock: the caller holds the relay lock (withRelayLock), and a row that is published twice is dropped
+      // downstream by its event id.
       const unsent = await db.query<OutboxColumns>(
-        "SELECT * FROM shared.outbox WHERE published_at IS NULL ORDER BY created_at, id LIMIT $1 FOR UPDATE SKIP LOCKED",
+        "SELECT * FROM shared.outbox WHERE published_at IS NULL ORDER BY created_at, id LIMIT $1",
         [max],
       );
       return unsent.rows.map(outboxRowOf);
@@ -297,24 +296,37 @@ export class PostgresStore implements Store {
     };
   }
 
+  async withRelayLock<T>(work: (outbox: OutboxRepository) => Promise<T>): Promise<T | null> {
+    return withClient(this.pool, async (client, discard) => {
+      const lock = await client.query<{ got: boolean }>("SELECT pg_try_advisory_lock($1) AS got", [OUTBOX_RELAY_LOCK_KEY]);
+      if (lock.rows[0]?.got !== true) return null;
+      try {
+        return await work(outboxOver(client));
+      } finally {
+        // A session lock outlives the work; a connection that cannot drop it is destroyed, which drops it.
+        await client.query("SELECT pg_advisory_unlock($1)", [OUTBOX_RELAY_LOCK_KEY]).catch(discard);
+      }
+    });
+  }
+
   async ping(): Promise<void> {
     await this.pool.query("SELECT 1");
   }
 
   /** BEGIN, the work and COMMIT on one connection; any throw rolls back. */
-  private async withTransaction<T>(work: (connection: pg.PoolClient) => Promise<T>): Promise<T> {
-    const connection = await this.pool.connect();
-    try {
-      await connection.query("BEGIN");
-      const result = await work(connection);
-      await connection.query("COMMIT");
-      return result;
-    } catch (error) {
-      await connection.query("ROLLBACK").catch(() => undefined);
-      throw error;
-    } finally {
-      connection.release();
-    }
+  private withTransaction<T>(work: (connection: pg.PoolClient) => Promise<T>): Promise<T> {
+    return withClient(this.pool, async (connection, discard) => {
+      try {
+        await connection.query("BEGIN");
+        const result = await work(connection);
+        await connection.query("COMMIT");
+        return result;
+      } catch (error) {
+        // If the rollback fails too, the connection is gone or in an unknown state.
+        await connection.query("ROLLBACK").catch(discard);
+        throw error;
+      }
+    });
   }
 }
 

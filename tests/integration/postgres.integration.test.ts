@@ -13,7 +13,7 @@ import { OpeningRetryWorker } from "../../src/adapters/opening-retry/worker.js";
 import { OutboxRelay } from "../../src/adapters/outbox/relay.js";
 import { MIGRATIONS_DIRS, provisionTenantSchema, runMigrations } from "../../src/adapters/postgres/migrate.js";
 import type { MigrationFolders } from "../../src/adapters/postgres/migrate.js";
-import { PostgresStore, createPool } from "../../src/adapters/postgres/postgres-store.js";
+import { OUTBOX_RELAY_LOCK_KEY, PostgresStore, createPool } from "../../src/adapters/postgres/postgres-store.js";
 import { DomainError } from "../../src/domain/errors.js";
 import { newMarket } from "../../src/domain/market.js";
 import type { Market, MarketRules } from "../../src/domain/market.js";
@@ -51,6 +51,21 @@ async function freshDatabase(name: string): Promise<pg.Pool> {
   const extra = createPool(uri.toString(), 10, logger);
   extraPools.push(extra);
   return extra;
+}
+
+/** A pool whose connections show up as `name` in pg_stat_activity, so a test can find and end them. */
+function namedPool(name: string, max: number): pg.Pool {
+  const uri = new URL(container.getConnectionUri());
+  uri.searchParams.set("application_name", name);
+  const named = createPool(uri.toString(), max, logger);
+  extraPools.push(named);
+  return named;
+}
+
+/** Ends every backend of the pool called `name`, as a restart or a network cut would. */
+async function terminateBackends(name: string): Promise<number> {
+  const ended = await pool.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1", [name]);
+  return ended.rowCount ?? 0;
 }
 
 /** Copies of the real tenant files plus one that adds a column, in a folder the migrator can read. */
@@ -451,6 +466,40 @@ describe("the store: markets", () => {
   });
 });
 
+describe("the store: a lost connection", () => {
+  it("rejects a transaction whose backend was terminated in the middle, and the next transaction works", async () => {
+    // One connection only: the next transaction would get the dead one if the pool kept it.
+    const victim = new PostgresStore(namedPool("transaction-terminated", 1), logger);
+    const entry = (eventId: string) => ({ consumer: "lost-connection", eventId, eventType: "t", processedAt: now });
+
+    await expect(
+      victim.transaction(async (repositories) => {
+        await repositories.inbox.record(entry("before"));
+        expect(await terminateBackends("transaction-terminated")).toBe(1);
+        await repositories.inbox.record(entry("after"));
+      }),
+    ).rejects.toThrow();
+
+    expect(await victim.transaction((repositories) => repositories.inbox.record(entry("next")))).toBe(true);
+    expect(await column("SELECT event_id AS v FROM shared.inbox WHERE consumer = 'lost-connection'")).toEqual(["next"]);
+  });
+
+  it("rejects a transaction whose backend ends while the work is not talking to it, and the next one works", async () => {
+    const victim = new PostgresStore(namedPool("transaction-idle-terminated", 1), logger);
+
+    await expect(
+      victim.transaction(async (repositories) => {
+        await repositories.inbox.record({ consumer: "lost-idle", eventId: "x", eventType: "t", processedAt: now });
+        await terminateBackends("transaction-idle-terminated");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await repositories.inbox.record({ consumer: "lost-idle", eventId: "y", eventType: "t", processedAt: now });
+      }),
+    ).rejects.toThrow();
+
+    expect(await victim.ping()).toBeUndefined();
+  });
+});
+
 describe("the store: outbox", () => {
   const message = (n: number, createdAt = new Date(now.getTime() + n)) => ({
     id: marketId(400 + n),
@@ -461,7 +510,7 @@ describe("the store: outbox", () => {
     createdAt,
   });
   const reset = (): Promise<unknown> => pool.query("DELETE FROM shared.outbox");
-  const claim = (max: number) => store.transaction((repositories) => repositories.outbox.claimBatch(max));
+  const claim = async (max: number) => (await store.withRelayLock((outbox) => outbox.claimBatch(max))) ?? [];
 
   it("hands out unsent rows oldest first up to the limit, with the payload as it was written", async () => {
     await reset();
@@ -490,23 +539,97 @@ describe("the store: outbox", () => {
     expect(await column("SELECT id AS v FROM shared.outbox ORDER BY id")).toEqual([marketId(401), marketId(403)]);
   });
 
-  it("lets one relay claim at a time: while a transaction holds the claim, another gets nothing", async () => {
+  it("lets one relay publish at a time: while one holds the lock, another gets nothing, and the lock is dropped after", async () => {
     await reset();
     await store.repositories.outbox.add(message(1));
     let release: () => void = () => undefined;
     const held = new Promise<void>((resolve) => (release = resolve));
     const claimed: string[] = [];
 
-    const first = store.transaction(async (repositories) => {
-      claimed.push(...(await repositories.outbox.claimBatch(10)).map((row) => row.id));
+    const first = store.withRelayLock(async (outbox) => {
+      claimed.push(...(await outbox.claimBatch(10)).map((row) => row.id));
       await held;
     });
     await waitUntil(() => claimed.length === 1);
 
-    expect(await claim(10)).toEqual([]);
+    expect(await store.withRelayLock(() => Promise.resolve("ran"))).toBeNull();
     release();
     await first;
     expect(await claim(10)).toHaveLength(1);
+  });
+
+  it("gives the lock back when the work throws", async () => {
+    await expect(store.withRelayLock(() => Promise.reject(new Error("the broker is down")))).rejects.toThrow("the broker is down");
+    expect(await store.withRelayLock(() => Promise.resolve("ran"))).toBe("ran");
+  });
+
+  it("keeps no transaction open while the relay publishes, and holds the lock meanwhile", async () => {
+    await reset();
+    await store.repositories.outbox.add(message(1));
+    const relayPool = namedPool("relay-idle-check", 2);
+    const relay = new OutboxRelay({
+      store: new PostgresStore(relayPool, logger),
+      publisher: {
+        publish: async () => {
+          seen.push({
+            states: await column("SELECT state AS v FROM pg_stat_activity WHERE application_name = 'relay-idle-check'"),
+            locks: await column("SELECT count(*)::text AS v FROM pg_locks WHERE locktype = 'advisory' AND objid = $1 AND granted", [OUTBOX_RELAY_LOCK_KEY]),
+          });
+        },
+      },
+      clock: new TestClock(now),
+      logger,
+      pollMs: 50,
+      streamMaxAgeMs: 86_400_000,
+    });
+    const seen: { states: string[]; locks: string[] }[] = [];
+
+    await relay.runOnce();
+
+    expect(seen).toEqual([{ states: ["idle"], locks: ["1"] }]);
+    expect(await column("SELECT count(*)::text AS v FROM pg_locks WHERE locktype = 'advisory' AND objid = $1", [OUTBOX_RELAY_LOCK_KEY])).toEqual(["0"]);
+  });
+
+  it("survives its connection being terminated while a slow publisher waits, and publishes and marks the row on the next poll", async () => {
+    await reset();
+    await store.repositories.outbox.add(message(1));
+    const relayPool = namedPool("relay-terminated", 2);
+    let slow = true;
+    let waiting: () => void = () => undefined;
+    const reached = new Promise<void>((resolve) => (waiting = resolve));
+    let proceed: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (proceed = resolve));
+    const publisher = new MemoryEventPublisher();
+    const relay = new OutboxRelay({
+      store: new PostgresStore(relayPool, logger),
+      publisher: {
+        publish: async (subject, event, messageId) => {
+          if (slow) {
+            waiting();
+            await gate;
+          }
+          await publisher.publish(subject, event, messageId);
+        },
+      },
+      clock: new TestClock(now),
+      logger,
+      pollMs: 50,
+      streamMaxAgeMs: 86_400_000,
+    });
+
+    const first = relay.runOnce();
+    const failure = expect(first).rejects.toThrow();
+    await reached;
+    expect(await terminateBackends("relay-terminated")).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    proceed();
+    await failure;
+    slow = false;
+
+    // The first publish went out but could not be marked; the second poll sends it again and marks it.
+    expect(await relay.runOnce()).toEqual({ published: 1, failed: false });
+    expect(publisher.published.map((sent) => sent.messageId)).toEqual([marketId(401), marketId(401)]);
+    expect(await column("SELECT count(*)::text AS v FROM shared.outbox WHERE published_at IS NULL")).toEqual(["0"]);
   });
 
   it("is published in order by the relay, which then marks the rows", async () => {

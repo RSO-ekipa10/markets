@@ -121,9 +121,8 @@ export type OutboxRow = OutboxMessage & { publishedAt: Date | null; attempts: nu
 export type OutboxRepository = {
   add(message: OutboxMessage): Done;
   /**
-   * The oldest unpublished rows, held until the transaction ends. Only one instance publishes at a time so a tenant's
-   * events keep their order across replicas: while another transaction holds the claim this call returns nothing.
-   * Use inside a transaction.
+   * The oldest unpublished rows. Not locked: use it inside `Store.withRelayLock`, which keeps other instances from
+   * publishing the same rows meanwhile.
    */
   claimBatch(max: number): Promise<OutboxRow[]>;
   markPublished(id: string, when: Date): Done;
@@ -221,6 +220,12 @@ export type Store = {
    * Adapters may cache registered tenants because a registration is never undone.
    */
   forTenant(id: string): Promise<TenantStore | null>;
+  /**
+   * Runs `work` on the outbox while this instance holds the relay lock, outside any transaction, so a slow broker keeps
+   * no transaction open. Only one instance publishes at a time, which keeps a tenant's events in order across
+   * replicas. Returns null, without running `work`, while another instance holds the lock.
+   */
+  withRelayLock<T>(work: (outbox: OutboxRepository) => Promise<T>): Promise<T | null>;
   /** A cheap round trip to show the store is answering (readiness). */
   ping(): Done;
 };

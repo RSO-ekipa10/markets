@@ -85,6 +85,37 @@ describe("OutboxRelay", () => {
     expect(store.snapshot().outbox[0]?.lastError).toBe("plain text");
   });
 
+  it("keeps no transaction open while it publishes", async () => {
+    const { publisher, store, relay, add } = setup();
+    let open = 0;
+    const transaction = store.transaction.bind(store);
+    store.transaction = (work) => {
+      open += 1;
+      return transaction(work).finally(() => (open -= 1));
+    };
+    const openWhilePublishing: number[] = [];
+    const original = publisher.publish.bind(publisher);
+    publisher.publish = (subject, event, messageId) => {
+      openWhilePublishing.push(open);
+      return original(subject, event, messageId);
+    };
+    await add("a");
+    await add("b");
+
+    await relay.runOnce();
+
+    expect(openWhilePublishing).toEqual([0, 0]);
+  });
+
+  it("does nothing while another instance holds the relay lock", async () => {
+    const { publisher, store, relay, add } = setup();
+    await add("a");
+    store.withRelayLock = () => Promise.resolve(null);
+
+    expect(await relay.runOnce()).toEqual({ published: 0, failed: false });
+    expect(publisher.published).toEqual([]);
+  });
+
   it("claims at most one batch per poll", async () => {
     const { publisher, relay, add } = setup({ batchSize: 2 });
     for (const id of ["a", "b", "c"]) await add(id);
@@ -140,7 +171,8 @@ describe("OutboxRelay in the background", () => {
       repositories: store.repositories,
       forTenant: (tenantId) => store.forTenant(tenantId),
       ping: () => store.ping(),
-      transaction: (work) => (broken ? Promise.reject(new Error("store down")) : store.transaction(work)),
+      transaction: (work) => store.transaction(work),
+      withRelayLock: (work) => (broken ? Promise.reject(new Error("store down")) : store.withRelayLock(work)),
     };
     const relay = new OutboxRelay({ store: flaky, publisher, clock, logger, pollMs: 100, streamMaxAgeMs: streamMaxAgeMs(7) });
     await add("a");

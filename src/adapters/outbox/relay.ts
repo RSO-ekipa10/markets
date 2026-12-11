@@ -1,4 +1,4 @@
-import type { Clock, EventPublisher, Logger, OutboxRow, SharedRepositories, Store } from "../../usecases/ports.js";
+import type { Clock, EventPublisher, Logger, OutboxRepository, OutboxRow, Store } from "../../usecases/ports.js";
 import { Poller, growingDelay } from "../poller.js";
 import { inboxRetentionFor } from "../retention.js";
 
@@ -11,7 +11,7 @@ export interface RelayOptions {
   readonly pollMs: number;
   /** The broker's max age in milliseconds (STREAM_MAX_AGE_DAYS): a published row is kept this long. */
   readonly streamMaxAgeMs: number;
-  /** Rows claimed per transaction. Default 50. */
+  /** Rows read per poll. Default 50. */
   readonly batchSize?: number;
   /** Upper bound of the wait after failures. Default 30 s. */
   readonly maxBackoffMs?: number;
@@ -29,10 +29,11 @@ export interface RunResult {
 const DEFAULTS = { batchSize: 50, maxBackoffMs: 30_000, purgeEveryMs: 3_600_000 } as const;
 
 /**
- * The outbox relay (REL-01, ADR-031). Each poll claims a batch of unsent rows inside one transaction, publishes them
- * in order and marks them, so the events of a tenant keep their order even while two replicas overlap. The first
- * failure ends the batch, counts an attempt on that row and makes the relay back off. Delivery is at least once:
- * the event id is the deduplication id on the broker and in every consumer. Between polls it also removes published
+ * The outbox relay (REL-01, ADR-031). Each poll takes the relay lock, reads a batch of unsent rows, publishes them in
+ * order and marks each one on its own, so the events of a tenant keep their order even while two replicas overlap and
+ * no transaction stays open while the broker is slow. The first failure ends the batch, counts an attempt on that row
+ * and makes the relay back off. Delivery is at least once (a crash between the publish and the mark publishes the row
+ * again): the event id is the deduplication id on the broker and in every consumer. Between polls it also removes published
  * rows and old inbox entries, at most once per purge interval.
  */
 export class OutboxRelay {
@@ -58,18 +59,20 @@ export class OutboxRelay {
     };
   }
 
-  /** One poll: claims a batch inside a transaction and publishes it until the first failure. */
-  runOnce(): Promise<RunResult> {
-    return this.options.store.transaction(async (repositories) => {
-      const batch = await repositories.outbox.claimBatch(this.limits.batch);
+  /** One poll: under the relay lock, reads a batch and publishes it until the first failure. */
+  async runOnce(): Promise<RunResult> {
+    const result = await this.options.store.withRelayLock(async (outbox) => {
+      const batch = await outbox.claimBatch(this.limits.batch);
       let sent = 0;
       for (const row of batch) {
-        const delivered = await this.deliver(repositories, row);
+        const delivered = await this.deliver(outbox, row);
         if (!delivered) break;
         sent += 1;
       }
       return { published: sent, failed: sent < batch.length };
     });
+    // Null: another instance is publishing.
+    return result ?? { published: 0, failed: false };
   }
 
   /**
@@ -101,7 +104,7 @@ export class OutboxRelay {
   }
 
   /** Publishes one row and records the result on it. False when the broker refused it. */
-  private async deliver({ outbox }: SharedRepositories, row: OutboxRow): Promise<boolean> {
+  private async deliver(outbox: OutboxRepository, row: OutboxRow): Promise<boolean> {
     try {
       await this.options.publisher.publish(row.subject, row.payload, row.id);
     } catch (refusal) {

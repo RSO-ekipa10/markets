@@ -108,6 +108,7 @@ function interceptTenantTransactions(store: Store, transactionOf: (tenant: Tenan
   return {
     repositories: store.repositories,
     transaction: (work) => store.transaction(work),
+    withRelayLock: (work) => store.withRelayLock(work),
     ping: () => store.ping(),
     async forTenant(tenantId) {
       const tenant = await store.forTenant(tenantId);

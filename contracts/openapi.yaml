@@ -95,7 +95,7 @@ paths:
         Tenant admins only. The new market is `draft` at version 1 and the caller is recorded as its creator.
         `closeTime` has to be later than now plus the configured lead time (5 minutes by default) and no more than
         366 days ahead. `fundingAmount` is a whole number of credits inside the configured limits (100 to 100000 by
-        default). Fields that are not in the schema are rejected.
+        default). `sharing` cannot be changed later. Fields that are not in the schema are rejected.
       requestBody:
         required: true
         content:
@@ -569,6 +569,7 @@ components:
         - closedBy
         - resolvedAt
         - resolvedBy
+        - sharing
       properties:
         id:
           type: string
@@ -630,6 +631,9 @@ components:
           format: date-time
         resolvedBy:
           type: [string, "null"]
+          description: Subject of the tenant admin who resolved the market
+        sharing:
+          $ref: "#/components/schemas/SharingPolicy"
     MarketPage:
       type: object
       required:
@@ -679,6 +683,8 @@ components:
           description: Whole credits inside the configured limits (100 to 100000 by default)
           examples:
             - 1000
+        sharing:
+          $ref: "#/components/schemas/SharingChoice"
     ResolveMarketRequest:
       type: object
       additionalProperties: false
@@ -687,3 +693,57 @@ components:
       properties:
         outcome:
           $ref: "#/components/schemas/Outcome"
+    WhoMayShare:
+      type: string
+      description: "`none`: nobody makes links. `admins`: tenant admins. `members`: every trader and tenant admin."
+      enum:
+        - none
+        - admins
+        - members
+    LinkType:
+      type: string
+      description: |
+        Whom a link is for. `members`: the members of the organization. `profiles`: the people whose verified e-mail
+        address is on its list. `everyone`: everybody who has it.
+      enum:
+        - members
+        - profiles
+        - everyone
+    SharingPolicy:
+      type: object
+      description: Who may make share links of the market, and of which types
+      required:
+        - whoMayShare
+        - linkTypes
+      properties:
+        whoMayShare:
+          $ref: "#/components/schemas/WhoMayShare"
+        linkTypes:
+          type: array
+          description: Each type once, in the order `members`, `profiles`, `everyone`
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/LinkType"
+      example:
+        whoMayShare: members
+        linkTypes:
+          - members
+          - everyone
+    SharingChoice:
+      type: object
+      description: The sharing policy of a new market. Members share with members where a field is left out.
+      additionalProperties: false
+      properties:
+        whoMayShare:
+          $ref: "#/components/schemas/WhoMayShare"
+        linkTypes:
+          type: array
+          description: The types a link may have. A repeated type counts once.
+          maxItems: 3
+          items:
+            $ref: "#/components/schemas/LinkType"
+      example:
+        whoMayShare: admins
+        linkTypes:
+          - members
+          - profiles

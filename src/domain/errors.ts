@@ -6,6 +6,7 @@ export const DOMAIN_ERROR_CODES = [
   "invalid_starting_price",
   "invalid_funding_amount",
   "invalid_outcome",
+  "invalid_sharing",
   "invalid_tenant_id",
   "invalid_transition",
 ] as const;

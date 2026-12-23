@@ -1,9 +1,9 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Market, MarketStatus } from "../../domain/market.js";
+import type { CreateMarketInput, MarketUseCases } from "../../usecases/use-cases.js";
 import { memberHook, tenantAdminHook } from "../auth.js";
 import type { RequestHook } from "../auth.js";
 import { actorOf } from "../context.js";
-import type { UseCases } from "../context.js";
 import { schemas } from "../schemas.js";
 
 const isoOrNull = (date: Date | null): string | null => (date === null ? null : date.toISOString());
@@ -29,6 +29,7 @@ function toJson(market: Market) {
     closedBy: market.closedBy,
     resolvedAt: isoOrNull(market.resolvedAt),
     resolvedBy: market.resolvedBy,
+    sharing: market.sharing,
   };
 }
 
@@ -45,7 +46,7 @@ const marketIdOf = (request: FastifyRequest<WithId>): string => request.params.i
  * nothing from the validation errors. The tenant is never read from the request: the use cases take it from the token
  * (see actorOf).
  */
-export function registerMarketRoutes(app: FastifyInstance, useCases: UseCases, authenticate: RequestHook): void {
+export function registerMarketRoutes(app: FastifyInstance, useCases: MarketUseCases, authenticate: RequestHook): void {
   const guarded = (preValidation: RequestHook) => ({ onRequest: authenticate, preValidation });
   const forReaders = guarded(memberHook);
   const forAdmins = guarded(tenantAdminHook);
@@ -65,7 +66,7 @@ export function registerMarketRoutes(app: FastifyInstance, useCases: UseCases, a
     return toJson(market);
   });
 
-  app.post<{ Body: { question: string; description?: string; closeTime: string; startingPrice: number; fundingAmount: number } }>(
+  app.post<{ Body: Omit<CreateMarketInput, "actor"> }>(
     "/v1/markets",
     { schema: schemas.createMarket, ...forAdmins },
     async (request, reply) => {

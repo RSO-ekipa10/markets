@@ -71,9 +71,15 @@ describe("newMarket", () => {
       closedBy: null,
       resolvedAt: null,
       resolvedBy: null,
+      sharing: { whoMayShare: "members", linkTypes: ["members"] },
     };
 
     expect(newMarket(VALID_INPUT, RULES)).toEqual(expected);
+  });
+
+  it("keeps the sharing policy the creator chose", () => {
+    const sharing = { whoMayShare: "admins", linkTypes: ["everyone"] };
+    expect(newMarket({ ...VALID_INPUT, sharing }, RULES).sharing).toEqual(sharing);
   });
 
   it.each([
@@ -82,6 +88,7 @@ describe("newMarket", () => {
     ["closeTime", { closeTime: "tomorrow" }],
     ["startingPrice", { startingPrice: 1 }],
     ["fundingAmount", { fundingAmount: 99 }],
+    ["sharing.whoMayShare", { sharing: { whoMayShare: "everybody" } }],
   ] satisfies Array<[string, Partial<NewMarketInput>]>)("reports a bad %s as the invalid field", (field, change) => {
     expect(thrown(() => newMarket({ ...VALID_INPUT, ...change }, RULES)).field).toBe(field);
   });

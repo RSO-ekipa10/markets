@@ -5,6 +5,7 @@ import { TradingFundingClient } from "../../src/adapters/trading/trading-funding
 import { eventSubject, marketClosedEvent, marketOpenedEvent, marketResolvedEvent } from "../../src/domain/events.js";
 import type { EventName } from "../../src/domain/events.js";
 import type { Market } from "../../src/domain/market.js";
+import { DEFAULT_SHARING } from "../../src/domain/sharing.js";
 import { TENANT_CREATED_TYPE, TENANT_REACTIVATED_TYPE, TENANT_SUSPENDED_TYPE, readTenantEvent } from "../../src/domain/tenant.js";
 import type { ConsumedEvent } from "../../src/domain/tenant.js";
 import { asyncapi, eventErrors, fundingErrors, openapi, tradingFunding } from "../support/contracts.js";
@@ -154,6 +155,7 @@ describe("contracts/asyncapi.yaml", () => {
     closedBy: null,
     resolvedAt: null,
     resolvedBy: null,
+    sharing: DEFAULT_SHARING,
     ...extra,
   });
 

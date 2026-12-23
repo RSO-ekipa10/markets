@@ -1,6 +1,7 @@
 import pg from "pg";
 import type { CloudEvent } from "../../domain/events.js";
 import type { Market, MarketStatus, Outcome } from "../../domain/market.js";
+import { parseSharing } from "../../domain/sharing.js";
 import { isTenantId, tenantSchemaIdentifier } from "../../domain/tenant.js";
 import type {
   InboxRepository,
@@ -203,13 +204,14 @@ type MarketColumns = {
   starting_price: string;
   funding_amount: number; status: MarketStatus; outcome: Outcome | null; version: number; created_by: string;
   created_at: Date; updated_at: Date; opened_at: Date | null; closed_at: Date | null; closed_by: string | null;
-  resolved_at: Date | null; resolved_by: string | null;
+  resolved_at: Date | null; resolved_by: string | null; sharing_who: string; sharing_link_types: string[];
 };
 
 /** Every column of the table in insert order; `valuesOf` below lists the values in the same order. */
 const MARKET_COLUMNS = [
   "id", "tenant_id", "question", "description", "close_time", "starting_price", "funding_amount", "status", "outcome",
   "version", "created_by", "created_at", "updated_at", "opened_at", "closed_at", "closed_by", "resolved_at", "resolved_by",
+  "sharing_who", "sharing_link_types",
 ] as const;
 
 const SELECT_LIST = MARKET_COLUMNS.join(", ");
@@ -218,6 +220,7 @@ const PLACEHOLDERS = MARKET_COLUMNS.map((_, index) => `$${index + 1}`).join(", "
 const valuesOf = (m: Market): unknown[] => [
   m.id, m.tenantId, m.question, m.description, m.closeTime, m.startingPrice, m.fundingAmount, m.status, m.outcome,
   m.version, m.createdBy, m.createdAt, m.updatedAt, m.openedAt, m.closedAt, m.closedBy, m.resolvedAt, m.resolvedBy,
+  m.sharing.whoMayShare, m.sharing.linkTypes,
 ];
 
 const marketOf = (row: MarketColumns): Market => ({
@@ -225,6 +228,7 @@ const marketOf = (row: MarketColumns): Market => ({
   startingPrice: Number(row.starting_price), fundingAmount: row.funding_amount, status: row.status, outcome: row.outcome,
   version: row.version, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
   openedAt: row.opened_at, closedAt: row.closed_at, closedBy: row.closed_by, resolvedAt: row.resolved_at, resolvedBy: row.resolved_by,
+  sharing: parseSharing({ whoMayShare: row.sharing_who, linkTypes: row.sharing_link_types }),
 });
 
 function marketsOver(db: Db, tenantId: string): MarketRepository {

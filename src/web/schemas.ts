@@ -1,4 +1,5 @@
 import { MARKET_STATUSES, OUTCOMES } from "../domain/market.js";
+import { LINK_TYPES, WHO_MAY_SHARE } from "../domain/sharing.js";
 
 // JSON schemas of the routes: they check what comes in and shape what goes out, and follow contracts/openapi.yaml
 // (tests/contracts compares the two).
@@ -17,6 +18,7 @@ const timestamp: Schema = { type: "string", format: "date-time" };
 /** Answers are not format-checked, so a nullable text and a nullable timestamp look the same. */
 const orNull = (type: string): Schema => ({ type: [type, "null"] });
 const oneOf = (values: readonly string[]): Schema => ({ type: "string", enum: [...values] });
+const listOf = (items: Schema, limits: Schema = {}): Schema => ({ type: "array", items, ...limits });
 
 /** An object whose members are given as pairs, so that their order (the order of the JSON answer) stays explicit. */
 const shape = (members: ReadonlyArray<readonly [string, Schema]>): Schema => ({ type: "object", properties: Object.fromEntries(members) });
@@ -41,6 +43,8 @@ const problem = shape([
   ["errors", { type: "array", items: shape([["field", text], ["message", text]]) }],
 ]);
 
+const linkType = oneOf(LINK_TYPES);
+
 const market = shape([
   ["id", uuid],
   ["tenantId", uuid],
@@ -60,6 +64,7 @@ const market = shape([
   ["closedBy", orNull("string")],
   ["resolvedAt", orNull("string")],
   ["resolvedBy", orNull("string")],
+  ["sharing", shape([["whoMayShare", text], ["linkTypes", listOf(text)]])],
 ]);
 
 /** A route's answers: the given ones by status code, and the problem for any 4xx and 5xx. */
@@ -86,7 +91,10 @@ export const schemas = {
   getMarket: marketAction({ 200: market }),
   createMarket: {
     body: strictObject(
-      { question: text, description: text, closeTime: text, startingPrice: number, fundingAmount: integer },
+      {
+        question: text, description: text, closeTime: text, startingPrice: number, fundingAmount: integer,
+        sharing: strictObject({ whoMayShare: oneOf(WHO_MAY_SHARE), linkTypes: listOf(linkType, { maxItems: LINK_TYPES.length }) }),
+      },
       ["question", "closeTime", "startingPrice", "fundingAmount"],
     ),
     response: answers({ 201: market }),

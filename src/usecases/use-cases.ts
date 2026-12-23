@@ -1,4 +1,5 @@
 import type { Market, MarketStatus } from "../domain/market.js";
+import type { SharingInput } from "../domain/sharing.js";
 import type { TenantCreatedNotice, TenantStatusNotice } from "../domain/tenant.js";
 import type { Actor, PendingOpening } from "./ports.js";
 import type { PageInput, PageOf } from "./support.js";
@@ -29,6 +30,8 @@ export type CreateMarketInput = {
   /** RFC 3339 date-time with a zone. */
   closeTime: string;
   startingPrice: number; fundingAmount: number;
+  /** Members share with members when it is left out. */
+  sharing?: SharingInput | undefined;
 };
 
 /** Tenant admins only; stores a draft at version 1. Errors: Forbidden, ValidationFailed, TenantNotReady, TenantSuspended. */

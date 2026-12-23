@@ -38,6 +38,12 @@ const T3 = "00000000-0000-7000-8000-000000000003";
 const T4 = "00000000-0000-7000-8000-000000000004";
 const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 
+/** The files of migrations/shared and migrations/tenant. */
+const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql"];
+const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql"];
+/** The tenant files as they are, for folderWith. */
+const REAL_FILES = Object.fromEntries(TENANT_FILES.map((name) => [name, null]));
+
 let container: StartedPostgreSqlContainer;
 let pool: pg.Pool;
 let store: PostgresStore;
@@ -160,14 +166,14 @@ const waitUntil = async (condition: () => boolean): Promise<void> => {
 describe("the shared schema", () => {
   it("is created by the first run, which a second run leaves alone", async () => {
     expect(await tablesIn("shared")).toEqual(["inbox", "outbox", "pending_openings", "schema_migrations", "tenant_registry"]);
-    expect(await ledgerOf("shared")).toEqual(["001_init.sql", "002_tenant_status.sql"]);
+    expect(await ledgerOf("shared")).toEqual(SHARED_FILES);
 
     expect(await runMigrations(pool, logger)).toEqual({ shared: [], tenants: {} });
   });
 
   it("records the sha256 of every file it applied", async () => {
     const sums = await Promise.all(
-      ["001_init.sql", "002_tenant_status.sql"].map(async (name) => createHash("sha256").update(await readFile(new URL(name, MIGRATIONS_DIRS.shared), "utf8")).digest("hex")),
+      SHARED_FILES.map(async (name) => createHash("sha256").update(await readFile(new URL(name, MIGRATIONS_DIRS.shared), "utf8")).digest("hex")),
     );
     expect(await column("SELECT checksum AS v FROM shared.schema_migrations ORDER BY version")).toEqual(sums);
   });
@@ -231,8 +237,8 @@ describe("the shared schema", () => {
     const empty = await freshDatabase("race");
     const reports = await Promise.all([1, 2, 3, 4].map(() => runMigrations(empty, logger)));
 
-    expect(reports.map((report) => report.shared.length).sort()).toEqual([0, 0, 0, 2]);
-    expect(await ledgerOf("shared", empty)).toEqual(["001_init.sql", "002_tenant_status.sql"]);
+    expect(reports.map((report) => report.shared.length).sort()).toEqual([0, 0, 0, SHARED_FILES.length]);
+    expect(await ledgerOf("shared", empty)).toEqual(SHARED_FILES);
   });
 
   it("rolls a failing file back with its whole schema and leaves the lock free", async () => {
@@ -243,17 +249,17 @@ describe("the shared schema", () => {
     await expect(runMigrations(empty, logger, { ...MIGRATIONS_DIRS, shared: pathToFileURL(`${broken}/`) })).rejects.toThrow("division by zero");
     expect(await column("SELECT table_name AS v FROM information_schema.tables WHERE table_name = 'half'")).toEqual([]);
     // The advisory lock went with the failed run, so the real files can run at once.
-    expect((await runMigrations(empty, logger)).shared).toEqual(["001_init.sql", "002_tenant_status.sql"]);
+    expect((await runMigrations(empty, logger)).shared).toEqual(SHARED_FILES);
   });
 });
 
 describe("tenant schemas", () => {
   it("are created, migrated and registered by provisionTenantSchema, once", async () => {
-    expect(await provision(T1)).toEqual(["001_init.sql"]);
+    expect(await provision(T1)).toEqual(TENANT_FILES);
 
     const schema = tenantSchemaName(T1);
     expect(await tablesIn(schema)).toEqual(["markets", "schema_migrations"]);
-    expect(await ledgerOf(schema)).toEqual(["001_init.sql"]);
+    expect(await ledgerOf(schema)).toEqual(TENANT_FILES);
     expect(await column("SELECT schema_name AS v FROM shared.tenant_registry WHERE tenant_id = $1", [T1])).toEqual([schema]);
 
     expect(await provision(T1)).toEqual([]);
@@ -296,8 +302,8 @@ describe("tenant schemas", () => {
   it("are provisioned once when two transactions provision the same tenant at the same time", async () => {
     const applied = await Promise.all([provision(T3), provision(T3)]);
 
-    expect(applied.map((files) => files.length).sort()).toEqual([0, 1]);
-    expect(await ledgerOf(tenantSchemaName(T3))).toEqual(["001_init.sql"]);
+    expect(applied.map((files) => files.length).sort()).toEqual([0, TENANT_FILES.length]);
+    expect(await ledgerOf(tenantSchemaName(T3))).toEqual(TENANT_FILES);
   });
 
   it("refuse a file that was changed after it was applied", async () => {
@@ -314,31 +320,57 @@ describe("tenant schemas", () => {
     await runMigrations(database, logger);
     await inTransaction((client) => provisionTenantSchema(client, T1, now, logger), database);
     await inTransaction((client) => provisionTenantSchema(client, T2, now, logger), database);
-    const newer = await folderWith({ "001_init.sql": null, "003_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
+    const newer = await folderWith({ ...REAL_FILES, "900_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
 
     const report = await runMigrations(database, logger, { ...MIGRATIONS_DIRS, tenant: newer });
 
-    expect(report.tenants).toEqual({ [tenantSchemaName(T1)]: ["003_add_note.sql"], [tenantSchemaName(T2)]: ["003_add_note.sql"] });
+    expect(report.tenants).toEqual({ [tenantSchemaName(T1)]: ["900_add_note.sql"], [tenantSchemaName(T2)]: ["900_add_note.sql"] });
     // A tenant that arrives afterwards starts at the latest version, in the order of the numbers.
     expect(await inTransaction((client) => provisionTenantSchema(client, T3, now, logger, { ...MIGRATIONS_DIRS, tenant: newer }), database)).toEqual([
-      "001_init.sql",
-      "003_add_note.sql",
+      ...TENANT_FILES,
+      "900_add_note.sql",
     ]);
-    expect(await ledgerOf(tenantSchemaName(T3), database)).toEqual(["001_init.sql", "003_add_note.sql"]);
+    expect(await ledgerOf(tenantSchemaName(T3), database)).toEqual([...TENANT_FILES, "900_add_note.sql"]);
   });
 
   it("run file 1000 after file 999, though it sorts first as text", async () => {
     const database = await freshDatabase("numeric_order");
     await runMigrations(database, logger);
     const folder = await folderWith({
-      "001_init.sql": null,
+      ...REAL_FILES,
       "999_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n",
       "1000_index_note.sql": "CREATE INDEX markets_note ON markets (note);\n",
     });
 
     const applied = await inTransaction((client) => provisionTenantSchema(client, T1, now, logger, { ...MIGRATIONS_DIRS, tenant: folder }), database);
 
-    expect(applied).toEqual(["001_init.sql", "999_add_note.sql", "1000_index_note.sql"]);
+    expect(applied).toEqual([...TENANT_FILES, "999_add_note.sql", "1000_index_note.sql"]);
+  });
+});
+
+describe("the sharing policy of a market", () => {
+  it("is members sharing with members for a market that is older than the policies, and for one the version before inserts", async () => {
+    const database = await freshDatabase("before_sharing");
+    const before = { ...MIGRATIONS_DIRS, tenant: await folderWith({ "001_init.sql": null }) };
+    await runMigrations(database, logger, before);
+    await inTransaction((client) => provisionTenantSchema(client, T1, now, logger, before), database);
+    const insertAsBefore = (id: string): Promise<unknown> =>
+      database.query(
+        `INSERT INTO "${tenantSchemaName(T1)}".markets (id, tenant_id, question, close_time, starting_price, funding_amount, created_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 0.4, 500, 'admin-1', $4, $4)`,
+        [id, T1, TERMS.question, now],
+      );
+    await insertAsBefore(marketId(1));
+
+    const upgraded = new PostgresStore(database, logger);
+    const tenant = await upgraded.forTenant(T1);
+    await insertAsBefore(marketId(2));
+
+    const markets = await tenant!.repositories.markets.list({ statuses: ["draft"], limit: 10, beforeId: null });
+    expect(markets.map(({ id, sharing }) => [id, sharing])).toEqual([
+      [marketId(2), { whoMayShare: "members", linkTypes: ["members"] }],
+      [marketId(1), { whoMayShare: "members", linkTypes: ["members"] }],
+    ]);
   });
 });
 
@@ -348,29 +380,29 @@ describe("a tenant schema on first use", () => {
     await runMigrations(database, logger);
     const oldPod = new PostgresStore(database, logger);
     await oldPod.transaction((repositories) => repositories.tenants.provision(T1, now));
-    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(["001_init.sql"]);
+    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(TENANT_FILES);
 
-    const newer = await folderWith({ "001_init.sql": null, "003_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
+    const newer = await folderWith({ ...REAL_FILES, "900_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
     const newPodLog = new RecordingLogger();
     const newPod = new PostgresStore(database, newPodLog, { ...MIGRATIONS_DIRS, tenant: newer });
 
     // Two requests at once: the schema is migrated once.
     expect(await Promise.all([newPod.forTenant(T1), newPod.forTenant(T1)])).toEqual([expect.anything(), expect.anything()]);
-    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(["001_init.sql", "003_add_note.sql"]);
+    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual([...TENANT_FILES, "900_add_note.sql"]);
     expect(newPodLog.messages("info").filter((message) => message === "Applied a migration")).toHaveLength(1);
 
     // Take the file's record away: a store that checked again would apply it again.
-    await database.query(`DELETE FROM "${tenantSchemaName(T1)}".schema_migrations WHERE version = '003_add_note.sql'`);
+    await database.query(`DELETE FROM "${tenantSchemaName(T1)}".schema_migrations WHERE version = '900_add_note.sql'`);
     await database.query(`ALTER TABLE "${tenantSchemaName(T1)}".markets DROP COLUMN note`);
     await newPod.forTenant(T1);
-    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(["001_init.sql"]);
+    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(TENANT_FILES);
   });
 
   it("does not migrate a tenant that is not registered, and repeats a check that failed", async () => {
     const database = await freshDatabase("first_use_failing");
     await runMigrations(database, logger);
     await new PostgresStore(database, logger).transaction((repositories) => repositories.tenants.provision(T1, now));
-    const broken = await folderWith({ "001_init.sql": null, "002_broken.sql": "SELECT * FROM no_such_table;\n" });
+    const broken = await folderWith({ ...REAL_FILES, "900_broken.sql": "SELECT * FROM no_such_table;\n" });
     const store = new PostgresStore(database, logger, { ...MIGRATIONS_DIRS, tenant: broken });
 
     expect(await store.forTenant(T2)).toBeNull();

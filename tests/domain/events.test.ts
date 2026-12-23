@@ -1,8 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { EVENT_SOURCE, eventSubject, eventType, marketClosedEvent, marketOpenedEvent, marketResolvedEvent, marketSubject } from "../../src/domain/events.js";
+import {
+  EVENT_SOURCE,
+  eventSubject,
+  eventType,
+  marketClosedEvent,
+  marketOpenedEvent,
+  marketResolvedEvent,
+  marketSubject,
+  shareLinkCreatedEvent,
+  shareLinkRevokedEvent,
+} from "../../src/domain/events.js";
 import type { EventContext } from "../../src/domain/events.js";
 import { beginOpening, closeMarket, completeOpening, newMarket, resolveMarket } from "../../src/domain/market.js";
 import type { Market } from "../../src/domain/market.js";
+import { hashShareToken, newShareLink } from "../../src/domain/share-link.js";
 
 const now = new Date("2026-11-01T10:00:00.000Z");
 const later = new Date("2026-11-01T11:00:00.000Z");
@@ -86,5 +97,39 @@ describe("event builders", () => {
     expect(() => marketResolvedEvent({ ...resolved, outcome: null }, ctx)).toThrow(/no outcome/);
     expect(() => marketResolvedEvent({ ...resolved, resolvedAt: null }, ctx)).toThrow(/no resolvedAt/);
     expect(() => marketResolvedEvent({ ...resolved, resolvedBy: null }, ctx)).toThrow(/no resolvedBy/);
+  });
+});
+
+describe("share link events", () => {
+  const link = newShareLink({
+    id: "00000000-0000-7000-8000-000000000021",
+    tenantId: TENANT,
+    marketId: draft.id,
+    tokenHash: hashShareToken("s".repeat(43)),
+    type: "profiles",
+    emails: ["ana@example.test"],
+    expiresAt: "2026-11-05T00:00:00Z",
+    createdBy: "trader-1",
+    now,
+  });
+
+  it("are about the market, name the link by its id, and have exactly these fields: no hash, no address, no version", () => {
+    const created = shareLinkCreatedEvent(link, ctx);
+    expect(created).toMatchObject({ type: "si.chance.markets.ShareLinkCreated.v1", subject: `market/${draft.id}`, tenantid: TENANT, correlationid: "corr-1" });
+    expect(created.data).toEqual({
+      marketId: draft.id,
+      shareLinkId: link.id,
+      actorId: "trader-1",
+      linkType: "profiles",
+      expiresAt: "2026-11-05T00:00:00.000Z",
+    });
+
+    const revoked = shareLinkRevokedEvent(link, "admin-2", ctx);
+    expect(revoked.type).toBe("si.chance.markets.ShareLinkRevoked.v1");
+    expect(revoked.data).toEqual({ marketId: draft.id, shareLinkId: link.id, actorId: "admin-2", revokedAt: later.toISOString() });
+  });
+
+  it("say null for a link that does not expire", () => {
+    expect(shareLinkCreatedEvent({ ...link, expiresAt: null }, ctx).data.expiresAt).toBeNull();
   });
 });

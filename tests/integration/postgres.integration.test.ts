@@ -14,19 +14,27 @@ import { OutboxRelay } from "../../src/adapters/outbox/relay.js";
 import { MIGRATIONS_DIRS, provisionTenantSchema, runMigrations } from "../../src/adapters/postgres/migrate.js";
 import type { MigrationFolders } from "../../src/adapters/postgres/migrate.js";
 import { OUTBOX_RELAY_LOCK_KEY, PostgresStore, createPool } from "../../src/adapters/postgres/postgres-store.js";
+import { randomShareTokens } from "../../src/adapters/system.js";
 import { DomainError } from "../../src/domain/errors.js";
 import { newMarket } from "../../src/domain/market.js";
 import type { Market, MarketRules } from "../../src/domain/market.js";
 import { hashShareToken } from "../../src/domain/share-link.js";
 import type { ShareLink } from "../../src/domain/share-link.js";
 import { TENANT_CREATED_TYPE, tenantSchemaName } from "../../src/domain/tenant.js";
+import { AdmitShareLink } from "../../src/usecases/admit-share-link.js";
 import { ChangeTenantStatus } from "../../src/usecases/change-tenant-status.js";
 import { CreateMarket } from "../../src/usecases/create-market.js";
+import { CreateShareLink } from "../../src/usecases/create-share-link.js";
 import { FinishOpening } from "../../src/usecases/finish-opening.js";
+import { ListShareLinks } from "../../src/usecases/list-share-links.js";
+import { LookupSharedMarket } from "../../src/usecases/lookup-shared-market.js";
 import { OpenMarket } from "../../src/usecases/open-market.js";
+import type { Store } from "../../src/usecases/ports.js";
 import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
 import { RetryOpening } from "../../src/usecases/retry-opening.js";
+import { RevokeShareLink } from "../../src/usecases/revoke-share-link.js";
 import { RecordingLogger, TestClock, actor } from "../support/fakes.js";
+import { failingOutboxFor } from "../usecases/core.js";
 
 // Needs a running Docker daemon: `npm run test:integration`. Not part of `npm test`.
 
@@ -1279,5 +1287,106 @@ describe("the store: share links", () => {
     expect(await column("SELECT id::text AS v FROM shared.share_links ORDER BY id")).toEqual(kept.map(({ id }) => id));
     for (const { tokenHash } of [...gone, elsewhere]) expect(await store.repositories.shareLinkIndex.findByTokenHash(tokenHash)).toBeNull();
     expect(logger.lines.at(-1)).toEqual({ level: "info", message: "Deleted share links that ended long ago", fields: { purged: 5 } });
+  });
+});
+
+describe("sharing over PostgreSQL", () => {
+  const D1 = "00000000-0000-7000-8000-0000000000d1";
+  const D2 = "00000000-0000-7000-8000-0000000000d2";
+  const [admin, stranger] = [actor("admin-1", "tenant-admin", D1), actor("admin-1", "tenant-admin", D2)];
+  let lastId = 2000;
+
+  function services(over: Store = store) {
+    const deps = { store: over, clock: new TestClock(now), ids: { newId: (): string => marketId(++lastId) }, logger };
+    return {
+      create: new CreateMarket(deps, { current: () => RULES }),
+      open: new OpenMarket(deps, new FinishOpening({ ...deps, funding: new FakeFundingClient("funded") })),
+      share: new CreateShareLink({ ...deps, tokens: randomShareTokens }),
+      list: new ListShareLinks(deps),
+      revoke: new RevokeShareLink(deps),
+      lookup: new LookupSharedMarket(deps),
+      admit: new AdmitShareLink(deps),
+    };
+  }
+
+  async function sharedMarket(app: ReturnType<typeof services>): Promise<Market> {
+    for (const [tenantId, name] of [[D1, "Acme"], [D2, "Globex"]] as const) await store.transaction((repositories) => repositories.tenants.provision(tenantId, now, name));
+    const { id } = await app.create.execute({ actor: admin, ...TERMS, sharing: { whoMayShare: "admins", linkTypes: ["everyone", "profiles"] } });
+    return (await app.open.execute({ actor: admin, marketId: id })).market;
+  }
+
+  const eventsOf = (id: string): Promise<string[]> => column("SELECT type AS v FROM shared.outbox WHERE aggregate_id = $1 AND type LIKE '%ShareLink%' ORDER BY id", [id]);
+
+  it("stores the policy of a market with it, and keeps it through the transitions", async () => {
+    const market = await sharedMarket(services());
+
+    const stored = await (await store.forTenant(D1))!.repositories.markets.findById(market.id);
+
+    expect(stored).toMatchObject({ status: "open", sharing: { whoMayShare: "admins", linkTypes: ["profiles", "everyone"] } });
+  });
+
+  it("takes a link from its making to its end: made, opened, admitted, revoked, opening nothing", async () => {
+    const app = services();
+    const market = await sharedMarket(app);
+
+    const { token, link } = await app.share.execute({ actor: admin, marketId: market.id, type: "everyone" });
+    expect(await app.lookup.execute({ token, visitor: null })).toMatchObject({ market: { id: market.id }, organization: { alias: D1, name: "Acme" }, next: ["sign_in"] });
+    expect(await app.admit.execute({ token, userEmail: null, emailVerified: false })).toEqual({ decision: "join", linkType: "everyone", tenantId: D1, marketId: market.id });
+
+    const revocation = { actor: admin, marketId: market.id, linkId: link.id };
+    await Promise.all([app.revoke.execute(revocation), app.revoke.execute(revocation)]);
+    await expect(app.lookup.execute({ token, visitor: null })).rejects.toMatchObject({ kind: "not_found" });
+    await expect(app.admit.execute({ token, userEmail: null, emailVerified: false })).rejects.toMatchObject({ kind: "not_found" });
+    // Two calls revoked it, and there is one event of it.
+    expect(await eventsOf(market.id)).toEqual(["si.chance.markets.ShareLinkCreated.v1", "si.chance.markets.ShareLinkRevoked.v1"]);
+  });
+
+  it("goes on showing the market of a suspended organization, and offers a join or a trade only once it is active again", async () => {
+    const app = services();
+    const market = await sharedMarket(app);
+    const { token } = await app.share.execute({ actor: admin, marketId: market.id, type: "everyone" });
+    const nextOf = async (tenantId: string) =>
+      (await app.lookup.execute({ token, visitor: { tenantId, role: "trader", email: null, emailVerified: false } })).next;
+
+    await store.transaction((repositories) => repositories.tenants.applyStatus(D1, "suspended", 1));
+    expect([await nextOf(D1), await nextOf(D2)]).toEqual([[], []]);
+
+    await store.transaction((repositories) => repositories.tenants.applyStatus(D1, "active", 2));
+    expect([await nextOf(D1), await nextOf(D2)]).toEqual([["trade"], ["join"]]);
+  });
+
+  it("gives an admin of another organization no way to a market's links, whose ids and market id are known to them", async () => {
+    const app = services();
+    const market = await sharedMarket(app);
+    const { token, link } = await app.share.execute({ actor: admin, marketId: market.id, type: "everyone" });
+
+    await expect(app.share.execute({ actor: stranger, marketId: market.id, type: "everyone" })).rejects.toMatchObject({ kind: "not_found" });
+    await expect(app.list.execute({ actor: stranger, marketId: market.id })).rejects.toMatchObject({ kind: "not_found" });
+    await expect(app.revoke.execute({ actor: stranger, marketId: market.id, linkId: link.id })).rejects.toMatchObject({ kind: "not_found" });
+
+    expect((await app.list.execute({ actor: admin, marketId: market.id })).items).toMatchObject([{ id: link.id, status: "active" }]);
+    await expect(app.lookup.execute({ token, visitor: null })).resolves.toBeDefined();
+  });
+
+  it("writes link and event together: without room for the event there is no link", async () => {
+    const market = await sharedMarket(services());
+    const app = services(failingOutboxFor(store, market.id));
+
+    await expect(app.share.execute({ actor: admin, marketId: market.id, type: "everyone" })).rejects.toThrow("store error");
+
+    expect(await column("SELECT id::text AS v FROM shared.share_links WHERE market_id = $1", [market.id])).toEqual([]);
+    expect(await eventsOf(market.id)).toEqual([]);
+  });
+
+  it("keeps the token out of every table and the hash and the addresses out of the outbox", async () => {
+    const app = services();
+    const market = await sharedMarket(app);
+
+    const { token } = await app.share.execute({ actor: admin, marketId: market.id, type: "profiles", emails: ["ana@example.test"] });
+
+    const rowsWith = (table: string, text: string): Promise<string[]> => column(`SELECT count(*)::text AS v FROM ${table} AS t WHERE position($1 in t::text) > 0`, [text]);
+    for (const table of await tablesIn("shared")) expect(await rowsWith(`shared.${table}`, token), table).toEqual(["0"]);
+    expect(await rowsWith("shared.share_links", hashShareToken(token))).toEqual(["1"]);
+    for (const secret of [hashShareToken(token), "ana@example.test"]) expect(await rowsWith("shared.outbox", secret)).toEqual(["0"]);
   });
 });

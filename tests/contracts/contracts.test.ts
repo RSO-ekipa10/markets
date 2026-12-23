@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { TradingFundingClient } from "../../src/adapters/trading/trading-funding-client.js";
-import { eventSubject, marketClosedEvent, marketOpenedEvent, marketResolvedEvent } from "../../src/domain/events.js";
+import { eventSubject, marketClosedEvent, marketOpenedEvent, marketResolvedEvent, shareLinkCreatedEvent } from "../../src/domain/events.js";
 import type { EventName } from "../../src/domain/events.js";
 import type { Market } from "../../src/domain/market.js";
+import { hashShareToken, newShareLink } from "../../src/domain/share-link.js";
 import { DEFAULT_SHARING } from "../../src/domain/sharing.js";
 import { TENANT_CREATED_TYPE, TENANT_REACTIVATED_TYPE, TENANT_SUSPENDED_TYPE, readTenantEvent } from "../../src/domain/tenant.js";
 import type { ConsumedEvent } from "../../src/domain/tenant.js";
@@ -164,17 +165,17 @@ describe("contracts/asyncapi.yaml", () => {
   it("is AsyncAPI 3.0 with one channel and one send operation per published event, and the three consumed tenant events", () => {
     expect(asyncapi["asyncapi"]).toMatch(/^3.0./);
 
-    const published: EventName[] = ["MarketOpened", "MarketClosed", "MarketResolved"];
+    const published: EventName[] = ["MarketOpened", "MarketClosed", "MarketResolved", "ShareLinkCreated", "ShareLinkRevoked"];
     const addresses = Object.values(asyncapi["channels"] as Record<string, { address: string }>).map(({ address }) => address);
     const consumed = ["TenantCreated", "TenantSuspended", "TenantReactivated"].map((name) => `chance.tenants.${name}.{tenantId}`);
     const expectedAddresses = [...published.map((name) => eventSubject(name, "{tenantId}")), ...consumed];
     expect(addresses.sort()).toEqual(expectedAddresses.sort());
 
     const actions = Object.values(asyncapi["operations"] as Record<string, { action: string }>).map(({ action }) => action);
-    expect(actions.sort()).toEqual(["receive", "receive", "receive", "send", "send", "send"]);
+    expect(actions.sort()).toEqual(["receive", "receive", "receive", "send", "send", "send", "send", "send"]);
   });
 
-  it("accepts what the three event builders produce", () => {
+  it("accepts what the event builders of a market produce", () => {
     const resolvedState = { ...closedState, resolvedAt: ctx.now, resolvedBy: "admin-2", outcome: "YES" as const, version: 5 };
     const accepted: Array<[string, unknown]> = [
       ["MarketOpenedEvent", marketOpenedEvent(market("open"), ctx)],
@@ -253,12 +254,31 @@ describe("contracts/asyncapi.yaml", () => {
       ["with an unknown data field", "MarketOpenedEvent", () => ({ ...opened(), data: { ...opened().data, email: "someone@example.test" } })],
       ["with an id that is not a UUID", "MarketOpenedEvent", () => ({ ...opened(), id: "not-a-uuid" })],
       ["with an outcome other than YES or NO", "MarketResolvedEvent", () => ({ ...resolved(), data: { outcome: "MAYBE" } })],
+      ["with the addresses of a share link", "ShareLinkCreatedEvent", () => ({ ...linkCreated(), data: { ...linkCreated().data, emails: ["ana@example.test"] } })],
+      ["with the token of a share link", "ShareLinkCreatedEvent", () => ({ ...linkCreated(), data: { ...linkCreated().data, token: TOKEN } })],
     ];
 
     it.each(broken)("%s", (_label, schema, build) => {
       expect(eventErrors(schema, build())).not.toEqual([]);
     });
   });
+
+  it("accepts a share link with addresses and an expiry, and finds neither them nor the token in the event", () => {
+    const event = linkCreated();
+    expect(eventErrors("ShareLinkCreatedEvent", event)).toEqual([]);
+    expect(event.data).toMatchObject({ linkType: "profiles", expiresAt: "2026-11-02T10:00:00.000Z" });
+    expect(JSON.stringify(event)).not.toMatch(new RegExp(`${TOKEN}|${hashShareToken(TOKEN)}|example\\.test`));
+  });
+
+  const TOKEN = "T".repeat(43);
+  const linkCreated = () =>
+    shareLinkCreatedEvent(
+      newShareLink({
+        id: "018f3c1e-7a00-7000-8000-000000000021", tenantId: TENANT_A, marketId: "018f3c1e-7a00-7000-8000-000000000011", createdBy: "trader-1",
+        type: "profiles", emails: ["ana@example.test"], tokenHash: hashShareToken(TOKEN), now: ctx.now, expiresAt: "2026-11-02T10:00:00Z",
+      }),
+      ctx,
+    );
 });
 
 describe("contracts/outgoing/trading-market-funding.openapi.yaml", () => {

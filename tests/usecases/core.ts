@@ -13,6 +13,14 @@ import { OpenMarket } from "../../src/usecases/open-market.js";
 import { CloseMarket } from "../../src/usecases/close-market.js";
 import { ResolveMarket } from "../../src/usecases/resolve-market.js";
 import type { Actor, FundingClient, MarketRulesSource, Store, TenantRepositories, TenantStore } from "../../src/usecases/ports.js";
+import { AdmitShareLink } from "../../src/usecases/admit-share-link.js";
+import { CreateShareLink } from "../../src/usecases/create-share-link.js";
+import { ListShareLinks } from "../../src/usecases/list-share-links.js";
+import { LookupSharedMarket } from "../../src/usecases/lookup-shared-market.js";
+import { RevokeShareLink } from "../../src/usecases/revoke-share-link.js";
+import { randomShareTokens } from "../../src/adapters/system.js";
+import type { SharingInput } from "../../src/domain/sharing.js";
+import type { CreateShareLinkInput, CreatedShareLink } from "../../src/usecases/use-cases.js";
 import { RecordingLogger, SequentialIds, TENANT_A, TENANT_B, TestClock, actor, closeTimeIn, organizationName } from "../support/fakes.js";
 
 // The use cases over the in-memory adapters, for the tests of this folder. The web tests have a harness of their own.
@@ -66,6 +74,11 @@ export async function createCore({ fundingMode = "funded", provision = true, fun
     retryOpening: new RetryOpening(finishOpening, logger),
     closeMarket: new CloseMarket(deps),
     resolveMarket: new ResolveMarket(deps),
+    createShareLink: new CreateShareLink({ ...deps, tokens: randomShareTokens }),
+    listShareLinks: new ListShareLinks(deps),
+    revokeShareLink: new RevokeShareLink(deps),
+    lookupSharedMarket: new LookupSharedMarket(deps),
+    admitShareLink: new AdmitShareLink(deps),
   };
   return { clock, store, logger, rules, funding: fake, ids: deps.ids, deps, useCases };
 }
@@ -75,7 +88,7 @@ export type Core = Awaited<ReturnType<typeof createCore>>;
 export const tenantAdmin = (userId = ADMIN, tenantId = TENANT_A) => actor(userId, "tenant-admin", tenantId);
 export const trader = (userId = TRADER, tenantId = TENANT_A) => actor(userId, "trader", tenantId);
 
-type InputOverrides = Partial<{ question: string; description: string; closeTime: string; startingPrice: number; fundingAmount: number }>;
+type InputOverrides = Partial<{ question: string; description: string; closeTime: string; startingPrice: number; fundingAmount: number; sharing: SharingInput }>;
 
 /** A valid create request. Override one field to test one rule. */
 export function createInput(core: Core, overrides: InputOverrides = {}) {
@@ -94,10 +107,20 @@ export async function createDraft(core: Core, by: Actor = actor(ADMIN), override
   return core.useCases.createMarket.execute({ actor: by, ...createInput(core, overrides) });
 }
 
-export async function createOpenMarket(core: Core, by: Actor = actor(ADMIN)): Promise<Market> {
-  const { id } = await createDraft(core, by);
+export async function createOpenMarket(core: Core, by: Actor = actor(ADMIN), overrides: InputOverrides = {}): Promise<Market> {
+  const { id } = await createDraft(core, by, overrides);
   const { market } = await core.useCases.openMarket.execute({ actor: by, marketId: id });
   return market;
+}
+
+/** An open market whose policy stands in the way of no link. */
+export const createSharedMarket = (core: Core, by: Actor = actor(ADMIN)): Promise<Market> =>
+  createOpenMarket(core, by, { sharing: { whoMayShare: "members", linkTypes: ["members", "profiles", "everyone"] } });
+
+/** Makes a link of the market, for everyone unless `link` says otherwise. */
+export function share(core: Core, market: Market, by: Actor = actor(ADMIN), link: Partial<Omit<CreateShareLinkInput, "actor" | "marketId">> = {}): Promise<CreatedShareLink> {
+  core.clock.tick();
+  return core.useCases.createShareLink.execute({ type: "everyone", ...link, actor: by, marketId: market.id });
 }
 
 export async function createClosedMarket(core: Core, by: Actor = actor(ADMIN)): Promise<Market> {

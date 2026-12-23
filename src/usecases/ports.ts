@@ -289,5 +289,7 @@ export type Store = {
 /** The services every use case of a request needs. */
 export type UseCaseDeps = { store: Store; clock: Clock; ids: IdGenerator; logger: Logger };
 
+export type ShareLinkDeps = UseCaseDeps & { tokens: ShareTokenGenerator };
+
 /** The opening saga calls trading as well. */
 export type OpeningDeps = UseCaseDeps & { funding: FundingClient };

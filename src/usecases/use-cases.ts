@@ -1,7 +1,9 @@
 import type { Market, MarketStatus } from "../domain/market.js";
-import type { SharingInput } from "../domain/sharing.js";
+import type { EmailClaims, ShareLink, ShareLinkStatus } from "../domain/share-link.js";
+import type { LinkType, SharingInput } from "../domain/sharing.js";
 import type { TenantCreatedNotice, TenantStatusNotice } from "../domain/tenant.js";
-import type { Actor, PendingOpening } from "./ports.js";
+import type { NextAction } from "./errors.js";
+import type { Actor, MarketRole, PendingOpening } from "./ports.js";
 import type { PageInput, PageOf } from "./support.js";
 
 // What callers see of the use cases: one `execute` each. The classes behind them live next to this file, the
@@ -102,6 +104,68 @@ export type FinishOpeningUseCase = UseCase<FinishOpeningInput, FinishOpeningOutc
 export type RetryOpeningUseCase = UseCase<PendingOpening, FinishOpeningOutcome>;
 
 // ---------------------------------------------------------------------------------------------------------------
+// Share links
+
+/** A link as its maker and the admins see it. Its token cannot be shown again, and the hash is nobody's business. */
+export type ShareLinkView = Omit<ShareLink, "tokenHash"> & { status: ShareLinkStatus };
+
+export type CreateShareLinkInput = MarketInput & {
+  type: LinkType;
+  emails?: readonly string[] | undefined;
+  /** RFC 3339 date-time with a zone. */
+  expiresAt?: string | undefined;
+};
+
+/** `token` exists in this answer only. */
+export type CreatedShareLink = { link: ShareLinkView; token: string };
+
+/**
+ * Whoever the market's sharing policy allows, for a market that is open, closed or resolved. Errors: NotFound,
+ * Forbidden, Conflict invalid_state, ValidationFailed, TenantNotReady, TenantSuspended.
+ */
+export type CreateShareLinkUseCase = UseCase<CreateShareLinkInput, CreatedShareLink>;
+
+export type ListShareLinksInput = PageInput & MarketInput;
+
+/** Newest first; a trader gets only the own links. Errors: NotFound, ValidationFailed, TenantNotReady. */
+export type ListShareLinksUseCase = UseCase<ListShareLinksInput, PageOf<ShareLinkView>>;
+
+export type RevokeShareLinkInput = MarketInput & { linkId: string };
+
+/**
+ * By the link's maker or a tenant admin; repeating it changes nothing. A suspended tenant may do it too, since it
+ * only takes access away. Errors: NotFound (also for another trader's link), TenantNotReady.
+ */
+export type RevokeShareLinkUseCase = UseCase<RevokeShareLinkInput, void>;
+
+/** Someone with a valid token who opens a share link. Tenant and role are null when the token names none. */
+export type Visitor = EmailClaims & { tenantId: string | null; role: MarketRole | null };
+
+export type LookupSharedMarketInput = {
+  token: string;
+  /** Null for someone who has not signed in. */
+  visitor: Visitor | null;
+};
+
+export type SharedMarket = {
+  linkType: LinkType;
+  market: Pick<Market, "id" | "question" | "status" | "closeTime">;
+  organization: { alias: string; name: string | null };
+  next: NextAction[];
+};
+
+/** Errors: NotFound (one answer for every token that opens nothing), ShareLinkNotPermitted. */
+export type LookupSharedMarketUseCase = UseCase<LookupSharedMarketInput, SharedMarket>;
+
+export type AdmitShareLinkInput = { token: string; userEmail: string | null; emailVerified: boolean };
+
+/** `join`: may become a trader of the organization. `members_only`: the link adds nobody. `denied`: not on the list. */
+export type ShareLinkAdmission = { decision: "join" | "members_only" | "denied"; linkType: LinkType; tenantId: string; marketId: string };
+
+/** Asked by the tenants service, which knows the memberships and adds one itself. Errors: NotFound, as the lookup. */
+export type AdmitShareLinkUseCase = UseCase<AdmitShareLinkInput, ShareLinkAdmission>;
+
+// ---------------------------------------------------------------------------------------------------------------
 // Tenants
 
 /** "duplicate" means the event id was in the inbox already and nothing changed; "named" that only the missing name was added. */
@@ -123,8 +187,13 @@ export type ChangeTenantStatusResult = "applied" | "stale" | "duplicate";
  */
 export type ChangeTenantStatusUseCase = UseCase<TenantStatusNotice, ChangeTenantStatusResult>;
 
-/** The use cases the web layer needs (src/web/context.ts). */
+// The use cases the web layer needs (src/web/context.ts).
 export type MarketUseCases = {
   createMarket: CreateMarketUseCase; listMarkets: ListMarketsUseCase; getMarket: GetMarketUseCase;
   openMarket: OpenMarketUseCase; closeMarket: CloseMarketUseCase; resolveMarket: ResolveMarketUseCase;
+};
+
+export type ShareLinkUseCases = {
+  createShareLink: CreateShareLinkUseCase; listShareLinks: ListShareLinksUseCase; revokeShareLink: RevokeShareLinkUseCase;
+  lookupSharedMarket: LookupSharedMarketUseCase; admitShareLink: AdmitShareLinkUseCase;
 };

@@ -1,10 +1,10 @@
 # markets
 
-The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), and a tenant admin closes it and resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution writes an event. The data is kept in PostgreSQL: one schema per tenant, so no query can reach another tenant's rows.
+The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), and a tenant admin closes it and resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Where the market's sharing policy lets them, they also make links that show it to other members, to named people or to everyone. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution, and each link made or revoked, writes an event. The data is kept in PostgreSQL: the markets in one schema per tenant, so no query can reach another tenant's rows, and the share links in one table for all, because a link has to be found before its tenant is known.
 
 ## API
 
-Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Every endpoint except the health probes needs a bearer token from the identity provider. Errors are RFC 9457 problem details (`application/problem+json`) with a stable `code`. Every API answer carries `Cache-Control: private, no-store` and `X-Correlation-Id`.
+Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Every endpoint needs a bearer token from the identity provider, except the health probes and the lookup of a share link, where it is optional. Errors are RFC 9457 problem details (`application/problem+json`) with a stable `code`. Every API answer carries `Cache-Control: private, no-store` and `X-Correlation-Id`.
 
 | Method and path | Who | What |
 |---|---|---|
@@ -14,6 +14,11 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 | `POST /v1/markets/{id}/open` | tenant admin, the creator | Fund and open a draft market: `200` when it is open, `202` while the funding outcome is unknown and the market stays `opening` |
 | `POST /v1/markets/{id}/close` | tenant admin | Close an open market |
 | `POST /v1/markets/{id}/resolve` | tenant admin | Resolve a closed market with `{"outcome": "YES"}` or `{"outcome": "NO"}` |
+| `POST /v1/markets/{id}/share-links` | trader, tenant admin, as the market's policy says | Make a share link; `201` shows its token, this once |
+| `GET /v1/markets/{id}/share-links?limit=&cursor=` | trader, tenant admin | The market's links, newest first, without their tokens. A trader sees the own ones only |
+| `DELETE /v1/markets/{id}/share-links/{linkId}` | tenant admin, the trader who made it | Revoke a link (`204`, also when it is revoked already) |
+| `POST /v1/shared-markets/lookup` | anyone with a link, signed in or not | The market behind a link's token and what the caller can do next |
+| `POST /v1/internal/share-links/admission` | the tenants service | Whether a link lets a person join its organization. Not routed by the gateway |
 | `GET /health/startup`, `/health/ready`, `/health/live` | Kubernetes | Probes; the server listens first and the migrations run after, and startup and readiness answer `503` (`starting`) until they are done. Readiness also answers `503` while the database does not answer and as soon as the process gets SIGTERM, liveness only checks the process |
 
 Token contract v2: the token names exactly one organization (the tenant). The tenant role is that organization's group, `/tenant-admin` or `/trader`, in `organization.<alias>.groups`. A token with both groups, another group or none has no tenant role, and a realm role `trader` or `tenant-admin` counts for nothing. `platform-admin` stays a realm role. A platform admin sees no tenant's data and gets `403` on every markets endpoint, as does a token without a tenant or without a tenant role. A market of another tenant answers `404`, exactly like one that does not exist. A trader who asks for `status=draft` or `status=opening` gets `403`.
@@ -27,6 +32,24 @@ Status codes worth knowing:
 - `409` with `insufficient_credits` and `502` with `funding_rejected` answer an opening that was refused; the market is back in `draft` in both cases.
 - `400` also for an unknown field in a body and for a `cursor` this service did not issue.
 
+### Sharing a market
+
+A market is created with a sharing policy that never changes afterwards: `sharing.whoMayShare` (`none`, `admins` or `members`) and `sharing.linkTypes`, the types of link it may have. Without a choice, members may share it with members. Links are made for a market that is `open`, `closed` or `resolved`.
+
+| Type | Who sees the market | Whom it lets join the organization |
+|---|---|---|
+| `members` | Its members, signed in with that organization | Nobody |
+| `profiles` | The people whose verified e-mail address is on the link's list (1 to 50 addresses) | The same people |
+| `everyone` | Anyone who has the link | Anyone who has the link |
+
+The token is 32 random bytes. The answer that makes the link shows it once, with `urlPath`, the path of the web app's page that opens it (`/share#<token>`; a browser does not send the part after `#`). The database keeps the token's SHA-256 only, so a lost link is replaced by a new one. A token never travels in a path or a query, and neither it nor a link's e-mail addresses go into a log or an event. A link may have an `expiresAt`, and it stops working at once when it is revoked.
+
+A link that ended, by its expiry or by being revoked, stays in the list for 30 days, so that people see what became of it. Then the outbox relay deletes it, and the e-mail addresses with it. A link without an expiry stays until somebody revokes it.
+
+The lookup shows the question, the status, the close time and the organization's name, never more than a trader of the organization sees, with `next`: `sign_in`, `join`, `trade` or nothing. Someone who has signed in gets nothing there when they are a member and the market is not open, and always while the organization is suspended. A token of a link that never was, has expired or was revoked gets the same `404`. A link that is not meant for the caller answers `403` with the code `share_link_not_permitted` and says what would help, and nothing about the market. A bearer token that is sent along has to be valid.
+
+Joining is the tenants service's business. It asks the internal endpoint with a token of its client `tenants-markets`, together with the person's e-mail claims, and gets `join`, `members_only` or `denied`. A token of any other client, or of a person, does not open that endpoint.
+
 ## Events
 
 Contract: [`contracts/asyncapi.yaml`](contracts/asyncapi.yaml) (AsyncAPI 3.0), with notes for consumers in [`contracts/README.md`](contracts/README.md).
@@ -36,8 +59,10 @@ Contract: [`contracts/asyncapi.yaml`](contracts/asyncapi.yaml) (AsyncAPI 3.0), w
 | `MarketOpened` | The creator's funding was taken and the market is `open` |
 | `MarketClosed` | A tenant admin closed the market |
 | `MarketResolved` | A tenant admin resolved the market as YES or NO |
+| `ShareLinkCreated` | A member made a share link; the event has its id, type and expiry |
+| `ShareLinkRevoked` | A share link was revoked |
 
-Events are CloudEvents 1.0 (type `si.chance.markets.<Name>.v1`, subject `chance.markets.<Name>.<tenantId>`) and carry the market's `version`. A change and its event are stored in one transaction (an outbox), so neither exists without the other. A relay publishes the stored events in the order they were written, at least once, to the JetStream stream `MARKETS` (subjects `chance.markets.>`, file storage, messages kept for `STREAM_MAX_AGE_DAYS`). The event id is the `Nats-Msg-Id`, so the broker drops a repeat within two minutes. The stream is created or brought to the configured max age at every connect, and a broker that is down only delays the events. Without `NATS_URL` (`APP_ENV=local`) the events are logged and not published.
+Events are CloudEvents 1.0 (type `si.chance.markets.<Name>.v1`, subject `chance.markets.<Name>.<tenantId>`). The three about the market itself carry its `version`; a share link changes no market, so its events have none. A change and its event are stored in one transaction (an outbox), so neither exists without the other. A relay publishes the stored events in the order they were written, at least once, to the JetStream stream `MARKETS` (subjects `chance.markets.>`, file storage, messages kept for `STREAM_MAX_AGE_DAYS`). The event id is the `Nats-Msg-Id`, so the broker drops a repeat within two minutes. The stream is created or brought to the configured max age at every connect, and a broker that is down only delays the events. Without `NATS_URL` (`APP_ENV=local`) the events are logged and not published.
 
 The service also consumes `TenantCreated`, `TenantSuspended` and `TenantReactivated` of the tenants service: the first gives a tenant its schema, the other two freeze and release it (see below).
 
@@ -45,16 +70,17 @@ The service also consumes `TenantCreated`, `TenantSuspended` and `TenantReactiva
 
 A durable pull consumer `markets` reads the stream `TENANTS` (subject filters `chance.tenants.TenantCreated.*`, `chance.tenants.TenantSuspended.*` and `chance.tenants.TenantReactivated.*`, explicit acknowledgements, every message from the first one on). It is declared again at each connect. The service starts and serves without it: a broker that is down or a stream that does not exist yet is logged and tried again every five seconds, and when `TENANTS` is deleted and created again while the service runs, the consumer is declared on the new stream.
 
-Messages are handled one at a time. The inbox entry (the event id), the tenant's schema with every tenant migration and the registration of the tenant are written in one transaction, and the message is acknowledged after the commit. A redelivered event finds its id in the inbox and changes nothing. A message that is not JSON, not a CloudEvent 1.0, of another type or without a valid id or `tenantid`, or whose `data.tenantId` names another tenant, is logged and acknowledged, so it cannot block the ones behind it. When the transaction fails, nothing is written and the broker delivers the event again after a pause. The tenant comes from the `tenantid` attribute, in lower case, and no other field of the event is read.
+Messages are handled one at a time. The inbox entry (the event id), the tenant's schema with every tenant migration and the registration of the tenant are written in one transaction, and the message is acknowledged after the commit. A redelivered event finds its id in the inbox and changes nothing, except that a `TenantCreated` still names a tenant that has no name. A message that is not JSON, not a CloudEvent 1.0, of another type or without a valid id or `tenantid`, or whose `data.tenantId` names another tenant, is logged and acknowledged, so it cannot block the ones behind it. When the transaction fails, nothing is written and the broker delivers the event again after a pause. The tenant comes from the `tenantid` attribute, in lower case. `data.name` is kept as the organization's display name, which a share link shows; an event without a usable name registers the tenant all the same, and its links then show no name.
 
-TenantSuspended and TenantReactivated set the tenant's `status` (`active` or `suspended`) in the registry, together with the event's `statusVersion` (`status_version`). An event applies only when its version is above the stored one, so a late or repeated event changes nothing; it is still noted in the inbox, under the consumer name `tenant-status`. A suspension that arrives before `TenantCreated` has been handled registers the tenant first, schema included, and applies the status; `TenantCreated` finds the tenant registered later and leaves its status alone. A status event without a whole `data.statusVersion` above 0 is malformed and skipped.
+TenantSuspended and TenantReactivated set the tenant's `status` (`active` or `suspended`) in the registry, together with the event's `statusVersion` (`status_version`). An event applies only when its version is above the stored one, so a late or repeated event changes nothing; it is still noted in the inbox, under the consumer name `tenant-status`. A suspension that arrives before `TenantCreated` has been handled registers the tenant first, schema included, and applies the status; `TenantCreated` finds the tenant registered later, adds its name and leaves its status alone. A status event without a whole `data.statusVersion` above 0 is malformed and skipped.
 
 Inbox entries are deleted by the outbox relay once they are older than `STREAM_MAX_AGE_DAYS` plus a day, by which time the broker no longer holds the event.
 
 The migrator and the consumer take the same advisory lock, so a start that migrates every registered schema and a tenant that arrives meanwhile never interleave. A tenant whose schema exists already only gets the files it lacks. The first time a process serves a tenant it checks that tenant's schema against the files under the same lock and applies what is missing, so a schema that an older instance provisioned during a rollout is brought up to date by the new one; later requests skip the check. Files are applied in the order of their numbers, so `1000_x.sql` follows `999_x.sql`.
+
 ## Suspended organizations
 
-The platform admin can suspend an organization. The tenants service publishes `TenantSuspended` and `TenantReactivated`, and the service keeps each tenant's status in the tenant registry (see "Consuming tenant events"). While a tenant is suspended, creating, opening, closing and resolving one of its markets answer `403` with the code `tenant_suspended` (`urn:chance:problem:tenant-suspended`), and nothing is written. Listing and reading markets work as before, so members can still see them. The status is read at each request, so a suspension holds from the next request on, and a reactivation lifts it the same way.
+The platform admin can suspend an organization. The tenants service publishes `TenantSuspended` and `TenantReactivated`, and the service keeps each tenant's status in the tenant registry (see "Consuming tenant events"). While a tenant is suspended, creating, opening, closing, resolving and sharing one of its markets answer `403` with the code `tenant_suspended` (`urn:chance:problem:tenant-suspended`), and nothing is written. Listing and reading markets work as before, so members can still see them. Share links can still be listed and revoked, and those that exist go on showing their market, but offer neither joining nor trading: the tenants service and trading refuse both for a suspended organization. The status is read at each request, so a suspension holds from the next request on, and a reactivation lifts it the same way.
 
 An opening that was already under way when the tenant was suspended is not undone: the funding call has been or may have been made, so the market is settled (open, or back in draft) by the request in flight or by the retry worker.
 
@@ -86,6 +112,9 @@ Settings are read once at startup, except the four marked **runtime**, which can
 | `AUTH_AUDIENCE` | required (local default) | Expected `aud` of the tokens. |
 | `AUTH_ROLES_CLAIM` | `realm_access.roles` | Claim path of the realm roles. |
 | `AUTH_TENANT_CLAIM` | `organization` | Claim of the tenant (the organization alias is the tenant id); the tenant role is read from `<claim>.<alias>.groups`. |
+| `INTERNAL_AUTH_AUDIENCE` | `AUTH_AUDIENCE` | Expected `aud` of the service tokens on `/v1/internal`. |
+| `INTERNAL_AUTH_CLIENT_CLAIM` | `azp` | Claim that names the client of a service token. |
+| `INTERNAL_AUTH_TENANTS_CLIENT_ID` | `tenants-markets` | The one client that may ask for the admission of a share link. |
 | `MARKET_FUNDING_MIN` | `100` | **runtime.** Smallest funding amount of a market, in credits (1 to 1000000, not above the maximum). |
 | `MARKET_FUNDING_MAX` | `100000` | **runtime.** Largest funding amount (1 to 1000000). |
 | `MARKET_MIN_LEAD_MS` | `300000` | **runtime.** How far ahead of now a new market's close time must lie (0 to one week). |
@@ -123,15 +152,16 @@ The chart writes its `runtime` values into the ConfigMap `markets-runtime` and m
 
 #### Changing a runtime key in the cluster
 
-The usual way is a release, from an up-to-date `main`, because Helm also applies whatever else differs in the chart:
+Argo CD runs the chart, so a key changes in Git: by a pull request in the repository `deployments`, which sets it under `settings` of the service in `apps/values.yaml`:
 
-```bash
-helm upgrade markets ./helm -n prod --reuse-values --set-string runtime.MARKET_FUNDING_MAX=50000
+```yaml
+services:
+  markets: { settings: { "runtime.MARKET_FUNDING_MAX": "50000" } }
 ```
 
-The same command with `--dry-run=server` shows first what would change. The Pods are not restarted: the kubelet updates the mounted file within about a minute, and the service applies it at its next read. The log line "Applied the runtime configuration" confirms it, unless the new `LOG_LEVEL` hides `info`.
+The quotes around the number stay, because the chart takes text only. After the merge Argo CD updates the ConfigMap. The image is the same and the Pods are not restarted: the kubelet updates the mounted file within about a minute, and the service applies it at its next read. The log line "Applied the runtime configuration" confirms it, unless the new `LOG_LEVEL` hides `info`. Taking the line out again brings back the value of `helm/values-prod.yaml`.
 
-Editing the ConfigMap by hand (`kubectl -n prod edit configmap markets-runtime`) is for an incident only. Either way the next deploy from the pipeline renders the values in Git again, so a change that should last goes into `helm/values-prod.yaml` through a pull request.
+A change made by hand in the cluster does not last: Argo CD puts back what Git says.
 
 ## Shutdown
 
@@ -171,9 +201,9 @@ npm test
 npm run test:integration
 ```
 
-The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too, and the funding request is checked against `contracts/outgoing/trading-market-funding.openapi.yaml`. The trading client and its token provider are tested without a network: `fetch` is replaced and the waits run on fake timers. `npm test -- --coverage` writes the coverage report and enforces 80 %.
+The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too, and the funding request is checked against `contracts/outgoing/trading-market-funding.openapi.yaml`, and the admission endpoint against the contract tenants wrote for it (`contracts/external`). Two organizations with an admin and a trader each try every endpoint on the other's markets and links; an endpoint that is new in the contract fails that test until it is covered. The trading client and its token provider are tested without a network: `fetch` is replaced and the waits run on fake timers. `npm test -- --coverage` writes the coverage report and enforces 80 %.
 
-`npm run test:integration` needs a running Docker daemon. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings under concurrency and the database constraints. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
+`npm run test:integration` needs a running Docker daemon. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings under concurrency, the share links of two organizations in one table and the database constraints. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
 
 The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does), also with `--set networkPolicy.enabled=true`.
 
@@ -181,14 +211,14 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 
 | Path | What |
 |---|---|
-| `src/domain` | The market and its rules, the tenant ids and schema names; no I/O |
+| `src/domain` | The market and its rules, the sharing policy, the share links, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
 | `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change and the runtime-file watcher |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
 | `migrations/shared`, `migrations/tenant` | The SQL files: the schema `shared` once, and the tables of a tenant schema |
-| `contracts` | The OpenAPI and AsyncAPI contracts, and what markets expects of trading |
+| `contracts` | The OpenAPI and AsyncAPI contracts, what markets expects of trading, and what tenants expects of markets |
 | `helm` | Chart: Deployment, Service, ConfigMap, a watched runtime ConfigMap, smoke test |
 
 The linter keeps dependencies pointing inward.
@@ -199,16 +229,16 @@ A pull request runs the shared pipeline: lint, type check, tests and the chart. 
 
 The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap and a smoke test, and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`).
 
-With `networkPolicy.enabled` it also installs a NetworkPolicy, which is off by default. The HTTP port then admits only the API gateway and the smoke test of this release, and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port and DNS.
+With `networkPolicy.enabled` it also installs a NetworkPolicy, which is off by default. The HTTP port then admits only the API gateway, the smoke test of this release and the services in `networkPolicy.internal.allowedApps` (tenants), and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port and DNS.
 
 ## What it needs
 
-- **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for up to two minutes, while the probes answer `503`; the chart's startup probe allows 150 seconds.
+- **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings, share links) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for up to two minutes, while the probes answer `503`; the chart's startup probe allows 150 seconds.
 - **NATS with JetStream**: the stream `MARKETS` is created by the service itself. A broker that is not reachable at startup is retried at every publish.
 - **The tenants service**: its `TenantCreated`, `TenantSuspended` and `TenantReactivated` events on the stream `TENANTS`. A tenant has no schema here, and every request of it answers `503 tenant_not_ready`, until its event has been handled.
-- **The identity provider**: the signing keys of the tokens, and the client `markets` (a service account) whose client-credentials token goes to trading.
+- **The identity provider**: the signing keys of the tokens, and the client `markets` (a service account) whose client-credentials token goes to trading. The tokens of tenants come from its client `tenants-markets`.
 - **Trading**: `POST /v1/internal/market-funding` on its internal port, as the outgoing contract describes.
-- **The API gateway**, which routes the prefix `/v1/markets` (the health paths are not routed).
+- **The API gateway**, which routes the prefixes `/v1/markets` and `/v1/shared-markets`, the second one also without a token. It routes neither `/v1/internal` nor the health paths.
 
 ## Follow-ups
 
@@ -216,7 +246,8 @@ Still to come:
 
 - Delivery of the chart into the cluster.
 - Chart: before `networkPolicy.enabled` is switched on, check its labels against the Pods in the cluster, which also needs a policy engine; a label that matches nothing blocks the service.
-- Older `TenantCreated` events: the stream `TENANTS` keeps its events for 30 days by default, so a tenant created earlier has no schema here until its event is published again.
+- Older `TenantCreated` events: the stream `TENANTS` keeps its events for 30 days by default, so a tenant created earlier has no schema here until its event is published again. A tenant that was registered before this service kept names, or by an older instance during a rollout, has none, and its share links show none. Publishing its `TenantCreated` again adds it, with the same event id or a new one; nothing does so on its own.
+- The route `/v1/shared-markets` at the API gateway, and the web app's pages that make and open share links.
 - The Keycloak client `markets` with its service account, and its secret in `markets-env`.
 - Trading's funding endpoint, which the outgoing contract describes; until it answers, an opening in a cluster stays `opening` or goes back to `draft`.
 - The bounds of a market's funding amount (`MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX`) are not final.

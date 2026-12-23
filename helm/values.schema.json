@@ -101,11 +101,25 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "gatewayNamespaceLabels", "gatewayPodLabels", "egress"],
+      "required": ["enabled", "gatewayNamespaceLabels", "gatewayPodLabels", "internal", "egress"],
       "properties": {
         "enabled": { "type": "boolean" },
         "gatewayNamespaceLabels": { "$ref": "#/definitions/labels" },
         "gatewayPodLabels": { "$ref": "#/definitions/labels" },
+        "internal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allowedApps"],
+          "properties": {
+            "allowedApps": {
+              "type": "array",
+              "description": "Values of the label app.kubernetes.io/name. Never empty: Kubernetes refuses the operator In without values.",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" }
+            }
+          }
+        },
         "egress": {
           "type": "object",
           "additionalProperties": false,

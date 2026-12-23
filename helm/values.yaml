@@ -64,6 +64,8 @@ env:
   AUTH_JWKS_URL: http://identity:8080/realms/chance/protocol/openid-connect/certs
   AUTH_ROLES_CLAIM: realm_access.roles
   AUTH_TENANT_CLAIM: organization
+  # The one client whose token opens /v1/internal: with it tenants asks whether a share link lets someone join.
+  INTERNAL_AUTH_TENANTS_CLIENT_ID: tenants-markets
 
   # Persistence and events. The pool holds 1 to 50 connections. Published outbox rows are kept as long as the broker
   # keeps events (1 to 365 days) and the inbox a day longer; every Chance service uses the same 30, so that a service
@@ -97,15 +99,20 @@ runtime:
   # A new market closes at least this long from now (5 minutes).
   MARKET_MIN_LEAD_MS: "300000"
 
-# Closes the Pods to everything but the gateway, and lets them reach only their dependencies. Off by default: it needs a
-# policy engine in the cluster and labels that match the real Pods, as a label that matches nothing blocks the service.
-# The destinations run in the release's namespace; a database outside the cluster would need an ipBlock instead.
+# Closes the Pods to everything but the gateway and the services that call the internal API, and lets them reach only
+# their dependencies. Off by default: it needs a policy engine in the cluster and labels that match the real Pods, as a
+# label that matches nothing blocks the service. Callers and destinations run in the release's namespace; a database
+# outside the cluster would need an ipBlock instead.
 networkPolicy:
   enabled: false
   gatewayNamespaceLabels:
     kubernetes.io/metadata.name: gateway
   gatewayPodLabels:
     app.kubernetes.io/name: traefik
+  # Callers of /v1/internal, by their label app.kubernetes.io/name. Without tenants here nobody joins through a share link.
+  internal:
+    allowedApps:
+      - tenants
   egress:
     postgres:
       podLabels:

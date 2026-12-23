@@ -14,7 +14,7 @@ import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
 import { ResolveMarket } from "../../src/usecases/resolve-market.js";
 import { RetryOpening } from "../../src/usecases/retry-opening.js";
 import type { ChangeTenantStatusUseCase, MarketUseCases, ProvisionTenantUseCase, RetryOpeningUseCase } from "../../src/usecases/use-cases.js";
-import { RecordingLogger, SequentialIds, TENANT_A, TENANT_B, TestClock } from "./fakes.js";
+import { RecordingLogger, SequentialIds, TENANT_A, TENANT_B, TestClock, organizationName } from "./fakes.js";
 
 export interface CoreOptions {
   /** The store registers an unknown tenant on its first use (APP_ENV=local); default false: it answers tenant_not_ready. */
@@ -61,6 +61,7 @@ export async function provisionTenants(core: Core, tenantIds: readonly string[] 
     eventType: "si.chance.tenants.TenantCreated.v1",
     tenantId,
     correlationId: `provision-${tenantId.slice(-2)}`,
+    name: organizationName(tenantId),
   }));
   for (const event of events) await core.useCases.provisionTenant.execute(event);
 }

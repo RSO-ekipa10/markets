@@ -308,6 +308,7 @@ describe("a tenant that is not set up yet", () => {
     eventType: "si.chance.tenants.TenantCreated.v1",
     tenantId: UNPROVISIONED,
     correlationId: null,
+    name: "Acme",
   };
 
   it("answers 503 tenant_not_ready with Retry-After on every endpoint, and creates nothing", async () => {

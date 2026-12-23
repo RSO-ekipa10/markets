@@ -41,7 +41,7 @@ const T4 = "00000000-0000-7000-8000-000000000004";
 const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 
 /** The files of migrations/shared and migrations/tenant. */
-const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql"];
+const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql"];
 const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql"];
 /** The tenant files as they are, for folderWith. */
 const REAL_FILES = Object.fromEntries(TENANT_FILES.map((name) => [name, null]));
@@ -209,9 +209,14 @@ describe("the shared schema", () => {
       pool.query("UPDATE shared.tenant_registry SET status = $1, status_version = $2 WHERE tenant_id = $3", [status, version, T4]);
     expect(await violation(status("frozen", 1))).toBe("23514:tenant_registry_status_valid");
     expect(await violation(status("suspended", -1))).toBe("23514:tenant_registry_status_version_nonnegative");
+
+    const named = (name: string): Promise<unknown> => pool.query("UPDATE shared.tenant_registry SET name = $1 WHERE tenant_id = $2", [name, T4]);
+    expect(await violation(named(""))).toBe("23514:tenant_registry_name_length");
+    expect(await violation(named("a".repeat(201)))).toBe("23514:tenant_registry_name_length");
+    expect(await violation(named("🎲".repeat(200)))).toBe("none");
   });
 
-  it("gives a tenant that was registered before the status columns existed the status active at version 0", async () => {
+  it("gives a tenant that was registered before the status and name columns existed the status active at version 0 and no name", async () => {
     const old = await freshDatabase("beforestatus");
     const first = await mkdtemp(join(scratch, "shared-"));
     await copyFile(fileURLToPath(new URL("001_init.sql", MIGRATIONS_DIRS.shared)), join(first, "001_init.sql"));
@@ -220,8 +225,8 @@ describe("the shared schema", () => {
 
     await runMigrations(old, logger);
 
-    const rows = await old.query("SELECT status, status_version FROM shared.tenant_registry WHERE tenant_id = $1", [T4]);
-    expect(rows.rows).toEqual([{ status: "active", status_version: 0 }]);
+    const rows = await old.query("SELECT status, status_version, name FROM shared.tenant_registry WHERE tenant_id = $1", [T4]);
+    expect(rows.rows).toEqual([{ status: "active", status_version: 0, name: null }]);
   });
 
   it("refuses a file that was changed after it was applied, and runs nothing", async () => {
@@ -966,7 +971,7 @@ describe("the use cases over PostgreSQL", () => {
 
   it("provisions a tenant from one TenantCreated notice, also when it is delivered twice at once", async () => {
     const provisioning = new ProvisionTenant({ store, clock: new TestClock(now), logger });
-    const notice = { eventId: marketId(700), eventType: "si.chance.tenants.TenantCreated.v1", tenantId: "00000000-0000-7000-8000-0000000000a1", correlationId: null };
+    const notice = { eventId: marketId(700), eventType: "si.chance.tenants.TenantCreated.v1", tenantId: "00000000-0000-7000-8000-0000000000a1", correlationId: null, name: "Acme" };
 
     const results = await Promise.all([provisioning.execute(notice), provisioning.execute(notice)]);
 
@@ -983,7 +988,7 @@ describe("the use cases over PostgreSQL", () => {
     await pool.query(`CREATE TABLE "${schema}".schema_migrations (version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`);
     await pool.query(`INSERT INTO "${schema}".schema_migrations (version, checksum) VALUES ('001_init.sql', 'other')`);
     const provisioning = new ProvisionTenant({ store, clock: new TestClock(now), logger });
-    const notice = { eventId: marketId(701), eventType: "si.chance.tenants.TenantCreated.v1", tenantId, correlationId: "c" };
+    const notice = { eventId: marketId(701), eventType: "si.chance.tenants.TenantCreated.v1", tenantId, correlationId: "c", name: null };
 
     await expect(provisioning.execute(notice)).rejects.toThrow("was changed after it was applied");
 
@@ -1052,7 +1057,7 @@ describe("tenant status", () => {
     expect(await schemaExists(tenantSchemaName(B4))).toBe(true);
     expect(await statusRow(B4)).toEqual({ status: "suspended", status_version: 1 });
 
-    const created = { eventId: marketId(711), eventType: TENANT_CREATED_TYPE, tenantId: B4, correlationId: null };
+    const created = { eventId: marketId(711), eventType: TENANT_CREATED_TYPE, tenantId: B4, correlationId: null, name: "Acme" };
     expect(await new ProvisionTenant({ store, clock: new TestClock(now), logger }).execute(created)).toBe("provisioned");
     expect(await statusRow(B4)).toEqual({ status: "suspended", status_version: 1 });
     expect(await column("SELECT count(*)::text AS v FROM shared.tenant_registry WHERE tenant_id = $1", [B4])).toEqual(["1"]);
@@ -1069,6 +1074,61 @@ describe("tenant status", () => {
     expect(await changer.execute(notice(marketId(721), tenantId, "active", 3))).toBe("stale");
     expect(await statusRow(tenantId)).toEqual({ status: "suspended", status_version: 4 });
     expect(await column("SELECT count(*)::text AS v FROM shared.inbox WHERE consumer = 'tenant-status' AND event_id = ANY($1)", [[marketId(720), marketId(721)]])).toEqual(["2"]);
+  });
+});
+
+describe("tenant names", () => {
+  const C1 = "00000000-0000-7000-8000-0000000000c1";
+  const C2 = "00000000-0000-7000-8000-0000000000c2";
+  const nameOf = (tenantId: string): Promise<string | null> => store.repositories.tenants.displayNameOf(tenantId);
+  const named = (tenantId: string, name?: string): Promise<void> => store.transaction((repositories) => repositories.tenants.provision(tenantId, now, name));
+
+  it("are stored with the registration, and a provisioning without a name takes none away", async () => {
+    await named(C1.toUpperCase(), "Društvo Žabci 🐸");
+    expect(await nameOf(C1)).toBe("Društvo Žabci 🐸");
+    expect(await nameOf(C1.toUpperCase())).toBe("Društvo Žabci 🐸");
+
+    await named(C1);
+    expect(await nameOf(C1)).toBe("Društvo Žabci 🐸");
+  });
+
+  it("are added by TenantCreated to a tenant that its suspension registered", async () => {
+    const suspension = { eventId: marketId(730), eventType: "si.chance.tenants.TenantSuspended.v1", tenantId: C2, correlationId: null, status: "suspended" as const, statusVersion: 1 };
+    await new ChangeTenantStatus({ store, clock: new TestClock(now), logger }).execute(suspension);
+    expect(await nameOf(C2)).toBeNull();
+
+    await new ProvisionTenant({ store, clock: new TestClock(now), logger }).execute({ eventId: marketId(731), eventType: TENANT_CREATED_TYPE, tenantId: C2, correlationId: null, name: "Acme" });
+    expect(await nameOf(C2)).toBe("Acme");
+  });
+
+  it("are added by a repeat of a TenantCreated that was handled before names were kept, once and with nothing else", async () => {
+    const database = await freshDatabase("before_names");
+    const shared = await mkdtemp(join(scratch, "shared-"));
+    for (const name of SHARED_FILES.filter((file) => file !== "004_tenant_names.sql")) await copyFile(fileURLToPath(new URL(name, MIGRATIONS_DIRS.shared)), join(shared, name));
+    await runMigrations(database, logger, { ...MIGRATIONS_DIRS, shared: pathToFileURL(`${shared}/`) });
+    const upgraded = new PostgresStore(database, logger);
+    const provisioning = new ProvisionTenant({ store: upgraded, clock: new TestClock(now), logger });
+    const created = { eventId: marketId(732), eventType: TENANT_CREATED_TYPE, tenantId: C1, correlationId: null, name: "Acme" };
+    // Without a name nothing touches the column, which is not there yet: this is what the version before did.
+    expect(await provisioning.execute({ ...created, name: null })).toBe("provisioned");
+    await runMigrations(database, logger);
+    expect(await upgraded.repositories.tenants.displayNameOf(C1)).toBeNull();
+    const rest = async () => (await database.query("SELECT (SELECT json_agg(i) FROM shared.inbox i) AS inbox, (SELECT count(*) FROM shared.outbox) AS outbox, created_at, status FROM shared.tenant_registry")).rows;
+    const before = await rest();
+
+    const results = await Promise.all([provisioning.execute(created), provisioning.execute(created)]);
+
+    expect(results.sort()).toEqual(["duplicate", "named"]);
+    expect(await upgraded.repositories.tenants.displayNameOf(C1)).toBe("Acme");
+    expect(await provisioning.execute({ ...created, name: "Acme before" })).toBe("duplicate");
+    expect(await upgraded.repositories.tenants.displayNameOf(C1)).toBe("Acme");
+    expect(await rest()).toEqual(before);
+  });
+
+  it("are null for a tenant nobody registered and for text that is no tenant id", async () => {
+    expect(await store.repositories.tenants.nameIfUnnamed("00000000-0000-7000-8000-0000000000fe", "Acme")).toBe(false);
+    expect(await nameOf("00000000-0000-7000-8000-0000000000fe")).toBeNull();
+    expect(await nameOf("acme")).toBeNull();
   });
 });
 

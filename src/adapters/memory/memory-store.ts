@@ -26,6 +26,8 @@ export interface MemorySnapshot {
   tenants: string[];
   /** The status of the tenants an event has changed; a tenant that is absent is active at version 0. */
   tenantStatuses: Record<string, { status: TenantStatus; statusVersion: number }>;
+  /** Display names; a tenant that is absent has none. */
+  tenantNames: Record<string, string>;
   markets: Market[];
   shareLinks: ShareLink[];
   outbox: OutboxRow[];
@@ -42,7 +44,7 @@ interface Lane {
 }
 
 const blankData = (): MemorySnapshot => ({
-  tenants: [], tenantStatuses: {}, markets: [], shareLinks: [], outbox: [], inbox: [], pendingOpenings: [],
+  tenants: [], tenantStatuses: {}, tenantNames: {}, markets: [], shareLinks: [], outbox: [], inbox: [], pendingOpenings: [],
 });
 
 const millis = (moment: Date): number => moment.getTime();
@@ -109,9 +111,10 @@ function inboxOn(lane: Lane): InboxRepository {
 
 function registryOn(lane: Lane): TenantRegistry {
   return {
-    provision: (tenantId) =>
+    provision: (tenantId, _now, name = null) =>
       lane.exec((data) => {
         if (!data.tenants.includes(tenantId)) data.tenants.push(tenantId);
+        if (name !== null) data.tenantNames[tenantId] = name;
       }),
     isRegistered: (id) => lane.exec((data) => data.tenants.includes(id)),
     applyStatus: (tenantId, status, statusVersion) =>
@@ -122,6 +125,13 @@ function registryOn(lane: Lane): TenantRegistry {
         return true;
       }),
     isSuspended: (id) => lane.exec((data) => data.tenantStatuses[id.toLowerCase()]?.status === "suspended"),
+    displayNameOf: (id) => lane.exec((data) => data.tenantNames[id.toLowerCase()] ?? null),
+    nameIfUnnamed: (tenantId, name) =>
+      lane.exec((data) => {
+        if (!data.tenants.includes(tenantId) || data.tenantNames[tenantId] !== undefined) return false;
+        data.tenantNames[tenantId] = name;
+        return true;
+      }),
   };
 }
 

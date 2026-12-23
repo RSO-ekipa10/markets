@@ -49,7 +49,10 @@ interface TenantNoticeBase {
 }
 
 /** What markets keeps of a TenantCreated event; all other fields are ignored. */
-export type TenantCreatedNotice = TenantNoticeBase;
+export interface TenantCreatedNotice extends TenantNoticeBase {
+  /** `data.name`: what people call the organization. A share link shows it to someone who is not a member yet. */
+  name: string | null;
+}
 
 /** What markets keeps of a TenantSuspended or TenantReactivated event. */
 export interface TenantStatusNotice extends TenantNoticeBase {
@@ -101,12 +104,26 @@ function readEnvelope(body: unknown, expectedType: string): Envelope | Extract<C
 
 const isIgnored = (read: Envelope | Extract<ConsumedEvent, { kind: "ignored" }>): read is Extract<ConsumedEvent, { kind: "ignored" }> => "kind" in read;
 
+/** The registry's column takes as many characters. The tenants service allows fewer. */
+export const TENANT_NAME_MAX_LENGTH = 200;
+
+/** A control character or an unpaired surrogate, which PostgreSQL would refuse; the event would then come back for ever. */
+const NOT_PLAIN_TEXT = /[\p{Cc}\p{Cs}]/u;
+
+/** The name of the organization, or null for one that cannot be shown: a tenant without a name is still a tenant. */
+function nameOf(data: unknown): string | null {
+  const raw = isObject(data) ? data["name"] : undefined;
+  const name = typeof raw === "string" ? raw.trim() : "";
+  const length = Array.from(name).length;
+  return length >= 1 && length <= TENANT_NAME_MAX_LENGTH && !NOT_PLAIN_TEXT.test(name) ? name : null;
+}
+
 /** Reads a TenantCreated message. */
 export function readTenantCreated(body: unknown): ConsumedEvent {
   const read = readEnvelope(body, TENANT_CREATED_TYPE);
   if (isIgnored(read)) return read;
-  const { eventId, tenantId, correlationId } = read;
-  return { kind: "tenant_created", notice: { eventId, eventType: TENANT_CREATED_TYPE, tenantId, correlationId } };
+  const { eventId, tenantId, correlationId, data } = read;
+  return { kind: "tenant_created", notice: { eventId, eventType: TENANT_CREATED_TYPE, tenantId, correlationId, name: nameOf(data) } };
 }
 
 /** The status version of a status event: a whole number from 1 up to what the registry's column holds. */

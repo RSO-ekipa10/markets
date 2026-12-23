@@ -255,8 +255,8 @@ describe("TenantCreatedConsumer", () => {
     await waitUntil(async () => (await pendingAtBroker()) === 0);
 
     expect(provisioning.notices).toEqual([
-      { eventId: E1, eventType: TENANT_CREATED_TYPE, tenantId: TENANT_A, correlationId: "corr-1" },
-      { eventId: E2, eventType: TENANT_CREATED_TYPE, tenantId: TENANT_B, correlationId: "corr-1" },
+      { eventId: E1, eventType: TENANT_CREATED_TYPE, tenantId: TENANT_A, correlationId: "corr-1", name: "Acme" },
+      { eventId: E2, eventType: TENANT_CREATED_TYPE, tenantId: TENANT_B, correlationId: "corr-1", name: "Acme" },
     ]);
     const { config } = await manager.consumers.info(TENANTS_STREAM, CONSUMER_NAME);
     expect(config).toMatchObject({

@@ -41,14 +41,15 @@ pull consumer `markets` (filters `chance.tenants.TenantCreated.*`, `chance.tenan
 `chance.tenants.TenantReactivated.*`, explicit ack, deliver all):
 
 - One transaction stores the event id in the inbox (one consumer name per kind of event), creates the tenant's
-  schema if it is missing, applies every tenant migration and registers the tenant. The message is acknowledged
-  only after the commit.
+  schema if it is missing, applies every tenant migration and registers the tenant with `data.name`, which a share link
+  shows. The message is acknowledged only after the commit.
 - TenantSuspended and TenantReactivated set the tenant's status, each with a `data.statusVersion` (DM-04). One
   transaction stores the event id, registers the tenant first if its TenantCreated has not been handled yet (a
-  suspension that arrives first is kept, and the later TenantCreated leaves the status alone), and applies the
+  suspension that arrives first is kept, and the later TenantCreated only adds the name), and applies the
   status only when the version is above the one stored. An older or repeated event changes nothing. An event without
   a whole `statusVersion` of at least 1 is malformed.
-- A repeat of the same event id commits nothing new and is acknowledged.
+- A repeat of the same event id commits nothing new and is acknowledged. A repeated TenantCreated still names a tenant
+  that has no name yet.
 - A transient failure (the store does not answer) is negatively acknowledged with a delay, so the event comes back.
 - A malformed event or an unknown type is logged as a warning and acknowledged: a poison message never blocks the
   consumer.

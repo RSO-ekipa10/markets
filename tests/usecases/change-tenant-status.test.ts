@@ -104,15 +104,15 @@ describe("ChangeTenantStatus", () => {
       expect(await core.store.repositories.tenants.isSuspended(TENANT_A)).toBe(true);
     });
 
-    it("leaves the status alone when TenantCreated is handled afterwards", async () => {
+    it("gets the name and leaves the status alone when TenantCreated is handled afterwards", async () => {
       const core = await createCore({ provision: false });
       await core.useCases.changeTenantStatus.execute(notice("event-1", "suspended", 1));
 
       await expect(
-        core.useCases.provisionTenant.execute({ eventId: "created-1", eventType: "si.chance.tenants.TenantCreated.v1", tenantId: TENANT_A, correlationId: null }),
+        core.useCases.provisionTenant.execute({ eventId: "created-1", eventType: "si.chance.tenants.TenantCreated.v1", tenantId: TENANT_A, correlationId: null, name: "Acme" }),
       ).resolves.toBe("provisioned");
 
-      expect(core.store.snapshot().tenants).toEqual([TENANT_A]);
+      expect(core.store.snapshot()).toMatchObject({ tenants: [TENANT_A], tenantNames: { [TENANT_A]: "Acme" } });
       expect(statusOf(core.store)).toEqual({ status: "suspended", statusVersion: 1 });
     });
 

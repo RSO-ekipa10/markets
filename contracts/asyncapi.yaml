@@ -23,9 +23,9 @@ info:
 
     Consumed events
     - TenantCreated, TenantSuspended and TenantReactivated, from the tenants service (stream `TENANTS`), are read
-      through the durable pull consumer `markets`. TenantCreated creates the tenant's schema in this service. The
-      other two set the tenant's status; a suspended tenant cannot create, open, close or resolve markets (403
-      `tenant_suspended`) while reads keep working.
+      through the durable pull consumer `markets`. TenantCreated creates the tenant's schema in this service and tells
+      the organization's name. The other two set the tenant's status; a suspended tenant cannot create, open, close or
+      resolve markets (403 `tenant_suspended`) while reads keep working.
 defaultContentType: application/json
 servers:
   nats:
@@ -115,10 +115,10 @@ operations:
       $ref: "#/channels/tenantCreated"
     summary: Set up the tenant's schema and register the tenant
     description: |
-      A single transaction records the event id in the inbox, so a repeated event changes nothing. It then creates the
-      schema if it is missing, applies all tenant migrations and registers the tenant. The message is acknowledged
-      after the commit. A transient failure is negatively acknowledged with a delay. A malformed event or an unknown
-      type is logged and acknowledged, so that it cannot block the consumer.
+      A single transaction records the event id in the inbox, creates the schema if it is missing, applies all tenant
+      migrations and registers the tenant with its name. A repeated event changes nothing, except that it names a tenant
+      that has no name yet. The message is acknowledged after the commit. A transient failure is negatively acknowledged
+      with a delay. A malformed event or an unknown type is logged and acknowledged, so that it cannot block the consumer.
   receiveTenantSuspended:
     action: receive
     channel:
@@ -406,6 +406,11 @@ components:
               type: string
               format: uuid
               description: If present it has to equal `tenantid`. Otherwise the event is malformed and skipped.
+            name:
+              type: string
+              description: |
+                Display name of the organization, shown to people who open a share link. A name that is missing, empty or
+                longer than 200 characters is not kept; the tenant is set up all the same.
     TenantSuspendedEvent:
       type: object
       description: |

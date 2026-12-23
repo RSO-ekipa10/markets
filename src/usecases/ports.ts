@@ -181,9 +181,10 @@ export type InboxRepository = {
 export type TenantRegistry = {
   /**
    * Makes the tenant's schema if absent, applies the tenant migrations it misses and registers the tenant. Repeating
-   * it changes nothing. Use inside a transaction so a rollback leaves neither schema nor registration.
+   * it changes nothing but the name. Use inside a transaction so a rollback leaves neither schema nor registration.
+   * `name` is the organization's display name; without one the stored name stays.
    */
-  provision(tenantId: string, now: Date): Done;
+  provision(tenantId: string, now: Date, name?: string | null): Done;
   isRegistered(id: string): Promise<boolean>;
   /**
    * Moves the tenant to `status` only when `statusVersion` is above the version it holds (DM-04); a late or repeated
@@ -193,6 +194,10 @@ export type TenantRegistry = {
   applyStatus(tenantId: string, status: TenantStatus, statusVersion: number): Promise<boolean>;
   /** True while the tenant is suspended. A tenant that is not registered is not suspended. */
   isSuspended(id: string): Promise<boolean>;
+  /** Null when no event has told it. */
+  displayNameOf(id: string): Promise<string | null>;
+  /** Names a registered tenant that has no name, and says whether it did. A name that is there stays. */
+  nameIfUnnamed(tenantId: string, name: string): Promise<boolean>;
 };
 
 /** What is done with links without knowing their tenant: opening one, for which people bring its token only, and cleaning up. */

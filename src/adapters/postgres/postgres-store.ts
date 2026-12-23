@@ -112,9 +112,11 @@ function inboxOver(db: Db): InboxRepository {
 /** `provision` creates a schema and takes a transaction-bound lock, so it only works on a connection inside a transaction. */
 function registryOver(db: Db, withinTransaction: boolean, logger: Logger): TenantRegistry {
   const registry: TenantRegistry = {
-    async provision(tenantId, now) {
+    async provision(tenantId, now, name = null) {
       if (!withinTransaction) throw new Error("A tenant is provisioned inside a transaction only");
       await provisionTenantSchema(db, tenantId, now, logger);
+      // Apart from the registration, which may be older: a suspension registers a tenant before its name is known.
+      if (name !== null) await db.query("UPDATE shared.tenant_registry SET name = $2 WHERE tenant_id = $1", [tenantId.toLowerCase(), name]);
     },
     async isRegistered(id) {
       if (!isTenantId(id)) return false;
@@ -135,6 +137,14 @@ function registryOver(db: Db, withinTransaction: boolean, logger: Logger): Tenan
       if (!isTenantId(id)) return false;
       const found = await db.query<{ status: string }>("SELECT status FROM shared.tenant_registry WHERE tenant_id = $1", [id.toLowerCase()]);
       return found.rows[0]?.status === "suspended";
+    },
+    async displayNameOf(id) {
+      if (!isTenantId(id)) return null;
+      const found = await db.query<{ name: string | null }>("SELECT name FROM shared.tenant_registry WHERE tenant_id = $1", [id.toLowerCase()]);
+      return found.rows[0]?.name ?? null;
+    },
+    async nameIfUnnamed(tenantId, name) {
+      return affected(await db.query("UPDATE shared.tenant_registry SET name = $2 WHERE tenant_id = $1 AND name IS NULL", [tenantId.toLowerCase(), name])) === 1;
     },
   };
   return registry;

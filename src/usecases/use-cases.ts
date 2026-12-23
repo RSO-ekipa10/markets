@@ -104,12 +104,12 @@ export type RetryOpeningUseCase = UseCase<PendingOpening, FinishOpeningOutcome>;
 // ---------------------------------------------------------------------------------------------------------------
 // Tenants
 
-/** "duplicate" means the event id was in the inbox already and nothing changed. */
-export type ProvisionTenantResult = "provisioned" | "duplicate";
+/** "duplicate" means the event id was in the inbox already and nothing changed; "named" that only the missing name was added. */
+export type ProvisionTenantResult = "provisioned" | "named" | "duplicate";
 
 /**
- * Handles TenantCreated: in one transaction record the event in the inbox (a duplicate commits and changes nothing),
- * create and migrate the tenant's schema, and register the tenant.
+ * Handles TenantCreated: in one transaction record the event in the inbox (a duplicate adds the name where there is
+ * none and changes nothing else), create and migrate the tenant's schema, and register the tenant with its name.
  */
 export type ProvisionTenantUseCase = UseCase<TenantCreatedNotice, ProvisionTenantResult>;
 

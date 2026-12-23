@@ -13,7 +13,7 @@ import { OpenMarket } from "../../src/usecases/open-market.js";
 import { CloseMarket } from "../../src/usecases/close-market.js";
 import { ResolveMarket } from "../../src/usecases/resolve-market.js";
 import type { Actor, FundingClient, MarketRulesSource, Store, TenantRepositories, TenantStore } from "../../src/usecases/ports.js";
-import { RecordingLogger, SequentialIds, TENANT_A, TENANT_B, TestClock, actor, closeTimeIn } from "../support/fakes.js";
+import { RecordingLogger, SequentialIds, TENANT_A, TENANT_B, TestClock, actor, closeTimeIn, organizationName } from "../support/fakes.js";
 
 // The use cases over the in-memory adapters, for the tests of this folder. The web tests have a harness of their own.
 
@@ -46,7 +46,7 @@ export async function createCore({ fundingMode = "funded", provision = true, fun
   const clock = new TestClock();
   const store = new MemoryStore();
   if (provision) {
-    for (const tenantId of [TENANT_A, TENANT_B]) await store.repositories.tenants.provision(tenantId, clock.now());
+    for (const tenantId of [TENANT_A, TENANT_B]) await store.repositories.tenants.provision(tenantId, clock.now(), organizationName(tenantId));
   }
 
   const logger = new RecordingLogger();

@@ -86,6 +86,30 @@ describe("MemoryStore tenant registry", () => {
     expect(await tenants.isSuspended(TENANT_A.toUpperCase())).toBe(true);
   });
 
+  it("keeps the last display name it was told, and has none for a tenant without one", async () => {
+    const { tenants } = new MemoryStore().repositories;
+    await tenants.provision(TENANT_A, START);
+    expect(await tenants.displayNameOf(TENANT_A)).toBeNull();
+
+    await tenants.provision(TENANT_A, START, "Acme");
+    await tenants.provision(TENANT_A, START, null);
+    expect(await tenants.displayNameOf(TENANT_A.toUpperCase())).toBe("Acme");
+    await tenants.provision(TENANT_A, START, "Acme 2");
+    expect(await tenants.displayNameOf(TENANT_A)).toBe("Acme 2");
+    expect(await tenants.displayNameOf(TENANT_B)).toBeNull();
+  });
+
+  it("names a registered tenant only while it has no name", async () => {
+    const { tenants } = new MemoryStore().repositories;
+    expect(await tenants.nameIfUnnamed(TENANT_A, "Acme")).toBe(false);
+    await tenants.provision(TENANT_A, START);
+
+    expect(await tenants.nameIfUnnamed(TENANT_A, "Acme")).toBe(true);
+    expect(await tenants.nameIfUnnamed(TENANT_A, "Acme 2")).toBe(false);
+    expect(await tenants.displayNameOf(TENANT_A)).toBe("Acme");
+    expect(await tenants.displayNameOf(TENANT_B)).toBeNull();
+  });
+
   it("refuses a status for a tenant that is not registered, and does not call it suspended", async () => {
     const { tenants } = new MemoryStore().repositories;
 

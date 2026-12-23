@@ -10,7 +10,14 @@ import { OPENING_LEASE_MS } from "./usecases/support.js";
 
 export const LOG_LEVELS = ["fatal", "error", "warn", "info", "debug", "trace", "silent"] as const;
 /** What the runtime file may set. */
-export const RUNTIME_KEYS = ["LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS"] as const;
+export const RUNTIME_KEYS = [
+  "LOG_LEVEL",
+  "MARKET_FUNDING_MIN",
+  "MARKET_FUNDING_MAX",
+  "MARKET_MIN_LEAD_MS",
+  "AUTO_CLOSE_ENABLED",
+  "AUTO_CLOSE_INTERVAL_MS",
+] as const;
 type RuntimeKey = (typeof RUNTIME_KEYS)[number];
 
 export const FAKE_FUNDING_MODES = ["funded", "insufficient", "unknown"] as const;
@@ -22,6 +29,9 @@ export const MAX_SHUTDOWN_DELAY_MS = 15_000;
 export const FUNDING_AMOUNT_LIMIT = 1_000_000;
 /** The upper bound of MARKET_MIN_LEAD_MS: one week. */
 export const MAX_MIN_LEAD_MS = 7 * 24 * 3_600_000;
+/** The bounds of AUTO_CLOSE_INTERVAL_MS: a second, since every run visits every tenant, to an hour. */
+export const AUTO_CLOSE_INTERVAL_MIN_MS = 1000;
+export const AUTO_CLOSE_INTERVAL_MAX_MS = 3_600_000;
 /** The funding client's backoff never waits longer than this between two attempts. */
 export const FUNDING_RETRY_MAX_DELAY_MS = 2000;
 /** Room that the lease of a pending opening keeps beyond the longest funding call: claiming, settling, clock drift. */
@@ -76,10 +86,19 @@ export interface FundingPolicyConfig {
   circuitHalfOpenMs: number;
 }
 
+/** The closing of markets at their close time. */
+export interface AutoCloseSettings {
+  /** AUTO_CLOSE_ENABLED, the kill switch. */
+  enabled: boolean;
+  /** AUTO_CLOSE_INTERVAL_MS, the pause between two runs. */
+  intervalMs: number;
+}
+
 /** What an operator may change on a running service. */
 export interface RuntimeSettings {
   logLevel: string;
   marketRules: MarketRules;
+  autoClose: AutoCloseSettings;
 }
 
 export interface Config {
@@ -89,6 +108,7 @@ export interface Config {
   port: number;
   logLevel: string;
   marketRules: MarketRules;
+  autoClose: AutoCloseSettings;
   /** The mounted file with the runtime keys. Null when there is none to watch. */
   runtimeConfigFile: string | null;
   runtimeConfigPollMs: number;
@@ -129,6 +149,7 @@ export const LOCAL_AUTH = {
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   logLevel: "info",
   marketRules: { fundingMin: 100, fundingMax: 100_000, minLeadMs: 5 * 60_000 },
+  autoClose: { enabled: true, intervalMs: 15_000 },
 };
 
 /** Every attempt runs into its timeout and every wait is the longest one: the most a funding call can take. */
@@ -144,7 +165,7 @@ export function keycloakTokenUrl({ url, realm }: Pick<KeycloakConfig, "url" | "r
 
 /** The runtime part of a configuration, copied so that changing one does not change the other. */
 export function runtimeSettingsOf(config: Config): RuntimeSettings {
-  return { logLevel: config.logLevel, marketRules: { ...config.marketRules } };
+  return { logLevel: config.logLevel, marketRules: { ...config.marketRules }, autoClose: { ...config.autoClose } };
 }
 
 interface IntegerRange {
@@ -188,6 +209,18 @@ class Env {
     return whenBad;
   }
 
+  /**
+   * A switch that fails closed: a value that is neither "true" nor "false", an empty one included, is a problem and
+   * means false, whatever `fallback` says, so that a typo never leaves the feature running.
+   */
+  killSwitch(name: string, fallback: boolean): boolean {
+    const raw = this.vars[name]?.trim();
+    if (raw === undefined) return fallback;
+    if (raw === "true" || raw === "false") return raw === "true";
+    this.problems.push(`${name} must be true or false; anything else switches it off`);
+    return false;
+  }
+
   /** `raw` when it is a URL of one of the protocols, else null. Only a connection string may carry a login. */
   address(name: string, protocols: readonly string[], raw: string | undefined, allowLogin = false): string | null {
     if (raw === undefined) return null;
@@ -214,7 +247,14 @@ class Env {
       this.problems.push("MARKET_FUNDING_MIN must not be greater than MARKET_FUNDING_MAX");
       ({ fundingMin, fundingMax } = kept);
     }
-    return { logLevel, marketRules: { fundingMin, fundingMax, minLeadMs } };
+    const autoClose: AutoCloseSettings = {
+      enabled: this.killSwitch("AUTO_CLOSE_ENABLED", base.autoClose.enabled),
+      intervalMs: this.integer(
+        "AUTO_CLOSE_INTERVAL_MS",
+        between(base.autoClose.intervalMs, AUTO_CLOSE_INTERVAL_MIN_MS, AUTO_CLOSE_INTERVAL_MAX_MS, inForce.autoClose.intervalMs),
+      ),
+    };
+    return { logLevel, marketRules: { fundingMin, fundingMax, minLeadMs }, autoClose };
   }
 }
 
@@ -285,7 +325,7 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(appEnv)) env.problems.push("APP_ENV must be lowercase letters, digits and dashes");
   const isLocal = appEnv === "local";
 
-  const { logLevel, marketRules } = env.runtime(DEFAULT_RUNTIME_SETTINGS);
+  const { logLevel, marketRules, autoClose } = env.runtime(DEFAULT_RUNTIME_SETTINGS);
   const auth = readAuth(env, isLocal);
   const { trading, keycloak } = readTrading(env, isLocal);
   const funding = readFunding(env);
@@ -303,6 +343,7 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
     port: env.integer("PORT", between(8080, 1, 65535)),
     logLevel,
     marketRules,
+    autoClose,
     runtimeConfigFile: env.text("RUNTIME_CONFIG_FILE") ?? null,
     runtimeConfigPollMs: env.integer("RUNTIME_CONFIG_POLL_MS", between(10_000, 1000, 3_600_000)),
     auth,
@@ -333,6 +374,8 @@ export interface RuntimeFileResult {
   settings: RuntimeSettings;
   /** What was ignored and why, for the log. Never contains a value. */
   problems: string[];
+  /** A value that is no "true" or "false" switched the automatic close off, which nobody may have meant. */
+  autoCloseFailedClosed: boolean;
 }
 
 const isRuntimeKey = (name: string): name is RuntimeKey => (RUNTIME_KEYS as readonly string[]).includes(name);
@@ -364,7 +407,7 @@ export function parseRuntimeFile(content: string, startup: RuntimeSettings, envK
     if (envKeys.includes(key)) {
       problems.push(`${key} is set in the environment, which wins over the file`);
       values.delete(key);
-    } else if (value === "") {
+    } else if (value === "" && key !== "AUTO_CLOSE_ENABLED") {
       problems.push(`${key} is empty; delete the line to go back to the startup value`);
       empty.add(key);
     }
@@ -378,8 +421,11 @@ export function parseRuntimeFile(content: string, startup: RuntimeSettings, envK
       fundingMax: source("MARKET_FUNDING_MAX").marketRules.fundingMax,
       minLeadMs: source("MARKET_MIN_LEAD_MS").marketRules.minLeadMs,
     },
+    autoClose: { enabled: startup.autoClose.enabled, intervalMs: source("AUTO_CLOSE_INTERVAL_MS").autoClose.intervalMs },
   };
   const env = new Env(Object.fromEntries(values));
   const settings = env.runtime(base, inForce);
-  return { settings, problems: [...problems, ...env.problems] };
+  const written = values.get("AUTO_CLOSE_ENABLED");
+  const autoCloseFailedClosed = written !== undefined && written !== "true" && written !== "false";
+  return { settings, problems: [...problems, ...env.problems], autoCloseFailedClosed };
 }

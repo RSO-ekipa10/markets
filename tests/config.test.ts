@@ -48,6 +48,7 @@ describe("loadConfig", () => {
       port: 8080,
       logLevel: "info",
       marketRules: { fundingMin: 100, fundingMax: 100_000, minLeadMs: 300_000 },
+      autoClose: { enabled: true, intervalMs: 15_000 },
       runtimeConfigFile: null,
       runtimeConfigPollMs: 10_000,
       auth: {
@@ -83,6 +84,8 @@ describe("loadConfig", () => {
         MARKET_FUNDING_MIN: "10",
         MARKET_FUNDING_MAX: "500",
         MARKET_MIN_LEAD_MS: "0",
+        AUTO_CLOSE_ENABLED: "false",
+        AUTO_CLOSE_INTERVAL_MS: "1000",
         RUNTIME_CONFIG_FILE: "/etc/markets/runtime/runtime.env",
         RUNTIME_CONFIG_POLL_MS: "2000",
         SHUTDOWN_DELAY_MS: "0",
@@ -105,6 +108,7 @@ describe("loadConfig", () => {
       port: 9090,
       logLevel: "debug",
       marketRules: { fundingMin: 10, fundingMax: 500, minLeadMs: 0 },
+      autoClose: { enabled: false, intervalMs: 1000 },
       runtimeConfigFile: "/etc/markets/runtime/runtime.env",
       runtimeConfigPollMs: 2000,
       shutdownDelayMs: 0,
@@ -281,6 +285,15 @@ describe("loadConfig", () => {
     expect(problems).toEqual(["FAKE_FUNDING_MODE is only allowed with APP_ENV=local"]);
   });
 
+  it("refuses to start with a kill switch that is neither true nor false, an empty one too, or an interval out of bounds", () => {
+    for (const value of ["flase", "", "1"]) {
+      expect(problemsOf({ ...production, AUTO_CLOSE_ENABLED: value }), value).toEqual(["AUTO_CLOSE_ENABLED must be true or false; anything else switches it off"]);
+    }
+    for (const value of ["999", "3600001"]) {
+      expect(problemsOf({ ...production, AUTO_CLOSE_INTERVAL_MS: value }), value).toEqual(["AUTO_CLOSE_INTERVAL_MS must be an integer from 1000 to 3600000"]);
+    }
+  });
+
   it("refuses a minimum funding above the maximum", () => {
     expect(problemsOf({ ...production, MARKET_FUNDING_MIN: "5000", MARKET_FUNDING_MAX: "1000" })).toEqual([
       "MARKET_FUNDING_MIN must not be greater than MARKET_FUNDING_MAX",
@@ -293,8 +306,10 @@ describe("runtimeSettingsOf", () => {
     const config = loadConfig({ ...production, LOG_LEVEL: "warn", MARKET_FUNDING_MAX: "50000" });
     const settings = runtimeSettingsOf(config);
 
-    expect(settings).toEqual({ logLevel: "warn", marketRules: { ...DEFAULT_RUNTIME_SETTINGS.marketRules, fundingMax: 50_000 } });
+    expect(settings).toEqual({ ...DEFAULT_RUNTIME_SETTINGS, logLevel: "warn", marketRules: { ...DEFAULT_RUNTIME_SETTINGS.marketRules, fundingMax: 50_000 } });
     settings.marketRules.fundingMax = 1;
+    settings.autoClose.enabled = false;
+    expect(config.autoClose.enabled).toBe(true);
     expect(config.marketRules.fundingMax).toBe(50_000);
   });
 });
@@ -307,14 +322,16 @@ describe("runtimeKeysInEnv", () => {
 
 describe("parseRuntimeFile", () => {
   const startup = DEFAULT_RUNTIME_SETTINGS;
-  const running: RuntimeSettings = { logLevel: "debug", marketRules: { fundingMin: 500, fundingMax: 2000, minLeadMs: 60_000 } };
+  const autoClose = { enabled: true, intervalMs: 60_000 };
+  const running: RuntimeSettings = { logLevel: "debug", marketRules: { fundingMin: 500, fundingMax: 2000, minLeadMs: 60_000 }, autoClose };
   const parse = (lines: string[], envKeys: string[] = []) => parseRuntimeFile(lines.join("\n"), startup, envKeys, running);
 
-  it("takes the four keys from KEY=value lines and skips blank lines and comments", () => {
+  it("takes the keys from KEY=value lines and skips blank lines and comments", () => {
     const content = "# limits\r\n\r\nLOG_LEVEL = warn\r\nMARKET_FUNDING_MIN=5\r\nMARKET_FUNDING_MAX=50\r\n  MARKET_MIN_LEAD_MS=0  \r\n";
     expect(parseRuntimeFile(content, startup, [], running)).toEqual({
-      settings: { logLevel: "warn", marketRules: { fundingMin: 5, fundingMax: 50, minLeadMs: 0 } },
+      settings: { logLevel: "warn", marketRules: { fundingMin: 5, fundingMax: 50, minLeadMs: 0 }, autoClose: startup.autoClose },
       problems: [],
+      autoCloseFailedClosed: false,
     });
   });
 
@@ -325,14 +342,14 @@ describe("parseRuntimeFile", () => {
 
   it("keeps the value in force for a bad one, applies the others and does not repeat the value", () => {
     const { settings, problems } = parse(["LOG_LEVEL=loud", "MARKET_FUNDING_MIN=0", "MARKET_FUNDING_MAX=9000", "MARKET_MIN_LEAD_MS=soon"]);
-    expect(settings).toEqual({ logLevel: "debug", marketRules: { fundingMin: 500, fundingMax: 9000, minLeadMs: 60_000 } });
+    expect(settings).toEqual({ logLevel: "debug", marketRules: { fundingMin: 500, fundingMax: 9000, minLeadMs: 60_000 }, autoClose: startup.autoClose });
     expect(problems).toHaveLength(3);
     expect(problems.join("\n")).not.toMatch(/loud|soon/);
   });
 
   it("keeps the value in force for an empty one", () => {
     const { settings, problems } = parse(["MARKET_FUNDING_MAX=", "LOG_LEVEL="]);
-    expect(settings).toEqual({ logLevel: "debug", marketRules: { ...startup.marketRules, fundingMax: 2000 } });
+    expect(settings).toEqual({ logLevel: "debug", marketRules: { ...startup.marketRules, fundingMax: 2000 }, autoClose: startup.autoClose });
     expect(problems).toEqual([expect.stringMatching(/^MARKET_FUNDING_MAX is empty/), expect.stringMatching(/^LOG_LEVEL is empty/)]);
   });
 
@@ -353,8 +370,24 @@ describe("parseRuntimeFile", () => {
     }
   });
 
+  it("switches the automatic close by true and false, and off by anything else, whatever was in force", () => {
+    expect(parse(["AUTO_CLOSE_ENABLED=false"])).toMatchObject({ settings: { autoClose: { enabled: false } }, problems: [], autoCloseFailedClosed: false });
+    expect(parse(["AUTO_CLOSE_ENABLED=true"]).settings.autoClose.enabled).toBe(true);
+    for (const value of ["flase", "TRUE", "0", ""]) {
+      const result = parse([`AUTO_CLOSE_ENABLED=${value}`]);
+      expect(result.settings.autoClose.enabled, value).toBe(false);
+      expect(result.autoCloseFailedClosed, value).toBe(true);
+      expect(result.problems, value).toEqual(["AUTO_CLOSE_ENABLED must be true or false; anything else switches it off"]);
+    }
+  });
+
+  it("keeps the interval in force for a bad one", () => {
+    expect(parse(["AUTO_CLOSE_INTERVAL_MS=2000"]).settings.autoClose.intervalMs).toBe(2000);
+    expect(parse(["AUTO_CLOSE_INTERVAL_MS=5"]).settings.autoClose.intervalMs).toBe(60_000);
+  });
+
   it("uses the last line of a repeated key", () => {
-    expect(parse(["LOG_LEVEL=error", "LOG_LEVEL=warn"])).toEqual({ settings: { ...startup, logLevel: "warn" }, problems: [] });
+    expect(parse(["LOG_LEVEL=error", "LOG_LEVEL=warn"])).toEqual({ settings: { ...startup, logLevel: "warn" }, problems: [], autoCloseFailedClosed: false });
     expect(parse(["LOG_LEVEL=error", "LOG_LEVEL="]).settings.logLevel).toBe("debug");
   });
 

@@ -88,6 +88,18 @@ export type Core = Awaited<ReturnType<typeof createCore>>;
 export const tenantAdmin = (userId = ADMIN, tenantId = TENANT_A) => actor(userId, "tenant-admin", tenantId);
 export const trader = (userId = TRADER, tenantId = TENANT_A) => actor(userId, "trader", tenantId);
 
+/** Applies a TenantSuspended or TenantReactivated event of the given version. */
+export function setStatus(core: Core, status: "suspended" | "active", version: number, tenantId = TENANT_A) {
+  return core.useCases.changeTenantStatus.execute({
+    eventId: `00000000-0000-7000-8000-${String(version).padStart(12, "0")}`,
+    eventType: `si.chance.tenants.${status === "suspended" ? "TenantSuspended" : "TenantReactivated"}.v1`,
+    tenantId,
+    correlationId: null,
+    status,
+    statusVersion: version,
+  });
+}
+
 type InputOverrides = Partial<{ question: string; description: string; closeTime: string; startingPrice: number; fundingAmount: number; sharing: SharingInput }>;
 
 /** A valid create request. Override one field to test one rule. */

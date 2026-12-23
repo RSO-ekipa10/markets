@@ -20,6 +20,7 @@ import {
   revertOpening,
   closeMarket,
   resolveMarket,
+  isDueForClose,
 } from "../../src/domain/market.js";
 import type { Market, MarketStatus, NewMarketInput } from "../../src/domain/market.js";
 
@@ -284,5 +285,19 @@ describe("the life of a market", () => {
 
   it("checks the outcome of a resolution", () => {
     expect(codeOf(() => resolveMarket(closed(), "MAYBE" as never, "a", later))).toBe("invalid_outcome");
+  });
+});
+
+describe("isDueForClose", () => {
+  const open = completeOpening(beginOpening(newMarket(VALID_INPUT, RULES), NOW), NOW);
+  const at = (offsetMs: number) => new Date(open.closeTime.getTime() + offsetMs);
+
+  it("is true from the close time itself on, and false a millisecond before it", () => {
+    expect([-1, 0, 1].map((offset) => isDueForClose(open, at(offset)))).toEqual([false, true, true]);
+  });
+
+  it("is false for a market that is not open, however late it is", () => {
+    const others = [newMarket(VALID_INPUT, RULES), beginOpening(newMarket(VALID_INPUT, RULES), NOW), closeMarket(open, "a", NOW)];
+    expect(others.map((market) => isDueForClose(market, at(MINUTE)))).toEqual([false, false, false]);
   });
 });

@@ -38,13 +38,13 @@ info:
       market and making a share link answer `403` with the code `tenant_suspended`. Reading works as before, and a share
       link can still be revoked. An opening that was already under way still settles.
 
-    Opening a market (DM-19)
+    Opening a market
     - Opening is a saga. The market moves to `opening`, then trading's funding endpoint is called with the market id
       as `Idempotency-Key`. The market ends up `open` (200), back in `draft` (409, 502 or 503), or stays `opening`
       (202) while the outcome is unknown. A background worker repeats the same call until the outcome is known.
     - Opening, closing and resolving each publish an event (MarketOpened, MarketClosed, MarketResolved), and so do making
       and revoking a share link (ShareLinkCreated, ShareLinkRevoked). See `contracts/asyncapi.yaml`.
-    - Every change to a market raises its `version` by one (DM-04). A share link does not change its market.
+    - Every change to a market raises its `version` by one. A share link does not change its market.
 
     Errors and headers
     - Errors are RFC 9457 `application/problem+json` documents with a stable `code`. The problem `type` is
@@ -252,7 +252,11 @@ paths:
         - Markets
       operationId: closeMarket
       summary: Close an open market
-      description: Allowed for any tenant admin of the tenant. The request has no body. MarketClosed is published.
+      description: |
+        Allowed for any tenant admin of the tenant. The request has no body. MarketClosed is published.
+
+        The service also closes an open market by itself once its `closeTime` has passed: the same change and the same
+        event, with `closedBy` set to `system:auto-close`. Closing a market that was closed that way answers 409.
       parameters:
         - $ref: "#/components/parameters/MarketId"
       responses:
@@ -958,7 +962,7 @@ components:
         version:
           type: integer
           minimum: 1
-          description: Starts at 1 and goes up by one on every status change (DM-04)
+          description: Starts at 1 and goes up by one on every status change
         createdBy:
           type: string
           description: Subject of the tenant admin who created the market
@@ -976,7 +980,9 @@ components:
           format: date-time
         closedBy:
           type: [string, "null"]
-          description: Subject of the tenant admin who closed the market
+          description: |
+            Subject of the tenant admin who closed the market, or `system:auto-close` when the service closed it
+            because its close time had passed
         resolvedAt:
           type: [string, "null"]
           format: date-time

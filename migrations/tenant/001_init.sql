@@ -1,5 +1,5 @@
 -- The tables of one tenant. The migrator runs this file once per tenant schema with that schema as the whole search
--- path, so nothing is qualified. A schema holds no other tenant's rows: a forgotten tenant filter cannot leak (DM-01).
+-- path, so nothing is qualified. A schema holds no other tenant's rows: a forgotten tenant filter cannot leak.
 -- Lengths count code points, as the domain does. Funding is a whole number of credits.
 
 CREATE TABLE markets (
@@ -12,7 +12,7 @@ CREATE TABLE markets (
   funding_amount integer NOT NULL,
   status         text NOT NULL DEFAULT 'draft',
   outcome        text,
-  version        integer NOT NULL DEFAULT 1, -- +1 per status change (DM-04); a consumer applies an event only if newer
+  version        integer NOT NULL DEFAULT 1, -- +1 per status change; a consumer applies an event only if newer
   created_by     text NOT NULL,
   created_at     timestamptz NOT NULL,
   updated_at     timestamptz NOT NULL,

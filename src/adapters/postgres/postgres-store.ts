@@ -123,6 +123,10 @@ function registryOver(db: Db, withinTransaction: boolean, logger: Logger): Tenan
       const found = await db.query("SELECT 1 FROM shared.tenant_registry WHERE tenant_id = $1", [id.toLowerCase()]);
       return affected(found) > 0;
     },
+    async listIds() {
+      const found = await db.query<{ tenant_id: string }>("SELECT tenant_id FROM shared.tenant_registry ORDER BY tenant_id");
+      return found.rows.map((row) => row.tenant_id);
+    },
     async applyStatus(tenantId, status, statusVersion) {
       const changed = await db.query(
         "UPDATE shared.tenant_registry SET status = $2, status_version = $3 WHERE tenant_id = $1 AND status_version < $3",
@@ -268,7 +272,7 @@ function marketsOver(db: Db, tenantId: string): MarketRepository {
       return found.rows.map(marketOf);
     },
     async update(market, expected) {
-      // Compare and swap on status and version (DM-04, DM-19): of two writers that read the same row, one matches.
+      // Compare and swap on status and version: of two writers that read the same row, one matches.
       const written = await db.query(
         `UPDATE ${table}
             SET status = $4, outcome = $5, version = $6, updated_at = $7,
@@ -281,6 +285,23 @@ function marketsOver(db: Db, tenantId: string): MarketRepository {
         ],
       );
       return affected(written) === 1;
+    },
+    // Both read the front of markets_open_close_time_idx, which holds the open markets only.
+    async hasDue(now) {
+      return affected(await db.query(`SELECT 1 FROM ${table} WHERE status = 'open' AND close_time <= $1 LIMIT 1`, [now])) > 0;
+    },
+    async claimDue(now, skip) {
+      // SKIP LOCKED: an instance passes over the market another one is closing, and takes the next.
+      const found = await db.query<MarketColumns>(
+        `SELECT ${SELECT_LIST} FROM ${table}
+          WHERE status = 'open' AND close_time <= $1 AND id <> ALL($2::uuid[])
+          ORDER BY close_time, id
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED`,
+        [now, [...skip]],
+      );
+      const row = found.rows[0];
+      return row === undefined ? null : marketOf(row);
     },
   };
 }

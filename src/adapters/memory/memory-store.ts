@@ -1,3 +1,4 @@
+import { isDueForClose } from "../../domain/market.js";
 import type { Market } from "../../domain/market.js";
 import { endOfLink } from "../../domain/share-link.js";
 import type { ShareLink } from "../../domain/share-link.js";
@@ -117,6 +118,7 @@ function registryOn(lane: Lane): TenantRegistry {
         if (name !== null) data.tenantNames[tenantId] = name;
       }),
     isRegistered: (id) => lane.exec((data) => data.tenants.includes(id)),
+    listIds: () => lane.exec((data) => [...data.tenants].sort(ascending)),
     applyStatus: (tenantId, status, statusVersion) =>
       lane.exec((data) => {
         if (!data.tenants.includes(tenantId)) throw new Error(`The tenant ${tenantId} is not registered`);
@@ -226,6 +228,14 @@ function marketsOf(tenantId: string, lane: Lane): MarketRepository {
         if (slot < 0) return false;
         data.markets[slot] = structuredClone(market);
         return true;
+      }),
+    hasDue: (now) => lane.exec((data) => visible(data).some((market) => isDueForClose(market, now))),
+    // Transactions run one at a time, so no market is ever held by another one.
+    claimDue: (now, skip) =>
+      lane.exec((data) => {
+        const due = visible(data).filter((market) => isDueForClose(market, now) && !skip.includes(market.id));
+        due.sort((a, b) => millis(a.closeTime) - millis(b.closeTime) || ascending(a.id, b.id));
+        return structuredClone(due[0] ?? null);
       }),
   };
 }

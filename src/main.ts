@@ -1,5 +1,6 @@
 import { createRemoteJWKSet } from "jose";
 import type pg from "pg";
+import { AutoCloseWorker } from "./adapters/auto-close/worker.js";
 import { FakeFundingClient } from "./adapters/memory/fake-funding-client.js";
 import { MemoryEventPublisher } from "./adapters/memory/memory-publisher.js";
 import { MemoryStore } from "./adapters/memory/memory-store.js";
@@ -19,6 +20,7 @@ import { ConfigError, keycloakTokenUrl, loadConfig, runtimeKeysInEnv, runtimeSet
 import { createLogger } from "./logger.js";
 import { createShutdown, registerShutdownSignals } from "./shutdown.js";
 import { AdmitShareLink } from "./usecases/admit-share-link.js";
+import { CloseDueMarkets } from "./usecases/close-due-markets.js";
 import { CloseMarket } from "./usecases/close-market.js";
 import { CreateMarket } from "./usecases/create-market.js";
 import { CreateShareLink } from "./usecases/create-share-link.js";
@@ -141,7 +143,7 @@ async function main(): Promise<void> {
   const maxEventAgeMs = streamMaxAgeMs(config.streamMaxAgeDays);
   const { publisher, close: closeEvents } = openPublisher(config, logger, maxEventAgeMs);
 
-  // A request and the retry worker settle an opening with the same FinishOpening (DM-19).
+  // A request and the retry worker settle an opening with the same FinishOpening.
   const finishOpening = new FinishOpening({ ...deps, funding: createFunding(config, logger) });
 
   let draining = false;
@@ -173,7 +175,8 @@ async function main(): Promise<void> {
     health: { ping: () => store.ping(), isDraining: () => draining, isStarted: () => started },
   });
 
-  // Background work: publishing the outbox, and settling openings whose funding call went unanswered.
+  // Background work: publishing the outbox, settling openings whose funding call went unanswered, and closing markets
+  // at their close time.
   const relay = new OutboxRelay({
     store,
     publisher,
@@ -190,6 +193,7 @@ async function main(): Promise<void> {
     intervalMs: config.openingRetryIntervalMs,
     worstCallMs: worstFundingCallMs(config.funding),
   });
+  const autoClose = new AutoCloseWorker({ store, close: new CloseDueMarkets(deps), logger, settings: () => rules.autoClose() });
   // Tenants and their suspensions come in as events. Without a broker only the memory store is left (a database needs
   // NATS_URL), and it registers a tenant on its first request.
   const tenantEvents =
@@ -201,7 +205,7 @@ async function main(): Promise<void> {
   logger.info({ port: config.port }, "Listening");
   if (pool !== null) await migrateWhenReachable(pool, logger);
   started = true;
-  for (const worker of [relay, openingRetry, tenantEvents]) worker?.start();
+  for (const worker of [relay, openingRetry, autoClose, tenantEvents]) worker?.start();
 
   const shutdown = createShutdown(
     {
@@ -213,6 +217,7 @@ async function main(): Promise<void> {
         await tenantEvents?.stop();
       },
       stopOpeningRetry: () => openingRetry.stop(),
+      stopAutoClose: () => autoClose.stop(),
       stopRelay: () => relay.stop(),
       stopRuntimeConfig: async () => {
         await runtimeConfig?.stop();

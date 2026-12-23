@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { parseRuntimeFile } from "../config.js";
-import type { RuntimeSettings } from "../config.js";
+import type { AutoCloseSettings, RuntimeSettings } from "../config.js";
 import type { MarketRules } from "../domain/market.js";
 import type { Logger, MarketRulesSource } from "../usecases/ports.js";
 import { Poller } from "./poller.js";
@@ -24,6 +24,10 @@ export class RuntimeSettingsHolder implements MarketRulesSource {
 
   current(): MarketRules {
     return this.#settings.marketRules;
+  }
+
+  autoClose(): AutoCloseSettings {
+    return this.#settings.autoClose;
   }
 }
 
@@ -73,8 +77,10 @@ export class RuntimeConfigWatcher {
     this.lastContent = content;
 
     const { file, startup, envKeys, inForce, apply, logger } = this.options;
-    const { settings, problems } = parseRuntimeFile(content, startup, envKeys, inForce());
+    const { settings, problems, autoCloseFailedClosed } = parseRuntimeFile(content, startup, envKeys, inForce());
     for (const problem of problems) logger.warn({ file, problem }, "Ignored a setting of the runtime configuration file");
+    // An error, so that it shows at any log level but the quietest.
+    if (autoCloseFailedClosed) logger.error({ file }, "AUTO_CLOSE_ENABLED is neither true nor false, so the automatic close is off");
     apply(settings);
     logger.info({ file, ...settings }, "Applied the runtime configuration");
     return true;

@@ -4,7 +4,7 @@ import { SHUTDOWN_TIMEOUT_MS, createShutdown, registerShutdownSignals } from "..
 import type { ShutdownSteps } from "../src/shutdown.js";
 import type { Logger } from "../src/usecases/ports.js";
 
-const ORDER = ["closeServer", "stopConsumer", "stopOpeningRetry", "stopRelay", "stopRuntimeConfig", "closeEvents", "closeDatabase"] as const;
+const ORDER = ["closeServer", "stopConsumer", "stopOpeningRetry", "stopAutoClose", "stopRelay", "stopRuntimeConfig", "closeEvents", "closeDatabase"] as const;
 
 const quiet: Logger = { info: () => undefined, warn: () => undefined, error: () => undefined };
 
@@ -79,7 +79,7 @@ describe("shutdown sequence", () => {
       await done;
 
       expect(exit).toHaveBeenCalledExactlyOnceWith(1);
-      expect(ran).toEqual(["drain", "closeServer", "stopConsumer", "stopOpeningRetry"]);
+      expect(ran).toEqual(["drain", "closeServer", "stopConsumer", "stopOpeningRetry", "stopAutoClose"]);
     });
 
     it("gives up with 1 once the delay and the step timeout have both passed", async () => {

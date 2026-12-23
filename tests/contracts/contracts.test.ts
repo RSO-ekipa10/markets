@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { TradingFundingClient } from "../../src/adapters/trading/trading-funding-client.js";
 import { eventSubject, marketClosedEvent, marketOpenedEvent, marketResolvedEvent, shareLinkCreatedEvent } from "../../src/domain/events.js";
 import type { EventName } from "../../src/domain/events.js";
+import { AUTO_CLOSE_ACTOR } from "../../src/domain/market.js";
 import type { Market } from "../../src/domain/market.js";
 import { hashShareToken, newShareLink } from "../../src/domain/share-link.js";
 import { DEFAULT_SHARING } from "../../src/domain/sharing.js";
@@ -199,6 +200,7 @@ describe("contracts/asyncapi.yaml", () => {
   });
 
   const closedState = { closedAt: ctx.now, closedBy: "admin-2" };
+  const closedByService = { closedAt: ctx.now, closedBy: AUTO_CLOSE_ACTOR };
 
   it("is AsyncAPI 3.0 with one channel and one send operation per published event, and the three consumed tenant events", () => {
     expect(asyncapi["asyncapi"]).toMatch(/^3.0./);
@@ -218,6 +220,7 @@ describe("contracts/asyncapi.yaml", () => {
     const accepted: Array<[string, unknown]> = [
       ["MarketOpenedEvent", marketOpenedEvent(market("open"), ctx)],
       ["MarketClosedEvent", marketClosedEvent(market("closed", { ...closedState, version: 4 }), ctx)],
+      ["MarketClosedEvent", marketClosedEvent(market("closed", { ...closedByService, version: 4 }), ctx)],
       ["MarketResolvedEvent", marketResolvedEvent(market("resolved", resolvedState), ctx)],
     ];
     for (const [schema, event] of accepted) {
@@ -292,7 +295,7 @@ describe("contracts/asyncapi.yaml", () => {
       }],
       ["with another specversion", "MarketOpenedEvent", () => ({ ...opened(), specversion: "0.3" })],
       ["with the type of another event", "MarketOpenedEvent", () => ({ ...opened(), type: "si.chance.markets.MarketClosed.v1" })],
-      // A field the contract does not know, such as an e-mail address, must not slip into the data (DM-14).
+      // A field the contract does not know, such as an e-mail address, must not slip into the data.
       ["with an unknown data field", "MarketOpenedEvent", () => ({ ...opened(), data: { ...opened().data, email: "someone@example.test" } })],
       ["with an id that is not a UUID", "MarketOpenedEvent", () => ({ ...opened(), id: "not-a-uuid" })],
       ["with an outcome other than YES or NO", "MarketResolvedEvent", () => ({ ...resolved(), data: { outcome: "MAYBE" } })],
@@ -303,6 +306,11 @@ describe("contracts/asyncapi.yaml", () => {
     it.each(broken)("%s", (_label, schema, build) => {
       expect(eventErrors(schema, build())).not.toEqual([]);
     });
+  });
+
+  it("names the closedBy of the automatic close as its example, and in the description of the API's field", () => {
+    expect(asyncapi["components"]["schemas"]["MarketClosedData"]["properties"]["closedBy"]["examples"]).toContain(AUTO_CLOSE_ACTOR);
+    expect(openapi["components"]["schemas"]["Market"]["properties"]["closedBy"]["description"]).toContain(AUTO_CLOSE_ACTOR);
   });
 
   it("accepts a share link with addresses and an expiry, and finds neither them nor the token in the event", () => {

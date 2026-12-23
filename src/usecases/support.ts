@@ -17,10 +17,12 @@ export const TENANT_CREATED_CONSUMER = "tenant-created";
 /** Inbox name of TenantSuspended and TenantReactivated; their event ids are UUIDs, so one name serves both. */
 export const TENANT_STATUS_CONSUMER = "tenant-status";
 
-// Opening saga (DM-19): a worker claims PENDING_OPENING_BATCH rows per tick and leases them for OPENING_LEASE_MS; the
+// Opening saga: a worker claims PENDING_OPENING_BATCH rows per tick and leases them for OPENING_LEASE_MS; the
 // request that starts an opening leases its own row for just as long.
 export const OPENING_LEASE_MS = 60_000;
 export const PENDING_OPENING_BATCH = 5;
+/** The most markets of one tenant that one run of the automatic close takes on, so that no tenant holds up the others. */
+export const AUTO_CLOSE_BATCH = 50;
 /** The longest pause between two funding calls whose outcome stayed unknown. */
 export const OPENING_MAX_RETRY_DELAY_MS = 300_000;
 

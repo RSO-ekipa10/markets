@@ -17,11 +17,11 @@ info:
     Delivery
     - Delivery is at least once. The events of one market stay in order: the outbox relay publishes them in the order
       they were written and the stream keeps that order.
-    - MarketOpened, MarketClosed and MarketResolved have the market's `version` (DM-04). A consumer should apply one only
+    - MarketOpened, MarketClosed and MarketResolved have the market's `version`. A consumer should apply one only
       if its version is newer than the copy it holds, and should deduplicate on the event `id`.
     - ShareLinkCreated and ShareLinkRevoked do not change the market and have no version. A consumer that keeps a copy of
       the markets acknowledges them and does nothing.
-    - Events contain ids and never the names or e-mail addresses of people (DM-14). The token of a share link is a secret
+    - Events contain ids and never the names or e-mail addresses of people. The token of a share link is a secret
       and is in no event.
 
     Consumed events
@@ -157,7 +157,7 @@ operations:
     summary: Freeze the tenant
     description: |
       A single transaction records the event id in the inbox, registers the tenant (schema included) if TenantCreated
-      has not been handled yet, and sets the status `suspended` when `statusVersion` is above the one stored (DM-04).
+      has not been handled yet, and sets the status `suspended` when `statusVersion` is above the one stored.
       An older or repeated event changes nothing and is acknowledged. A malformed event, such as one without a
       `statusVersion`, is logged and acknowledged.
   receiveTenantReactivated:
@@ -364,7 +364,12 @@ components:
           format: date-time
         closedBy:
           type: string
-          description: Subject of the tenant admin who closed the market
+          description: |
+            Subject of the tenant admin who closed the market, or `system:auto-close` when the service closed it
+            because its close time had passed
+          examples:
+            - 8f14e45f-ceea-467f-a0e6-7c3b2a1d9e42
+            - system:auto-close
     MarketResolvedData:
       type: object
       additionalProperties: false
@@ -569,7 +574,7 @@ components:
               type: integer
               minimum: 1
               maximum: 2147483647
-              description: Applied only when above the version stored for the tenant (DM-04). Without it the event is malformed and skipped.
+              description: Applied only when above the version stored for the tenant. Without it the event is malformed and skipped.
     TenantReactivatedEvent:
       type: object
       description: |
@@ -611,4 +616,4 @@ components:
               type: integer
               minimum: 2
               maximum: 2147483647
-              description: Applied only when above the version stored for the tenant (DM-04).
+              description: Applied only when above the version stored for the tenant.

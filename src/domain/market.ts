@@ -31,7 +31,7 @@ type Progress = Readonly<{
   status: MarketStatus;
   /** Present exactly when the market is resolved. */
   outcome: Outcome | null;
-  /** Starts at 1 and grows by 1 with every status change (DM-04). */
+  /** Starts at 1 and grows by 1 with every status change. */
   version: number;
   openedAt: Date | null;
   closedAt: Date | null;
@@ -241,7 +241,7 @@ export function newMarket(input: NewMarketInput, rules: MarketRules): Market {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Moving a market through its life (DM-19)
+// Moving a market through its life
 //
 // draft -> opening -> open -> closed -> resolved, plus opening -> draft when the funding did not go through. Any other
 // move is refused with invalid_transition, which the web layer reports as a 409.
@@ -275,6 +275,12 @@ export const revertOpening = (market: Market, now: Date): Market => advance(mark
 
 /** open -> closed. */
 export const closeMarket = (market: Market, closedBy: string, now: Date): Market => advance(market, "closed", now, { closedAt: now, closedBy });
+
+/** closedBy of a market that the service closed by itself. It cannot be mistaken for a subject, which is a UUID. */
+export const AUTO_CLOSE_ACTOR = "system:auto-close";
+
+/** True for an open market whose close time has come, the very moment included. */
+export const isDueForClose = (market: Market, now: Date): boolean => market.status === "open" && market.closeTime.getTime() <= now.getTime();
 
 /** closed -> resolved. The outcome is checked before the move, so a bad one is reported first. */
 export function resolveMarket(market: Market, proposed: Outcome, resolvedBy: string, now: Date): Market {

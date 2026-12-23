@@ -114,6 +114,17 @@ describe("problem details", () => {
     });
   });
 
+  it("logs a database error without the row that PostgreSQL repeats in it", async () => {
+    await withOwnHarness(async (own) => {
+      const refused = Object.assign(new Error("new row violates check constraint"), { code: "23514", detail: "Failing row contains (ana@example.test)." });
+      own.core.useCases.listMarkets.execute = () => Promise.reject(refused);
+      await call(own, "GET", "/v1/markets");
+      const [record] = loggedRecords(own).filter((line) => line["msg"] === "Unhandled error");
+      expect(record?.["err"]).toMatchObject({ code: "23514", detail: "[redacted]" });
+      expect(own.logLines.join("")).not.toContain("ana@example.test");
+    });
+  });
+
   it("treats a failure whose statusCode is not a number as unexpected", async () => {
     await withOwnHarness(async (own) => {
       own.core.useCases.listMarkets.execute = () => Promise.reject(Object.assign(new Error("odd library error"), { statusCode: "404" }));

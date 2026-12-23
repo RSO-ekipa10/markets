@@ -320,6 +320,9 @@ describe("a tenant that is not set up yet", () => {
       { method: "POST", url: `${SOME_MARKET}/open`, contractPath: "/v1/markets/{id}/open" },
       { method: "POST", url: `${SOME_MARKET}/close`, contractPath: "/v1/markets/{id}/close" },
       { method: "POST", url: `${SOME_MARKET}/resolve`, contractPath: "/v1/markets/{id}/resolve", body: { outcome: "NO" } },
+      { method: "POST", url: `${SOME_MARKET}/share-links`, contractPath: "/v1/markets/{id}/share-links", body: { type: "members" } },
+      { method: "GET", url: `${SOME_MARKET}/share-links`, contractPath: "/v1/markets/{id}/share-links" },
+      { method: "DELETE", url: `${SOME_MARKET}/share-links/${ABSENT_MARKET}`, contractPath: "/v1/markets/{id}/share-links/{linkId}" },
     ] as const;
 
     for (const endpoint of endpoints) {
@@ -355,7 +358,7 @@ describe("a tenant that is not set up yet", () => {
 describe("a suspended tenant", () => {
   const suspend = (tenantId = TENANT_A) => changeTenantStatus(h.core, tenantId, "suspended", 1);
 
-  it("answers 403 tenant_suspended to create, open, close and resolve, and changes nothing", async () => {
+  it("answers 403 tenant_suspended to create, open, close, resolve and share, and changes nothing", async () => {
     const draft = await draftMarket(h);
     const open = await openedMarket(h);
     const closed = await closedMarket(h);
@@ -366,6 +369,7 @@ describe("a suspended tenant", () => {
       { method: "POST", url: `${COLLECTION}/${draft["id"]}/open`, contractPath: "/v1/markets/{id}/open" },
       { method: "POST", url: `${COLLECTION}/${open["id"]}/close`, contractPath: "/v1/markets/{id}/close" },
       { method: "POST", url: `${COLLECTION}/${closed["id"]}/resolve`, contractPath: "/v1/markets/{id}/resolve", body: { outcome: "YES" } },
+      { method: "POST", url: `${COLLECTION}/${open["id"]}/share-links`, contractPath: "/v1/markets/{id}/share-links", body: { type: "members" } },
     ] as const;
 
     for (const endpoint of endpoints) {

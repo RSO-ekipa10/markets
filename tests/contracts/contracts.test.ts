@@ -9,16 +9,18 @@ import { hashShareToken, newShareLink } from "../../src/domain/share-link.js";
 import { DEFAULT_SHARING } from "../../src/domain/sharing.js";
 import { TENANT_CREATED_TYPE, TENANT_REACTIVATED_TYPE, TENANT_SUSPENDED_TYPE, readTenantEvent } from "../../src/domain/tenant.js";
 import type { ConsumedEvent } from "../../src/domain/tenant.js";
-import { asyncapi, eventErrors, fundingErrors, openapi, tradingFunding } from "../support/contracts.js";
+import { asyncapi, eventErrors, fundingErrors, openapi, requestErrorsIn, responseErrorsIn, tenantsAdmission, tradingFunding } from "../support/contracts.js";
 import { RecordingLogger, TENANT_A } from "../support/fakes.js";
 import { requestBody, requestUrl } from "../support/http.js";
-import { asAdmin, call, closedMarket, createHarness } from "../support/harness.js";
+import { SHARED_WITH_ALL, asAdmin, asService, call, closedMarket, createHarness, openedMarket, shareLink } from "../support/harness.js";
+import type { TokenOptions } from "../support/tokens.js";
 
 const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete"]);
 
 interface Operation {
   operationId?: string;
   security?: unknown[];
+  requestBody?: Record<string, any>;
   responses: Record<string, any>;
 }
 
@@ -71,7 +73,7 @@ describe("contracts/openapi.yaml", () => {
         .sort();
       await harness.app.close();
 
-      expect(registered).toHaveLength(9);
+      expect(registered).toHaveLength(14);
       expect(registered).toEqual(documentedOperations().map(({ route }) => route).sort());
     });
 
@@ -87,9 +89,45 @@ describe("contracts/openapi.yaml", () => {
       expectResolvable(openapi);
     });
 
-    it("leaves only the health probes without a security requirement", () => {
+    it("leaves only the health probes without a security requirement, and gives two operations one of their own", () => {
       const publicPaths = documentedOperations().filter(isPublic).map(({ path }) => path);
       expect(publicPaths.sort()).toEqual(["/health/live", "/health/ready", "/health/startup"]);
+
+      const own = documentedOperations().filter((entry) => !isPublic(entry) && entry.operation.security !== undefined);
+      expect(Object.fromEntries(own.map(({ path, operation }) => [path, operation.security]))).toEqual({
+        "/v1/shared-markets/lookup": [{}, { bearerAuth: [] }],
+        "/v1/internal/share-links/admission": [{ serviceToken: [] }],
+      });
+    });
+
+    it("shows a full example of every body of the share-link operations, and each one is valid", () => {
+      const operations = documentedOperations().filter(({ path }) => path.includes("share"));
+      const jsonOf = (body: Record<string, any> | undefined): Record<string, any> | undefined => body?.["content"]?.["application/json"];
+      const examples: string[] = [];
+      for (const { route, path, method, operation } of operations) {
+        const request = jsonOf(operation.requestBody);
+        if (request !== undefined) {
+          expect(request["example"], route).toBeDefined();
+          expect(requestErrorsIn(openapi, path, method, request["example"]), route).toEqual([]);
+          examples.push(`${route} request`);
+        }
+        for (const [status, response] of Object.entries(operation.responses).filter(([status]) => status.startsWith("2"))) {
+          const answer = jsonOf(response as Record<string, any>);
+          if (answer === undefined) continue;
+          expect(answer["example"], `${route} ${status}`).toBeDefined();
+          expect(responseErrorsIn(openapi, path, method, Number(status), answer["example"]), `${route} ${status}`).toEqual([]);
+          examples.push(`${route} ${status}`);
+        }
+      }
+      expect(examples.sort()).toEqual([
+        "GET /v1/markets/{id}/share-links 200",
+        "POST /v1/internal/share-links/admission 200",
+        "POST /v1/internal/share-links/admission request",
+        "POST /v1/markets/{id}/share-links 201",
+        "POST /v1/markets/{id}/share-links request",
+        "POST /v1/shared-markets/lookup 200",
+        "POST /v1/shared-markets/lookup request",
+      ]);
     });
   });
 
@@ -104,7 +142,7 @@ describe("contracts/openapi.yaml", () => {
       for (const { route, operation } of authenticated()) {
         expect(operation.responses["503"], route).toEqual({ $ref: "#/components/responses/ServiceUnavailable" });
       }
-      expect(authenticated()).toHaveLength(6);
+      expect(authenticated()).toHaveLength(11);
     });
 
     it("documents the problem+json answer of every error status", () => {
@@ -191,11 +229,15 @@ describe("contracts/asyncapi.yaml", () => {
     const h = await createHarness();
     const closed = await closedMarket(h, asAdmin("creator-1"));
     await call(h, "POST", `/v1/markets/${closed["id"]}/resolve`, { token: asAdmin("creator-1"), body: { outcome: "NO" } });
+    const link = await shareLink(h, closed, { type: "members" });
+    await call(h, "DELETE", `/v1/markets/${closed["id"]}/share-links/${link["id"]}`);
 
     const schemaByType: Record<string, string> = {
       "si.chance.markets.MarketOpened.v1": "MarketOpenedEvent",
       "si.chance.markets.MarketClosed.v1": "MarketClosedEvent",
       "si.chance.markets.MarketResolved.v1": "MarketResolvedEvent",
+      "si.chance.markets.ShareLinkCreated.v1": "ShareLinkCreatedEvent",
+      "si.chance.markets.ShareLinkRevoked.v1": "ShareLinkRevokedEvent",
     };
     const outbox = h.core.store.snapshot().outbox;
     expect(outbox.map((row) => row.type)).toEqual(Object.keys(schemaByType));
@@ -279,6 +321,86 @@ describe("contracts/asyncapi.yaml", () => {
       }),
       ctx,
     );
+});
+
+describe("contracts/external/tenants-markets-admission.openapi.yaml", () => {
+  const path = "/v1/internal/share-links/admission";
+  const agreed = tenantsAdmission["paths"][path].post;
+  const offered = openapi["paths"][path].post;
+
+  /** A schema with its references filled in and its prose left out, so that two files can be compared. */
+  function plain(spec: object, node: unknown): unknown {
+    if (Array.isArray(node)) return node.map((item) => plain(spec, item));
+    if (typeof node !== "object" || node === null) return node;
+    if ("$ref" in node) return plain(spec, lookup(spec, String(node.$ref).replace("#/", "")));
+    return Object.fromEntries(Object.entries(node).filter(([key]) => key !== "description").map(([key, value]) => [key, plain(spec, value)]));
+  }
+  const jsonSchema = (spec: object, body: Record<string, any>): unknown => plain(spec, body["content"]["application/json"].schema);
+
+  it("agrees with contracts/openapi.yaml on the request, the answer and every status that tenants knows", () => {
+    expect(jsonSchema(openapi, offered.requestBody)).toEqual(jsonSchema(tenantsAdmission, agreed.requestBody));
+    expect(jsonSchema(openapi, offered.responses["200"])).toEqual(jsonSchema(tenantsAdmission, agreed.responses["200"]));
+    expect(offered.security).toEqual(tenantsAdmission["security"]);
+    expect(Object.keys(offered.responses)).toEqual(expect.arrayContaining(Object.keys(agreed.responses)));
+  });
+
+  it("is answered as tenants reads it, whatever the answer", async () => {
+    const h = await createHarness();
+    const market = await openedMarket(h, asAdmin(), SHARED_WITH_ALL);
+    const ask = (token: unknown, email: string | null = null, service: TokenOptions | null = asService()) =>
+      call(h, "POST", path, { token: service, body: { token, userEmail: email, emailVerified: email !== null } });
+    const everyone = await shareLink(h, market);
+    const members = await shareLink(h, market, { type: "members" });
+    const profiles = await shareLink(h, market, { type: "profiles", emails: ["ana@example.test"] });
+
+    const answers: Array<[number, string | undefined, Awaited<ReturnType<typeof ask>>]> = [
+      [200, "join", await ask(everyone["token"])],
+      [200, "members_only", await ask(members["token"])],
+      [200, "join", await ask(profiles["token"], "ana@example.test")],
+      [200, "denied", await ask(profiles["token"], "eva@example.test")],
+      [400, undefined, await ask("too-short")],
+      [401, undefined, await ask(everyone["token"], null, null)],
+      [403, undefined, await ask(everyone["token"], null, asService("payments"))],
+      [404, undefined, await ask("x".repeat(43))],
+    ];
+
+    for (const [status, decision, answer] of answers) {
+      expect(answer.status).toBe(status);
+      expect(answer.body?.["decision"]).toBe(decision);
+      expect(responseErrorsIn(tenantsAdmission, path, "POST", status, answer.body), `${status}`).toEqual([]);
+    }
+    await h.app.close();
+  });
+
+  it("allows the bodies the endpoint takes and forbids the ones it refuses", async () => {
+    const h = await createHarness();
+    const token = "x".repeat(43);
+    const valid = { token, userEmail: "ana@example.test", emailVerified: true };
+    const bodies: unknown[] = [
+      valid,
+      { ...valid, userEmail: null, emailVerified: false },
+      { ...valid, userEmail: "" },
+      { ...valid, userEmail: "a".repeat(320) },
+      { ...valid, userEmail: "a".repeat(321) },
+      { ...valid, token: `${token}x` },
+      { ...valid, token: `${"x".repeat(42)}+` },
+      { ...valid, token: null },
+      { ...valid, emailVerified: "true" },
+      { ...valid, emailVerified: null },
+      { ...valid, tenantId: TENANT_A },
+      { token, userEmail: null },
+      { token, emailVerified: false },
+      { userEmail: null, emailVerified: false },
+    ];
+
+    for (const body of bodies) {
+      const allowed = requestErrorsIn(tenantsAdmission, path, "POST", body).length === 0;
+      const answer = await call(h, "POST", path, { token: asService(), body });
+      // No link has this token, so a body that passes ends in 404.
+      expect(answer.status, JSON.stringify(body)).toBe(allowed ? 404 : 400);
+    }
+    await h.app.close();
+  });
 });
 
 describe("contracts/outgoing/trading-market-funding.openapi.yaml", () => {

@@ -4,9 +4,16 @@ The contracts are written first and the code follows them. Tests fail when the t
 
 | File | What it says |
 |---|---|
-| `openapi.yaml` | OpenAPI 3.1: every HTTP endpoint, the bearer JWT scheme, `application/problem+json` errors and their codes, cursor pagination, the answers of opening a market (200, 202, 409, 502, 503) |
+| `openapi.yaml` | OpenAPI 3.1: every HTTP endpoint, the bearer JWT schemes for users and for services, `application/problem+json` errors and their codes, cursor pagination, the answers of opening a market (200, 202, 409, 502, 503), share links with an example of every body |
 | `asyncapi.yaml` | AsyncAPI 3.0: the five events the service publishes (MarketOpened, MarketClosed, MarketResolved, ShareLinkCreated, ShareLinkRevoked) and the three it consumes (TenantCreated, TenantSuspended and TenantReactivated of the tenants service) |
 | `outgoing/trading-market-funding.openapi.yaml` | OpenAPI 3.1: the funding endpoint of trading that markets calls to open a market, with its idempotency rules and what markets does with each answer |
+| `external/tenants-markets-admission.openapi.yaml` | OpenAPI 3.1: what the tenants service expects of `POST /v1/internal/share-links/admission`, which it calls |
+
+The file in `external/` is a byte copy of `contracts/markets-admission.openapi.yaml` on `main` of the repository `tenants`
+(SHA-256 `546b1b9c41dcf4eac2552930b9a84a29a39cffbabc2a4a1329d8ec7bfec1ed65`) and is never edited here. The tests send its
+requests to the endpoint and check the answers against it, so this repository notices a difference on its own. To refresh it,
+download the file again and replace the checksum:
+`gh api -H "Accept: application/vnd.github.raw" repos/RSO-ekipa10/tenants/contents/contracts/markets-admission.openapi.yaml`.
 
 ## For the authors of consuming services
 

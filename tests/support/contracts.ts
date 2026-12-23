@@ -13,6 +13,11 @@ export const openapi = loadSpec("openapi.yaml");
 export const asyncapi = loadSpec("asyncapi.yaml");
 /** What markets expects of trading's funding endpoint (contracts/outgoing). */
 export const tradingFunding = loadSpec("outgoing/trading-market-funding.openapi.yaml");
+/**
+ * What the tenants service expects of the admission endpoint. A copy of its file (origin and checksum in
+ * contracts/README.md): this repository is built alone, and a test against a sibling checkout would never run there.
+ */
+export const tenantsAdmission = loadSpec("external/tenants-markets-admission.openapi.yaml");
 
 function withFormats<T extends Ajv>(ajv: T): T {
   addFormats.default(ajv);
@@ -32,13 +37,23 @@ function violations(ajv: ValidatorFactory, spec: Spec, schema: object, value: un
 
 const schemaRef = (name: string) => ({ $ref: `#/components/schemas/${name}` });
 
-/** Errors of a body against the schema of an operation's response in contracts/openapi.yaml; empty = valid. */
-export function responseErrors(path: string, method: string, status: number, body: unknown): string[] {
-  const declared = openapi["paths"][path]?.[method.toLowerCase()]?.responses?.[String(status)];
+/** Errors of a body against the schema of an operation's response in an OpenAPI file; empty = valid. */
+export function responseErrorsIn(spec: Spec, path: string, method: string, status: number, body: unknown): string[] {
+  const declared = spec["paths"][path]?.[method.toLowerCase()]?.responses?.[String(status)];
   if (!declared) return [`${method} ${path} has no ${status} response in the contract`];
-  const response = declared.$ref ? openapi["components"].responses[String(declared.$ref).split("/").pop()!] : declared;
+  const response = declared.$ref ? spec["components"].responses[String(declared.$ref).split("/").pop()!] : declared;
   const media = response.content?.["application/json"] ?? response.content?.["application/problem+json"];
-  return media ? violations(openapiAjv, openapi, media.schema, body) : [];
+  if (media === undefined) return body === null ? [] : [`${method} ${path} has no body in its ${status} response`];
+  return violations(openapiAjv, spec, media.schema, body);
+}
+
+/** The same for contracts/openapi.yaml. */
+export const responseErrors = (path: string, method: string, status: number, body: unknown): string[] => responseErrorsIn(openapi, path, method, status, body);
+
+/** Errors of a request body against an operation of an OpenAPI file; empty = valid. */
+export function requestErrorsIn(spec: Spec, path: string, method: string, body: unknown): string[] {
+  const media = spec["paths"][path]?.[method.toLowerCase()]?.requestBody?.content?.["application/json"];
+  return media ? violations(openapiAjv, spec, media.schema, body) : [`${method} ${path} takes no JSON body in the contract`];
 }
 
 /** Errors of an event against a schema of contracts/asyncapi.yaml, for example "MarketOpenedEvent". */

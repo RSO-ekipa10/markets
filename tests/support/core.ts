@@ -3,17 +3,23 @@ import { MemoryStore } from "../../src/adapters/memory/memory-store.js";
 import { RuntimeSettingsHolder } from "../../src/adapters/runtime-config.js";
 import { DEFAULT_RUNTIME_SETTINGS } from "../../src/config.js";
 import type { FakeFundingMode } from "../../src/config.js";
+import { randomShareTokens } from "../../src/adapters/system.js";
+import { AdmitShareLink } from "../../src/usecases/admit-share-link.js";
 import { CloseMarket } from "../../src/usecases/close-market.js";
 import { CreateMarket } from "../../src/usecases/create-market.js";
+import { CreateShareLink } from "../../src/usecases/create-share-link.js";
 import { FinishOpening } from "../../src/usecases/finish-opening.js";
 import { GetMarket } from "../../src/usecases/get-market.js";
 import { ListMarkets } from "../../src/usecases/list-markets.js";
+import { ListShareLinks } from "../../src/usecases/list-share-links.js";
+import { LookupSharedMarket } from "../../src/usecases/lookup-shared-market.js";
 import { OpenMarket } from "../../src/usecases/open-market.js";
 import { ChangeTenantStatus } from "../../src/usecases/change-tenant-status.js";
 import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
 import { ResolveMarket } from "../../src/usecases/resolve-market.js";
 import { RetryOpening } from "../../src/usecases/retry-opening.js";
-import type { ChangeTenantStatusUseCase, MarketUseCases, ProvisionTenantUseCase, RetryOpeningUseCase } from "../../src/usecases/use-cases.js";
+import { RevokeShareLink } from "../../src/usecases/revoke-share-link.js";
+import type { ChangeTenantStatusUseCase, MarketUseCases, ProvisionTenantUseCase, RetryOpeningUseCase, ShareLinkUseCases } from "../../src/usecases/use-cases.js";
 import { RecordingLogger, SequentialIds, TENANT_A, TENANT_B, TestClock, organizationName } from "./fakes.js";
 
 export interface CoreOptions {
@@ -39,13 +45,18 @@ export function createCore({ autoProvision = false, fundingMode = "funded" }: Co
 
   const finishOpening = new FinishOpening({ ...shared, funding });
   const retryOpening: RetryOpeningUseCase = new RetryOpening(finishOpening, logger);
-  const useCases: MarketUseCases & { provisionTenant: ProvisionTenantUseCase; changeTenantStatus: ChangeTenantStatusUseCase } = {
+  const useCases: MarketUseCases & ShareLinkUseCases & { provisionTenant: ProvisionTenantUseCase; changeTenantStatus: ChangeTenantStatusUseCase } = {
     createMarket: new CreateMarket(shared, rules),
     listMarkets: new ListMarkets(store),
     getMarket: new GetMarket(store),
     openMarket: new OpenMarket(shared, finishOpening),
     closeMarket: new CloseMarket(shared),
     resolveMarket: new ResolveMarket(shared),
+    createShareLink: new CreateShareLink({ ...shared, tokens: randomShareTokens }),
+    listShareLinks: new ListShareLinks(shared),
+    revokeShareLink: new RevokeShareLink(shared),
+    lookupSharedMarket: new LookupSharedMarket(shared),
+    admitShareLink: new AdmitShareLink(shared),
     provisionTenant: new ProvisionTenant({ store, clock, logger }),
     changeTenantStatus: new ChangeTenantStatus({ store, clock, logger }),
   };

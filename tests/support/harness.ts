@@ -8,10 +8,13 @@ import { responseErrors } from "./contracts.js";
 import { createCore, provisionTenants } from "./core.js";
 import type { CoreOptions } from "./core.js";
 import { TENANT_A, closeTimeIn } from "./fakes.js";
-import { AUDIENCE, ISSUER, createTestKeys } from "./tokens.js";
+import { AUDIENCE, INTERNAL_AUDIENCE, ISSUER, createTestKeys } from "./tokens.js";
 import type { TokenOptions } from "./tokens.js";
 
 type TestKeys = Awaited<ReturnType<typeof createTestKeys>>;
+
+/** The client of the tenants service, which may call the admission endpoint. */
+const TENANTS_CLIENT = "tenants-markets";
 
 // Generating an RSA key pair is the slowest part of a harness, and the tests only need tokens that are really signed
 // and really verified: one pair per test file will do.
@@ -58,6 +61,7 @@ export async function createHarness(options: CoreOptions & { provision?: boolean
     logger: createLogger("info", log.sink),
     useCases: core.useCases,
     auth: { issuer: ISSUER, audience: AUDIENCE, getKey: resolver.getKey, rolesClaim: "realm_access.roles", tenantClaim: "organization" },
+    internal: { audience: INTERNAL_AUDIENCE, clientClaim: "azp", tenantsClientId: TENANTS_CLIENT },
     health: { ping: () => core.store.ping(), isDraining: () => draining, isStarted: () => started },
   });
   await app.ready();
@@ -97,6 +101,9 @@ export const asAdmin = inTenant("tenant-admin", "admin-1");
 export const asTrader = inTenant("trader", "trader-1");
 export const asPlatformAdmin = (sub = "platform-1"): TokenOptions => ({ sub, roles: ["platform-admin"] });
 
+/** A client-credentials token of another service, by default of tenants. */
+export const asService = (client = TENANTS_CLIENT): TokenOptions => ({ sub: `service-account-${client}`, audience: INTERNAL_AUDIENCE, claims: { azp: client } });
+
 export interface CallOptions {
   /** Claims of the bearer token; null sends no Authorization header. Default: a tenant admin of TENANT_A. */
   token?: TokenOptions | null;
@@ -110,8 +117,10 @@ export interface Answer {
   body: Record<string, any> | null;
 }
 
+export type Method = "GET" | "POST" | "DELETE";
+
 /** One request through the application, as a client would send it. */
-export async function call(h: Harness, method: "GET" | "POST", url: string, { token = asAdmin(), body, headers }: CallOptions = {}): Promise<Answer> {
+export async function call(h: Harness, method: Method, url: string, { token = asAdmin(), body, headers }: CallOptions = {}): Promise<Answer> {
   const authorization = token === null ? {} : await h.bearer(token);
   const response = await h.app.inject({
     method,
@@ -169,4 +178,18 @@ export async function openedMarket(h: Harness, token: TokenOptions = asAdmin(), 
 /** A market that is closed. */
 export async function closedMarket(h: Harness, token: TokenOptions = asAdmin()): Promise<Record<string, any>> {
   return transition(h, token, await openedMarket(h, token), "close");
+}
+
+/** For markets whose links the test chooses: every member may share, with every type. */
+export const SHARED_WITH_ALL = { sharing: { whoMayShare: "members", linkTypes: ["members", "profiles", "everyone"] } };
+
+/** Makes a share link through the API and returns the answer with its token. */
+export async function shareLink(
+  h: Harness,
+  market: Record<string, any>,
+  request: Record<string, unknown> = { type: "everyone" },
+  token: TokenOptions = asAdmin(),
+): Promise<Record<string, any>> {
+  h.core.clock.tick();
+  return bodyOfAnswer(await call(h, "POST", `/v1/markets/${market["id"]}/share-links`, { token, body: request }), 201);
 }

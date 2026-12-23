@@ -3,6 +3,8 @@ import type { JWTVerifyGetKey } from "jose";
 
 export const ISSUER = "http://localhost:8081/realms/test";
 export const AUDIENCE = "chance-test";
+/** Of the tokens between services; another one than the users', so that a mix-up shows. */
+export const INTERNAL_AUDIENCE = "chance-test-internal";
 /** The key id in the header of every token the test keys sign. */
 export const KEY_ID = "test-key";
 
@@ -34,7 +36,7 @@ export interface TokenOptions {
    * them. A string is sent as it is.
    */
   organization?: string[] | Record<string, unknown> | string | null;
-  /** Claims merged last, exactly as given: a token of a shape Keycloak would not send. */
+  /** Claims merged last, exactly as given: the e-mail claims, "azp", or a shape Keycloak would not send. */
   claims?: Record<string, unknown>;
 }
 

@@ -2,7 +2,7 @@ import { errors } from "jose";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { TENANT_A } from "../support/fakes.js";
 import { asAdmin, asPlatformAdmin, asTrader, call, createHarness, draftMarket, expectContract, validMarket } from "../support/harness.js";
-import type { Harness } from "../support/harness.js";
+import type { Harness, Method } from "../support/harness.js";
 import type { TokenOptions } from "../support/tokens.js";
 
 let h: Harness;
@@ -16,7 +16,7 @@ afterAll(async () => {
 const OTHER_TENANT = "018f3c1e-7a00-7000-8000-0000000000bb";
 const MARKET_ID = "018f3c1e-7a00-7000-8000-0000000000f1";
 
-type Method = "GET" | "POST";
+const LINKS = `/v1/markets/${MARKET_ID}/share-links`;
 
 interface Endpoint {
   method: Method;
@@ -26,7 +26,7 @@ interface Endpoint {
   body?: unknown;
 }
 
-/** All six markets endpoints, each with a body that passes validation where one is needed. */
+/** The endpoints about a tenant's markets, each with a body that passes validation where one is needed. */
 const allEndpoints = (): Endpoint[] => [
   { method: "GET", url: "/v1/markets", path: "/v1/markets" },
   { method: "GET", url: `/v1/markets/${MARKET_ID}`, path: "/v1/markets/{id}" },
@@ -34,9 +34,13 @@ const allEndpoints = (): Endpoint[] => [
   { method: "POST", url: `/v1/markets/${MARKET_ID}/open`, path: "/v1/markets/{id}/open" },
   { method: "POST", url: `/v1/markets/${MARKET_ID}/close`, path: "/v1/markets/{id}/close" },
   { method: "POST", url: `/v1/markets/${MARKET_ID}/resolve`, path: "/v1/markets/{id}/resolve", body: { outcome: "YES" } },
+  { method: "POST", url: LINKS, path: "/v1/markets/{id}/share-links", body: { type: "members" } },
+  { method: "GET", url: LINKS, path: "/v1/markets/{id}/share-links" },
+  { method: "DELETE", url: `${LINKS}/${MARKET_ID}`, path: "/v1/markets/{id}/share-links/{linkId}" },
 ];
 
-const writeEndpoints = (): Endpoint[] => allEndpoints().filter(({ method }) => method === "POST");
+/** Creating a market and moving it along. Sharing one is up to its policy. */
+const adminEndpoints = (): Endpoint[] => allEndpoints().filter(({ method, url }) => method === "POST" && url !== LINKS);
 
 const send = (endpoint: Endpoint, token?: TokenOptions | null, headers?: Record<string, string>) =>
   call(h, endpoint.method, endpoint.url, {
@@ -216,8 +220,8 @@ describe("a trader", () => {
     expect(await statusOfList(asTrader())).toBe(200);
   });
 
-  it("may not change anything", async () => {
-    for (const endpoint of writeEndpoints()) {
+  it("may not create a market or move one along", async () => {
+    for (const endpoint of adminEndpoints()) {
       const answer = await send(endpoint, asTrader());
       expect(answer.status, endpoint.url).toBe(403);
       expectContract(endpoint.path, endpoint.method, answer);

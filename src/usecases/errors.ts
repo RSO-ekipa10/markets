@@ -127,6 +127,7 @@ const TRANSLATIONS: Record<DomainErrorCode, (error: DomainError) => UseCaseError
   invalid_funding_amount: validation,
   invalid_outcome: validation,
   invalid_sharing: validation,
+  invalid_share_link: validation,
   invalid_tenant_id: validation,
   invalid_transition: (error) => invalidState(error.message),
 };

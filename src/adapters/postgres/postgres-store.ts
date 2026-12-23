@@ -1,7 +1,9 @@
 import pg from "pg";
 import type { CloudEvent } from "../../domain/events.js";
 import type { Market, MarketStatus, Outcome } from "../../domain/market.js";
+import type { ShareLink } from "../../domain/share-link.js";
 import { parseSharing } from "../../domain/sharing.js";
+import type { LinkType } from "../../domain/sharing.js";
 import { isTenantId, tenantSchemaIdentifier } from "../../domain/tenant.js";
 import type {
   InboxRepository,
@@ -11,6 +13,8 @@ import type {
   OutboxRow,
   PendingOpening,
   PendingOpeningRepository,
+  ShareLinkIndex,
+  ShareLinkRepository,
   SharedRepositories,
   Store,
   TenantRegistry,
@@ -272,6 +276,70 @@ function marketsOver(db: Db, tenantId: string): MarketRepository {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Share links
+
+type ShareLinkColumns = {
+  id: string; tenant_id: string; market_id: string; token_hash: string; type: LinkType; emails: string[]; created_by: string;
+  created_at: Date; expires_at: Date | null; revoked_at: Date | null;
+};
+
+const SHARE_LINK_COLUMNS = "id, tenant_id, market_id, token_hash, type, emails, created_by, created_at, expires_at, revoked_at";
+
+const shareLinkOf = (row: ShareLinkColumns): ShareLink => ({
+  id: row.id, tenantId: row.tenant_id, marketId: row.market_id, tokenHash: row.token_hash, type: row.type, emails: row.emails,
+  createdBy: row.created_by, createdAt: row.created_at, expiresAt: row.expires_at, revokedAt: row.revoked_at,
+});
+
+/** Works across tenants, so it finds by the token's hash and by nothing else, and the purge tells a number only. */
+function shareLinkIndexOver(db: Db): ShareLinkIndex {
+  return {
+    async findByTokenHash(tokenHash) {
+      const found = await db.query<ShareLinkColumns>(`SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links WHERE token_hash = $1`, [tokenHash]);
+      const row = found.rows[0];
+      return row === undefined ? null : shareLinkOf(row);
+    },
+    async purgeEnded(olderThan) {
+      // LEAST skips nulls, so a link that is neither revoked nor expiring compares as null and stays. The same expression
+      // is in share_links_ended_idx.
+      return affected(await db.query("DELETE FROM shared.share_links WHERE LEAST(revoked_at, expires_at) < $1", [olderThan]));
+    },
+  };
+}
+
+/** One table holds the links of all tenants, so every statement here names the tenant, always as $1. */
+function shareLinksOver(db: Db, tenantId: string): ShareLinkRepository {
+  return {
+    async insert(link) {
+      if (link.tenantId !== tenantId) throw new Error(`The share link belongs to tenant ${link.tenantId}, not to ${tenantId}`);
+      await db.query(
+        `INSERT INTO shared.share_links (tenant_id, id, market_id, token_hash, type, emails, created_by, created_at, expires_at, revoked_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [tenantId, link.id, link.marketId, link.tokenHash, link.type, link.emails, link.createdBy, link.createdAt, link.expiresAt, link.revokedAt],
+      );
+    },
+    async findById(id) {
+      if (!UUID.test(id)) return null;
+      const found = await db.query<ShareLinkColumns>(`SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+      const row = found.rows[0];
+      return row === undefined ? null : shareLinkOf(row);
+    },
+    async list({ marketId, createdBy, limit, beforeId }) {
+      const found = await db.query<ShareLinkColumns>(
+        `SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links
+          WHERE tenant_id = $1 AND market_id = $2 AND ($3::text IS NULL OR created_by = $3::text) AND ($4::uuid IS NULL OR id < $4::uuid)
+          ORDER BY id DESC LIMIT $5`,
+        [tenantId, marketId, createdBy, beforeId, limit],
+      );
+      return found.rows.map(shareLinkOf);
+    },
+    async revoke(id, at) {
+      const revoked = await db.query("UPDATE shared.share_links SET revoked_at = $3 WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL", [tenantId, id, at]);
+      return affected(revoked) === 1;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // The store
 
 function sharedOver(db: Db, withinTransaction: boolean, logger: Logger): SharedRepositories {
@@ -280,11 +348,12 @@ function sharedOver(db: Db, withinTransaction: boolean, logger: Logger): SharedR
     inbox: inboxOver(db),
     tenants: registryOver(db, withinTransaction, logger),
     pendingOpenings: pendingOpeningsOver(db),
+    shareLinkIndex: shareLinkIndexOver(db),
   };
 }
 
 function tenantOver(db: Db, withinTransaction: boolean, tenantId: string, logger: Logger): TenantRepositories {
-  return { ...sharedOver(db, withinTransaction, logger), markets: marketsOver(db, tenantId) };
+  return { ...sharedOver(db, withinTransaction, logger), markets: marketsOver(db, tenantId), shareLinks: shareLinksOver(db, tenantId) };
 }
 
 export class PostgresStore implements Store {

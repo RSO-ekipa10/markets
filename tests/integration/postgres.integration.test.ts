@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,8 @@ import { OUTBOX_RELAY_LOCK_KEY, PostgresStore, createPool } from "../../src/adap
 import { DomainError } from "../../src/domain/errors.js";
 import { newMarket } from "../../src/domain/market.js";
 import type { Market, MarketRules } from "../../src/domain/market.js";
+import { hashShareToken } from "../../src/domain/share-link.js";
+import type { ShareLink } from "../../src/domain/share-link.js";
 import { TENANT_CREATED_TYPE, tenantSchemaName } from "../../src/domain/tenant.js";
 import { ChangeTenantStatus } from "../../src/usecases/change-tenant-status.js";
 import { CreateMarket } from "../../src/usecases/create-market.js";
@@ -39,7 +41,7 @@ const T4 = "00000000-0000-7000-8000-000000000004";
 const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 
 /** The files of migrations/shared and migrations/tenant. */
-const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql"];
+const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql"];
 const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql"];
 /** The tenant files as they are, for folderWith. */
 const REAL_FILES = Object.fromEntries(TENANT_FILES.map((name) => [name, null]));
@@ -165,7 +167,7 @@ const waitUntil = async (condition: () => boolean): Promise<void> => {
 
 describe("the shared schema", () => {
   it("is created by the first run, which a second run leaves alone", async () => {
-    expect(await tablesIn("shared")).toEqual(["inbox", "outbox", "pending_openings", "schema_migrations", "tenant_registry"]);
+    expect(await tablesIn("shared")).toEqual(["inbox", "outbox", "pending_openings", "schema_migrations", "share_links", "tenant_registry"]);
     expect(await ledgerOf("shared")).toEqual(SHARED_FILES);
 
     expect(await runMigrations(pool, logger)).toEqual({ shared: [], tenants: {} });
@@ -1067,5 +1069,155 @@ describe("tenant status", () => {
     expect(await changer.execute(notice(marketId(721), tenantId, "active", 3))).toBe("stale");
     expect(await statusRow(tenantId)).toEqual({ status: "suspended", status_version: 4 });
     expect(await column("SELECT count(*)::text AS v FROM shared.inbox WHERE consumer = 'tenant-status' AND event_id = ANY($1)", [[marketId(720), marketId(721)]])).toEqual(["2"]);
+  });
+});
+
+describe("the share_links table", () => {
+  const insert = (overrides: Record<string, unknown> = {}): Promise<unknown> => {
+    const row = {
+      id: randomUUID(),
+      tenant_id: T1,
+      market_id: marketId(1),
+      token_hash: hashShareToken(randomUUID()),
+      type: "everyone",
+      emails: [],
+      created_by: "admin-1",
+      created_at: now,
+      expires_at: null,
+      revoked_at: null,
+      ...overrides,
+    };
+    const names = Object.keys(row);
+    return pool.query(`INSERT INTO shared.share_links (${names.join(", ")}) VALUES (${names.map((_, i) => `$${i + 1}`).join(", ")})`, Object.values(row));
+  };
+  const addresses = (count: number): string[] => Array.from({ length: count }, (_, n) => `person${n}@example.test`);
+
+  it("accepts a link of every type and the values at the edges", async () => {
+    await register(T1);
+    expect(await violation(insert())).toBe("none");
+    expect(await violation(insert({ type: "members", expires_at: new Date(now.getTime() + 1), revoked_at: now }))).toBe("none");
+    expect(await violation(insert({ type: "profiles", emails: addresses(1), created_by: "c".repeat(255) }))).toBe("none");
+    expect(await violation(insert({ type: "profiles", emails: addresses(50) }))).toBe("none");
+  });
+
+  it.each([
+    ["a hash that is stored already", { token_hash: "a".repeat(64) }, "23505:share_links_token_hash_key"],
+    ["a token in place of its hash", { token_hash: "t".repeat(43) }, "23514:share_links_token_hash_format"],
+    ["a hash in upper case, which no lookup would find", { token_hash: "A".repeat(64) }, "23514:share_links_token_hash_format"],
+    ["an unknown type", { type: "friends" }, "23514:share_links_type_values"],
+    ["a profiles link without addresses", { type: "profiles" }, "23514:share_links_emails_match_type"],
+    ["a profiles link with 51 addresses", { type: "profiles", emails: addresses(51) }, "23514:share_links_emails_match_type"],
+    ["addresses on a link for everyone", { emails: addresses(1) }, "23514:share_links_emails_match_type"],
+    ["an address with an upper-case letter", { type: "profiles", emails: ["Ana@example.test"] }, "23514:share_links_emails_lower_case"],
+    ["an empty creator", { created_by: "" }, "23514:share_links_created_by_length"],
+    ["an expiry at the moment of creation", { expires_at: now }, "23514:share_links_expires_later"],
+    ["a tenant that is not registered", { tenant_id: "00000000-0000-7000-8000-0000000000fe" }, "23503:share_links_tenant_id_fkey"],
+  ])("refuses %s", async (_what, overrides, expected) => {
+    await register(T1);
+    await insert({ token_hash: "a".repeat(64) }).catch(() => undefined);
+    expect(await violation(insert(overrides))).toBe(expected);
+  });
+});
+
+describe("the store: share links", () => {
+  const MARKET = marketId(1000);
+  let lastLink = 1000;
+  const linkOf = (tenantId: string, patch: Partial<ShareLink> = {}): ShareLink => ({
+    id: marketId(++lastLink),
+    tenantId,
+    marketId: MARKET,
+    tokenHash: hashShareToken(randomUUID()),
+    type: "everyone",
+    emails: [],
+    createdBy: "admin-1",
+    createdAt: now,
+    expiresAt: null,
+    revokedAt: null,
+    ...patch,
+  });
+  const linksOf = async (tenantId: string) => {
+    await register(tenantId);
+    return (await store.forTenant(tenantId))!.repositories.shareLinks;
+  };
+
+  it("round-trips a link, and finds it by the hash of its token", async () => {
+    const links = await linksOf(T1);
+    const link = linkOf(T1, { type: "profiles", emails: ["ana@example.test", "žan@example.test"], expiresAt: new Date(now.getTime() + 86_400_000) });
+
+    await links.insert(link);
+
+    expect(await links.findById(link.id)).toEqual(link);
+    expect(await store.repositories.shareLinkIndex.findByTokenHash(link.tokenHash)).toEqual(link);
+    expect(await store.repositories.shareLinkIndex.findByTokenHash(hashShareToken("another token"))).toBeNull();
+    expect(await links.findById("not-an-id")).toBeNull();
+  });
+
+  it("keeps the links of one tenant out of every call of another, also when both name the same market id", async () => {
+    const [mine, theirs] = [await linksOf(T1), await linksOf(T2)];
+    const link = linkOf(T1);
+    await mine.insert(link);
+
+    expect(await theirs.findById(link.id)).toBeNull();
+    expect(await theirs.list({ marketId: MARKET, createdBy: null, limit: 100, beforeId: null })).toEqual([]);
+    expect(await theirs.revoke(link.id, now)).toBe(false);
+    await expect(theirs.insert(linkOf(T1))).rejects.toThrow("belongs to tenant");
+    expect((await mine.findById(link.id))?.revokedAt).toBeNull();
+  });
+
+  it("lists the links of one market newest first, from a cursor, and only one creator's when asked", async () => {
+    const links = await linksOf(T3);
+    const [first, second, third] = [linkOf(T3), linkOf(T3, { createdBy: "trader-1" }), linkOf(T3)];
+    for (const link of [second, third, first, linkOf(T3, { marketId: marketId(1999) })]) await links.insert(link);
+    const ids = async (query: { createdBy?: string; limit?: number; beforeId?: string }): Promise<string[]> =>
+      (await links.list({ marketId: MARKET, createdBy: null, limit: 10, beforeId: null, ...query })).map((link) => link.id);
+
+    expect(await ids({})).toEqual([third.id, second.id, first.id]);
+    expect(await ids({ limit: 2 })).toEqual([third.id, second.id]);
+    expect(await ids({ beforeId: second.id })).toEqual([first.id]);
+    expect(await ids({ createdBy: "trader-1" })).toEqual([second.id]);
+  });
+
+  it("revokes a link once: of five calls at the same time one gets true, and its time stays", async () => {
+    const links = await linksOf(T1);
+    const link = linkOf(T1);
+    await links.insert(link);
+    const times = [1, 2, 3, 4, 5].map((n) => new Date(now.getTime() + n));
+
+    const answers = await Promise.all(times.map((at) => links.revoke(link.id, at)));
+
+    expect(answers.filter(Boolean)).toHaveLength(1);
+    expect((await links.findById(link.id))?.revokedAt).toEqual(times[answers.indexOf(true)]);
+  });
+
+  it("deletes the links of every tenant that ended more than 30 days ago, addresses included, and keeps the others", async () => {
+    await pool.query("DELETE FROM shared.share_links");
+    const daysAgo = (days: number): Date => new Date(now.getTime() - days * 86_400_000);
+    const createdAt = daysAgo(60);
+    const listed = { type: "profiles", emails: ["ana@example.test"] } as const;
+    const [first, second] = [await linksOf(T1), await linksOf(T2)];
+    const gone = [
+      linkOf(T1, { ...listed, createdAt, revokedAt: daysAgo(31) }),
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(31) }),
+      // Revoked after it had expired: it ended at the expiry.
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(31), revokedAt: daysAgo(1) }),
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(-5), revokedAt: daysAgo(31) }),
+    ];
+    const kept = [
+      linkOf(T1, { ...listed, createdAt }),
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(-5) }),
+      linkOf(T1, { ...listed, createdAt, revokedAt: daysAgo(29) }),
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(29) }),
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(30) }),
+    ];
+    for (const link of [...gone, ...kept]) await first.insert(link);
+    const elsewhere = linkOf(T2, { createdAt, revokedAt: daysAgo(31) });
+    await second.insert(elsewhere);
+    const relay = new OutboxRelay({ store, publisher: new MemoryEventPublisher(), clock: new TestClock(now), logger, pollMs: 50, streamMaxAgeMs: 30 * 86_400_000 });
+
+    await relay.purgeIfDue();
+
+    expect(await column("SELECT id::text AS v FROM shared.share_links ORDER BY id")).toEqual(kept.map(({ id }) => id));
+    for (const { tokenHash } of [...gone, elsewhere]) expect(await store.repositories.shareLinkIndex.findByTokenHash(tokenHash)).toBeNull();
+    expect(logger.lines.at(-1)).toEqual({ level: "info", message: "Deleted share links that ended long ago", fields: { purged: 5 } });
   });
 });

@@ -1,3 +1,4 @@
+import { LINK_KEPT_AFTER_END_MS } from "../../domain/share-link.js";
 import type { Clock, EventPublisher, Logger, OutboxRepository, OutboxRow, Store } from "../../usecases/ports.js";
 import { Poller, growingDelay } from "../poller.js";
 import { inboxRetentionFor } from "../retention.js";
@@ -17,7 +18,7 @@ export interface RelayOptions {
   readonly maxBackoffMs?: number;
   /** How long an inbox entry is kept. Default: the max age and a day (DM-06). */
   readonly inboxRetentionMs?: number;
-  /** Old rows and entries are deleted at most this often. Default 1 hour. */
+  /** Old rows, entries and links are deleted at most this often. Default 1 hour. */
   readonly purgeEveryMs?: number;
 }
 
@@ -34,7 +35,7 @@ const DEFAULTS = { batchSize: 50, maxBackoffMs: 30_000, purgeEveryMs: 3_600_000 
  * no transaction stays open while the broker is slow. The first failure ends the batch, counts an attempt on that row
  * and makes the relay back off. Delivery is at least once (a crash between the publish and the mark publishes the row
  * again): the event id is the deduplication id on the broker and in every consumer. Between polls it also removes published
- * rows and old inbox entries, at most once per purge interval.
+ * rows, old inbox entries and share links that ended long ago, at most once per purge interval.
  */
 export class OutboxRelay {
   private readonly poller = new Poller(() => this.cycle());
@@ -76,20 +77,21 @@ export class OutboxRelay {
   }
 
   /**
-   * Deletes published outbox rows and old inbox entries, unless the last attempt is less than purgeEveryMs ago (the
-   * first call always runs). Returns how many outbox rows went. The attempt counts even when it fails, so a store
-   * that is down is not asked at every poll; when the inbox purge fails, the outbox purge before it still stands.
+   * Deletes published outbox rows, old inbox entries and share links that ended long ago, unless the last attempt is
+   * less than purgeEveryMs ago (the first call always runs). Returns how many outbox rows went. The attempt counts even
+   * when it fails, so a store that is down is not asked at every poll; when one purge fails, those before it still stand.
    */
   async purgeIfDue(): Promise<number> {
     const now = this.options.clock.now().getTime();
     const { keepOutbox, keepInbox, purgeGap } = this.limits;
     if (this.purgedAt !== null && now - this.purgedAt < purgeGap) return 0;
     this.purgedAt = now;
-    const { outbox, inbox } = this.options.store.repositories;
+    const { outbox, inbox, shareLinkIndex } = this.options.store.repositories;
 
     const fromOutbox = await outbox.purgePublished(new Date(now - keepOutbox));
     this.reportDeleted(fromOutbox, "Deleted published events from the outbox");
     this.reportDeleted(await inbox.purge(new Date(now - keepInbox)), "Deleted old entries of the inbox");
+    this.reportDeleted(await shareLinkIndex.purgeEnded(new Date(now - LINK_KEPT_AFTER_END_MS)), "Deleted share links that ended long ago");
     return fromOutbox;
   }
 
@@ -141,7 +143,7 @@ export class OutboxRelay {
     try {
       await this.purgeIfDue();
     } catch (trouble) {
-      this.options.logger.warn({ err: trouble }, "The outbox relay could not delete old published events or inbox entries");
+      this.options.logger.warn({ err: trouble }, "The outbox relay could not delete old published events, inbox entries or share links");
     }
   }
 

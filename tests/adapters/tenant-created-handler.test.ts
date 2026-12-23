@@ -118,7 +118,7 @@ describe("handleTenantMessage", () => {
 
     expect(await deliver(body)).toBe("ack");
 
-    expect(store.snapshot()).toEqual({ tenants: [], tenantStatuses: {}, markets: [], outbox: [], inbox: [], pendingOpenings: [] });
+    expect(store.snapshot()).toEqual(new MemoryStore().snapshot());
     expect(logger.lines.map((line) => line.level)).toEqual(["warn"]);
   });
 

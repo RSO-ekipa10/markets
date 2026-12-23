@@ -5,8 +5,10 @@ import { OutboxRelay } from "../../src/adapters/outbox/relay.js";
 import type { RelayOptions } from "../../src/adapters/outbox/relay.js";
 import { DAY_MS, inboxRetentionFor, streamMaxAgeMs } from "../../src/adapters/retention.js";
 import type { CloudEvent } from "../../src/domain/events.js";
+import { hashShareToken, newShareLink } from "../../src/domain/share-link.js";
+import type { ShareLink } from "../../src/domain/share-link.js";
 import type { Store } from "../../src/usecases/ports.js";
-import { RecordingLogger, TestClock } from "../support/fakes.js";
+import { RecordingLogger, TENANT_A, TestClock } from "../support/fakes.js";
 
 function setup(overrides: Partial<RelayOptions> = {}) {
   const store = new MemoryStore();
@@ -195,7 +197,7 @@ describe("OutboxRelay in the background", () => {
     await add("b");
     await vi.advanceTimersByTimeAsync(100);
     expect(publisher.published).toHaveLength(2);
-    expect(logger.messages("warn")).toContain("The outbox relay could not delete old published events or inbox entries");
+    expect(logger.messages("warn")).toContain("The outbox relay could not delete old published events, inbox entries or share links");
     await relay.stop();
   });
 });
@@ -249,6 +251,40 @@ describe("OutboxRelay purging", () => {
     await relay.purgeIfDue();
     expect(store.snapshot().inbox.map((entry) => entry.eventId)).toEqual(["recent"]);
     expect(logger.messages("info")).toContain("Deleted old entries of the inbox");
+  });
+
+  it("deletes share links 30 days after they ended on the same timer, whatever the stream's max age, and logs their number only", async () => {
+    const { store, relay, clock, logger } = setup();
+    const daysAgo = (days: number): Date => new Date(clock.now().getTime() - days * DAY_MS);
+    const ends: Record<string, Partial<ShareLink>> = {
+      "revoked-31": { revokedAt: daysAgo(31) },
+      "expired-31": { expiresAt: daysAgo(31) },
+      "expired-31-revoked-1": { expiresAt: daysAgo(31), revokedAt: daysAgo(1) },
+      "revoked-29": { revokedAt: daysAgo(29) },
+      "expired-29": { expiresAt: daysAgo(29) },
+      "expires-later": { expiresAt: daysAgo(-1) },
+      "without-end": {},
+    };
+    await store.repositories.tenants.provision(TENANT_A, clock.now());
+    const { shareLinks } = (await store.forTenant(TENANT_A))!.repositories;
+    for (const [id, end] of Object.entries(ends)) {
+      const link = newShareLink({ id, tenantId: TENANT_A, marketId: "m-1", tokenHash: hashShareToken(id), type: "profiles", emails: ["ana@example.test"], createdBy: "admin-1", now: daysAgo(60) });
+      await shareLinks.insert({ ...link, ...end });
+    }
+
+    await relay.purgeIfDue();
+
+    expect(store.snapshot().shareLinks.map((link) => link.id)).toEqual(["revoked-29", "expired-29", "expires-later", "without-end"]);
+    expect(logger.lines).toEqual([{ level: "info", message: "Deleted share links that ended long ago", fields: { purged: 3 } }]);
+
+    // Not at every poll, though two more have ended by now.
+    clock.advanceMs(3_599_000);
+    const purge = vi.spyOn(store.repositories.shareLinkIndex, "purgeEnded");
+    await relay.purgeIfDue();
+    expect(purge).not.toHaveBeenCalled();
+    clock.advanceMs(2 * DAY_MS);
+    await relay.purgeIfDue();
+    expect(store.snapshot().shareLinks.map((link) => link.id)).toEqual(["expires-later", "without-end"]);
   });
 
   it("uses the configured max age, not a fixed one, for outbox rows and for the inbox", async () => {

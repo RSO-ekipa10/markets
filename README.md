@@ -175,7 +175,7 @@ The use cases run against in-memory adapters and the web tests send real signed 
 
 `npm run test:integration` needs a running Docker daemon. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings under concurrency and the database constraints. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
 
-The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does).
+The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does), also with `--set networkPolicy.enabled=true`.
 
 ## Layout
 
@@ -199,6 +199,8 @@ A pull request runs the shared pipeline: lint, type check, tests and the chart. 
 
 The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap and a smoke test, and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`).
 
+With `networkPolicy.enabled` it also installs a NetworkPolicy, which is off by default. The HTTP port then admits only the API gateway and the smoke test of this release, and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port and DNS.
+
 ## What it needs
 
 - **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for up to two minutes, while the probes answer `503`; the chart's startup probe allows 150 seconds.
@@ -213,6 +215,7 @@ The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap a
 Still to come:
 
 - Delivery of the chart into the cluster.
+- Chart: before `networkPolicy.enabled` is switched on, check its labels against the Pods in the cluster, which also needs a policy engine; a label that matches nothing blocks the service.
 - Older `TenantCreated` events: the stream `TENANTS` keeps its events for 30 days by default, so a tenant created earlier has no schema here until its event is published again.
 - The Keycloak client `markets` with its service account, and its secret in `markets-env`.
 - Trading's funding endpoint, which the outgoing contract describes; until it answers, an opening in a cluster stays `opening` or goes back to `draft`.

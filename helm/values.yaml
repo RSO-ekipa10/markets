@@ -96,3 +96,33 @@ runtime:
   MARKET_FUNDING_MAX: "100000"
   # A new market closes at least this long from now (5 minutes).
   MARKET_MIN_LEAD_MS: "300000"
+
+# Closes the Pods to everything but the gateway, and lets them reach only their dependencies. Off by default: it needs a
+# policy engine in the cluster and labels that match the real Pods, as a label that matches nothing blocks the service.
+# The destinations run in the release's namespace; a database outside the cluster would need an ipBlock instead.
+networkPolicy:
+  enabled: false
+  gatewayNamespaceLabels:
+    kubernetes.io/metadata.name: gateway
+  gatewayPodLabels:
+    app.kubernetes.io/name: traefik
+  egress:
+    postgres:
+      podLabels:
+        app.kubernetes.io/name: postgres
+      port: 5432
+    nats:
+      podLabels:
+        app.kubernetes.io/name: nats
+      port: 4222
+    # Signing keys, and the token for trading.
+    keycloak:
+      podLabels:
+        app.kubernetes.io/name: identity
+      port: 8080
+    # The port is trading.port above.
+    trading:
+      podLabels:
+        app.kubernetes.io/name: trading
+    dnsNamespaceLabels:
+      kubernetes.io/metadata.name: kube-system

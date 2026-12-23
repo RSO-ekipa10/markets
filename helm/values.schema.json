@@ -3,9 +3,30 @@
   "title": "Values of the markets chart",
   "type": "object",
   "additionalProperties": false,
-  "required": ["replicaCount", "image", "service", "trading", "env", "runtime", "existingSecret", "resources", "probes", "smokeTest"],
+  "required": ["replicaCount", "image", "service", "trading", "env", "runtime", "networkPolicy", "existingSecret", "resources", "probes", "smokeTest"],
   "definitions": {
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "labels": {
+      "type": "object",
+      "description": "Never empty: an empty selector matches every Pod.",
+      "minProperties": 1,
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "destination": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["podLabels"],
+      "properties": { "podLabels": { "$ref": "#/definitions/labels" } }
+    },
+    "destinationWithPort": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["podLabels", "port"],
+      "properties": {
+        "podLabels": { "$ref": "#/definitions/labels" },
+        "port": { "$ref": "#/definitions/port" }
+      }
+    },
     "digits": { "type": "string", "pattern": "^[0-9]+$" },
     "probe": {
       "type": "object",
@@ -75,6 +96,28 @@
         "MARKET_FUNDING_MIN": { "$ref": "#/definitions/digits" },
         "MARKET_FUNDING_MAX": { "$ref": "#/definitions/digits" },
         "MARKET_MIN_LEAD_MS": { "$ref": "#/definitions/digits" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "gatewayNamespaceLabels", "gatewayPodLabels", "egress"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "gatewayNamespaceLabels": { "$ref": "#/definitions/labels" },
+        "gatewayPodLabels": { "$ref": "#/definitions/labels" },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["postgres", "nats", "keycloak", "trading", "dnsNamespaceLabels"],
+          "properties": {
+            "postgres": { "$ref": "#/definitions/destinationWithPort" },
+            "nats": { "$ref": "#/definitions/destinationWithPort" },
+            "keycloak": { "$ref": "#/definitions/destinationWithPort" },
+            "trading": { "$ref": "#/definitions/destination" },
+            "dnsNamespaceLabels": { "$ref": "#/definitions/labels" }
+          }
+        }
       }
     },
     "probes": {

@@ -40,6 +40,12 @@ export interface AuthConfig {
   audience: string;
   rolesClaim: string;
   tenantClaim: string;
+  /** The audience of the tokens that other services call the internal endpoints with. */
+  internalAudience: string;
+  /** The claim that names the calling client in such a token. */
+  internalClientClaim: string;
+  /** The client of the tenants service, the only one that may ask what a share link allows. */
+  tenantsClientId: string;
 }
 
 /** Trading's internal API. */
@@ -225,12 +231,17 @@ function demand(env: Env, isLocal: boolean, name: string, hint: string, mandator
 function readAuth(env: Env, isLocal: boolean): AuthConfig {
   const need = (name: string, hint: string, local: string): string => demand(env, isLocal, name, hint) ?? local;
   const jwks = need("AUTH_JWKS_URL", "the JWKS URL of the identity provider", LOCAL_AUTH.jwksUrl);
+  const issuer = need("AUTH_ISSUER", "the issuer (iss) of the tokens", LOCAL_AUTH.issuer);
+  const audience = need("AUTH_AUDIENCE", "the audience (aud) of the tokens", LOCAL_AUTH.audience);
   return {
     jwksUrl: env.address("AUTH_JWKS_URL", ["http:", "https:"], jwks) ?? LOCAL_AUTH.jwksUrl,
-    issuer: need("AUTH_ISSUER", "the issuer (iss) of the tokens", LOCAL_AUTH.issuer),
-    audience: need("AUTH_AUDIENCE", "the audience (aud) of the tokens", LOCAL_AUTH.audience),
+    issuer,
+    audience,
     rolesClaim: env.text("AUTH_ROLES_CLAIM") ?? "realm_access.roles",
     tenantClaim: env.text("AUTH_TENANT_CLAIM") ?? "organization",
+    internalAudience: env.text("INTERNAL_AUTH_AUDIENCE") ?? audience,
+    internalClientClaim: env.text("INTERNAL_AUTH_CLIENT_CLAIM") ?? "azp",
+    tenantsClientId: env.text("INTERNAL_AUTH_TENANTS_CLIENT_ID") ?? "tenants-markets",
   };
 }
 

@@ -2,11 +2,13 @@ import { pino } from "pino";
 import type { DestinationStream, Logger } from "pino";
 
 // Secrets can sit at the top of a log object or one level down (an error, a request, a nested option bag).
-const SECRET_FIELDS = ["authorization", "clientSecret", "accessToken"];
+const SECRET_FIELDS = ["authorization", "clientSecret", "accessToken", "token"];
 const REDACTED_PATHS = [
   "req.headers.authorization",
   "req.headers.cookie",
   "headers.authorization",
+  // PostgreSQL repeats the refused row here, and the row of a share link holds e-mail addresses.
+  "err.detail",
   ...SECRET_FIELDS.flatMap((field) => [field, `*.${field}`]),
 ];
 

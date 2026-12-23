@@ -3,6 +3,7 @@ import { MemoryStore } from "../../src/adapters/memory/memory-store.js";
 import type { CloudEvent } from "../../src/domain/events.js";
 import { beginOpening, newMarket } from "../../src/domain/market.js";
 import type { Market, MarketStatus } from "../../src/domain/market.js";
+import { newShareLink } from "../../src/domain/share-link.js";
 import type { MarketListQuery, OutboxMessage, TenantStore } from "../../src/usecases/ports.js";
 import { RecordingLogger, TENANT_A, TENANT_B } from "../support/fakes.js";
 
@@ -85,6 +86,30 @@ describe("MemoryStore tenant registry", () => {
     expect(await tenants.isSuspended(TENANT_A.toUpperCase())).toBe(true);
   });
 
+  it("keeps the last display name it was told, and has none for a tenant without one", async () => {
+    const { tenants } = new MemoryStore().repositories;
+    await tenants.provision(TENANT_A, START);
+    expect(await tenants.displayNameOf(TENANT_A)).toBeNull();
+
+    await tenants.provision(TENANT_A, START, "Acme");
+    await tenants.provision(TENANT_A, START, null);
+    expect(await tenants.displayNameOf(TENANT_A.toUpperCase())).toBe("Acme");
+    await tenants.provision(TENANT_A, START, "Acme 2");
+    expect(await tenants.displayNameOf(TENANT_A)).toBe("Acme 2");
+    expect(await tenants.displayNameOf(TENANT_B)).toBeNull();
+  });
+
+  it("names a registered tenant only while it has no name", async () => {
+    const { tenants } = new MemoryStore().repositories;
+    expect(await tenants.nameIfUnnamed(TENANT_A, "Acme")).toBe(false);
+    await tenants.provision(TENANT_A, START);
+
+    expect(await tenants.nameIfUnnamed(TENANT_A, "Acme")).toBe(true);
+    expect(await tenants.nameIfUnnamed(TENANT_A, "Acme 2")).toBe(false);
+    expect(await tenants.displayNameOf(TENANT_A)).toBe("Acme");
+    expect(await tenants.displayNameOf(TENANT_B)).toBeNull();
+  });
+
   it("refuses a status for a tenant that is not registered, and does not call it suspended", async () => {
     const { tenants } = new MemoryStore().repositories;
 
@@ -165,6 +190,24 @@ describe("MemoryStore markets", () => {
     expect(reread?.question).toBe(QUESTION);
     expect(reread?.closeTime.toISOString()).toBe("2026-11-02T10:00:00.000Z");
     expect(store.snapshot().markets[0]?.question).toBe(QUESTION);
+  });
+
+  it("keeps the share links of two tenants apart: found by token across tenants, by anything else only in their own", async () => {
+    const store = new MemoryStore();
+    const first = await registerTenant(store, TENANT_A);
+    const second = await registerTenant(store, TENANT_B);
+    const link = newShareLink({ id: marketId(1), tenantId: TENANT_A, marketId: marketId(9), tokenHash: "a".repeat(64), type: "everyone", createdBy: "admin-1", now: START });
+    await first.repositories.shareLinks.insert(link);
+
+    await expect(first.repositories.shareLinks.insert({ ...link, id: marketId(2) })).rejects.toThrow("exists already");
+    await expect(second.repositories.shareLinks.insert({ ...link, id: marketId(2), tokenHash: "b".repeat(64) })).rejects.toThrow("belongs to tenant");
+    expect(await store.repositories.shareLinkIndex.findByTokenHash(link.tokenHash)).toEqual(link);
+    expect(await store.repositories.shareLinkIndex.findByTokenHash("c".repeat(64))).toBeNull();
+
+    expect(await second.repositories.shareLinks.findById(link.id)).toBeNull();
+    expect(await second.repositories.shareLinks.list({ marketId: link.marketId, createdBy: null, limit: 10, beforeId: null })).toEqual([]);
+    expect(await second.repositories.shareLinks.revoke(link.id, plus(1))).toBe(false);
+    expect(await first.repositories.shareLinks.findById(link.id)).toEqual(link);
   });
 
   it("snapshot() copies deeply", async () => {

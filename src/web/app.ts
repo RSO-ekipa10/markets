@@ -5,13 +5,14 @@ import { Ajv } from "ajv";
 import type { Options as AjvOptions, SchemaObject } from "ajv";
 import addFormats from "ajv-formats";
 import type { Logger as PinoLogger } from "pino";
-import { authenticate } from "./auth.js";
-import type { AuthOptions } from "./auth.js";
+import { authenticate, authenticateIfPresent, authenticateService } from "./auth.js";
+import type { AuthOptions, ServiceAuthOptions } from "./auth.js";
 import type { UseCases } from "./context.js";
 import { frameworkErrorHandler, keepOutOfCaches, registerProblemHandlers } from "./problems.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import type { HealthChecks } from "./routes/health.js";
 import { registerMarketRoutes } from "./routes/markets.js";
+import { registerShareLinkRoutes } from "./routes/share-links.js";
 
 export interface RegisteredRoute {
   method: string;
@@ -29,6 +30,8 @@ export interface WebDeps {
   logger: PinoLogger;
   useCases: UseCases;
   auth: AuthOptions;
+  /** Tokens of other services: same provider and keys as the users' tokens, their own audience. */
+  internal: Pick<ServiceAuthOptions, "audience" | "clientClaim"> & { tenantsClientId: string };
   health: HealthChecks;
 }
 
@@ -100,6 +103,7 @@ export function buildApp(deps: WebDeps): FastifyInstance {
   allowEmptyJsonBody(app);
   recordRoutes(app);
   app.decorateRequest("auth", null);
+  app.decorateRequest("serviceClient", null);
   correlateRequests(app);
   app.addHook("onSend", (request, reply, payload, done) => {
     keepOutOfCaches(request, reply);
@@ -108,6 +112,14 @@ export function buildApp(deps: WebDeps): FastifyInstance {
 
   registerProblemHandlers(app);
   registerHealthRoutes(app, deps.health);
-  registerMarketRoutes(app, deps.useCases, authenticate(deps.auth));
+  const { auth, internal, useCases } = deps;
+  const authenticateUser = authenticate(auth);
+  registerMarketRoutes(app, useCases, authenticateUser);
+  registerShareLinkRoutes(app, useCases, {
+    authenticate: authenticateUser,
+    authenticateIfPresent: authenticateIfPresent(auth),
+    authenticateService: authenticateService({ issuer: auth.issuer, getKey: auth.getKey, ...internal }),
+    tenantsClientId: internal.tenantsClientId,
+  });
   return app;
 }

@@ -8,8 +8,9 @@ import type { ChangeTenantStatusResult, ChangeTenantStatusUseCase } from "./use-
  * not at all; an error propagates so the delivery is repeated.
  *
  * A suspension may reach this service before TenantCreated (a redelivery can reorder them). The tenant is then
- * registered first, schema included, and the later TenantCreated finds it there and leaves the status alone. Holding
- * the event back until TenantCreated is handled would keep redelivering it with the consumer's one message in flight.
+ * registered first, schema included but without a name; the later TenantCreated finds it there, adds the name and
+ * leaves the status alone. Holding the event back until TenantCreated is handled would keep redelivering it with the
+ * consumer's one message in flight.
  */
 export class ChangeTenantStatus implements ChangeTenantStatusUseCase {
   constructor(private readonly deps: { store: Store; clock: Clock; logger: Logger }) {}

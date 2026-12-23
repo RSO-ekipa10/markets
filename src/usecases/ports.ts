@@ -1,5 +1,6 @@
 import type { CloudEvent } from "../domain/events.js";
 import type { Market, MarketRules, MarketStatus } from "../domain/market.js";
+import type { ShareLink } from "../domain/share-link.js";
 import type { TenantStatus } from "../domain/tenant.js";
 
 // The edge of the use cases: what they ask of the outside world. Adapters supply the implementations (ADR-001).
@@ -14,6 +15,12 @@ export type Clock = { now(): Date };
 export type IdGenerator = {
   /** A fresh UUIDv7. */
   newId(): string;
+};
+
+/** Makes the secret of a share link. */
+export type ShareTokenGenerator = {
+  /** 32 bytes from a cryptographic source, in base64url: 43 characters. */
+  newToken(): string;
 };
 
 /** One log call: structured fields first, then an optional sentence. */
@@ -106,7 +113,31 @@ export type MarketRepository = {
 export type LockOption = { lock: boolean };
 
 // ---------------------------------------------------------------------------------------------------------------
-// Storage shared by all tenants: outbox, inbox, registry, pending openings
+// Storage of one tenant: share links
+
+export type ShareLinkListQuery = {
+  marketId: string;
+  /** Only the links this user made; null lists everybody's. */
+  createdBy: string | null;
+  limit: number;
+  beforeId: string | null;
+};
+
+/**
+ * The links of one tenant. All tenants' links are in one table (see ShareLinkIndex), so the tenant is part of the
+ * repository and not of a call: there is no call that could leave it out.
+ */
+export type ShareLinkRepository = {
+  insert(link: ShareLink): Done;
+  findById(id: string): Promise<ShareLink | null>;
+  /** Newest first, by id descending. */
+  list(filter: ShareLinkListQuery): Promise<ShareLink[]>;
+  /** Of several calls for one link exactly one gets true: the one that revoked it. */
+  revoke(id: string, at: Date): Promise<boolean>;
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Storage shared by all tenants: outbox, inbox, registry, pending openings, share links by token
 
 export type OutboxMessage = {
   /** The event's id, which a broker also uses to drop duplicates. */
@@ -150,9 +181,10 @@ export type InboxRepository = {
 export type TenantRegistry = {
   /**
    * Makes the tenant's schema if absent, applies the tenant migrations it misses and registers the tenant. Repeating
-   * it changes nothing. Use inside a transaction so a rollback leaves neither schema nor registration.
+   * it changes nothing but the name. Use inside a transaction so a rollback leaves neither schema nor registration.
+   * `name` is the organization's display name; without one the stored name stays.
    */
-  provision(tenantId: string, now: Date): Done;
+  provision(tenantId: string, now: Date, name?: string | null): Done;
   isRegistered(id: string): Promise<boolean>;
   /**
    * Moves the tenant to `status` only when `statusVersion` is above the version it holds (DM-04); a late or repeated
@@ -162,12 +194,23 @@ export type TenantRegistry = {
   applyStatus(tenantId: string, status: TenantStatus, statusVersion: number): Promise<boolean>;
   /** True while the tenant is suspended. A tenant that is not registered is not suspended. */
   isSuspended(id: string): Promise<boolean>;
+  /** Null when no event has told it. */
+  displayNameOf(id: string): Promise<string | null>;
+  /** Names a registered tenant that has no name, and says whether it did. A name that is there stays. */
+  nameIfUnnamed(tenantId: string, name: string): Promise<boolean>;
 };
 
-/** A market stuck in "opening" until trading's funding answer is settled. */
+/** What is done with links without knowing their tenant: opening one, for which people bring its token only, and cleaning up. */
+export type ShareLinkIndex = {
+  findByTokenHash(tokenHash: string): Promise<ShareLink | null>;
+  /** Deletes the links of all tenants that were revoked or expired before `olderThan`, whichever came first, and returns how many. */
+  purgeEnded(olderThan: Date): Promise<number>;
+};
+
 /** The ids that tie a pending opening to the request that began it; a retry's event repeats them. */
 type OpeningTrail = { tenantId: string; marketId: string; correlationId: string; causationId: string };
 
+/** A market stuck in "opening" until trading's funding answer is settled. */
 export type PendingOpening = OpeningTrail & {
   /** How many funding calls ended unknown. */
   attempts: number;
@@ -201,10 +244,11 @@ export type PendingOpeningRepository = {
 export type SharedRepositories = {
   outbox: OutboxRepository; inbox: InboxRepository;
   tenants: TenantRegistry; pendingOpenings: PendingOpeningRepository;
+  shareLinkIndex: ShareLinkIndex;
 };
 
-/** One tenant's schema data together with the shared data, usable in a single transaction. */
-export type TenantRepositories = SharedRepositories & { markets: MarketRepository };
+/** One tenant's own data together with the shared data, usable in a single transaction. */
+export type TenantRepositories = SharedRepositories & { markets: MarketRepository; shareLinks: ShareLinkRepository };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Stores
@@ -244,6 +288,8 @@ export type Store = {
 
 /** The services every use case of a request needs. */
 export type UseCaseDeps = { store: Store; clock: Clock; ids: IdGenerator; logger: Logger };
+
+export type ShareLinkDeps = UseCaseDeps & { tokens: ShareTokenGenerator };
 
 /** The opening saga calls trading as well. */
 export type OpeningDeps = UseCaseDeps & { funding: FundingClient };

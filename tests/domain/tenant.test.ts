@@ -83,11 +83,26 @@ describe("readTenantCreated", () => {
   }
   const read = (changes: Record<string, unknown>) => readTenantCreated(message(changes));
 
-  it("keeps the event id and the correlation id, lower-cases the tenant, and drops every other field", () => {
+  it("keeps the event id, the correlation id and the name, lower-cases the tenant, and drops every other field", () => {
     expect(readTenantCreated(message())).toEqual({
       kind: "tenant_created",
-      notice: { eventId: EVENT_ID, eventType: TENANT_CREATED_TYPE, tenantId: LOWER_ID, correlationId: "corr-1" },
+      notice: { eventId: EVENT_ID, eventType: TENANT_CREATED_TYPE, tenantId: LOWER_ID, correlationId: "corr-1", name: "Acme" },
     });
+  });
+
+  it.each([
+    ["surrounded by spaces", "  Društvo Šah \n", "Društvo Šah"],
+    ["of 200 characters, an emoji counting as one", "\u{1F600}".repeat(200), "\u{1F600}".repeat(200)],
+    ["of 201 characters", "a".repeat(201), null],
+    ["of spaces only", "   ", null],
+    ["with a line break inside", "Acme\nInc", null],
+    // PostgreSQL refuses both; the transaction would fail at every delivery and block the tenant for good.
+    ["with a zero byte", "Ac\u0000me", null],
+    ["with half of a surrogate pair", "Acme \ud83d", null],
+    ["that is no text", 42, null],
+    ["that is missing", undefined, null],
+  ])("reads an event with a name %s, and keeps only a name that can be stored and shown", (_what, name, kept) => {
+    expect(read({ data: { tenantId: LOWER_ID, name } })).toMatchObject({ kind: "tenant_created", notice: { name: kept } });
   });
 
   it.each([

@@ -48,8 +48,19 @@ describe("POST /v1/markets", () => {
     });
     expect(created?.["closeTime"]).toBe(validMarket(h)["closeTime"]);
     expect(created?.["createdAt"]).toBe("2026-11-01T10:00:00.000Z");
-    expect(created).not.toHaveProperty("sharing");
+    expect(created?.["sharing"]).toEqual({ whoMayShare: "members", linkTypes: ["members"] });
     expectContract(COLLECTION, "POST", answer);
+  });
+
+  it("stores the sharing policy of the request, each type once and in the fixed order, and returns it with every read", async () => {
+    const answer = await createMarket(validMarket(h, { sharing: { whoMayShare: "admins", linkTypes: ["everyone", "members", "everyone"] } }));
+    expect(answer.status).toBe(201);
+    expectContract(COLLECTION, "POST", answer);
+
+    const policy = { whoMayShare: "admins", linkTypes: ["members", "everyone"] };
+    const read = await call(h, "GET", `${COLLECTION}/${answer.body?.["id"]}`);
+    expect(read.body?.["sharing"]).toEqual(policy);
+    expect((await listMarkets()).body?.["items"][0].sharing).toEqual(policy);
   });
 
   it("stores an empty description when none is sent", async () => {
@@ -122,6 +133,14 @@ describe("POST /v1/markets", () => {
       ["is in the past", { closeTime: "2026-10-01T10:00:00.000Z" }],
       ["is more than 366 days ahead", { closeTime: "2028-01-01T10:00:00.000Z" }],
     ],
+    sharing: [["is null", { sharing: null }]],
+    "sharing.whoMayShare": [["is no group of members", { sharing: { whoMayShare: "everyone" } }]],
+    "sharing.linkTypes": [
+      ["is one type instead of a list", { sharing: { linkTypes: "members" } }],
+      ["is too long a list", { sharing: { linkTypes: ["members", "members", "members", "members"] } }],
+    ],
+    "sharing.linkTypes.1": [["is no type of link", { sharing: { linkTypes: ["members", "friends"] } }]],
+    "sharing.until": [["does not exist", { sharing: { until: "2027-01-01T10:00:00.000Z" } }]],
   };
 
   describe.each(Object.entries(REFUSED_VALUES))("when the %s", (field, cases) => {
@@ -289,6 +308,7 @@ describe("a tenant that is not set up yet", () => {
     eventType: "si.chance.tenants.TenantCreated.v1",
     tenantId: UNPROVISIONED,
     correlationId: null,
+    name: "Acme",
   };
 
   it("answers 503 tenant_not_ready with Retry-After on every endpoint, and creates nothing", async () => {
@@ -300,6 +320,9 @@ describe("a tenant that is not set up yet", () => {
       { method: "POST", url: `${SOME_MARKET}/open`, contractPath: "/v1/markets/{id}/open" },
       { method: "POST", url: `${SOME_MARKET}/close`, contractPath: "/v1/markets/{id}/close" },
       { method: "POST", url: `${SOME_MARKET}/resolve`, contractPath: "/v1/markets/{id}/resolve", body: { outcome: "NO" } },
+      { method: "POST", url: `${SOME_MARKET}/share-links`, contractPath: "/v1/markets/{id}/share-links", body: { type: "members" } },
+      { method: "GET", url: `${SOME_MARKET}/share-links`, contractPath: "/v1/markets/{id}/share-links" },
+      { method: "DELETE", url: `${SOME_MARKET}/share-links/${ABSENT_MARKET}`, contractPath: "/v1/markets/{id}/share-links/{linkId}" },
     ] as const;
 
     for (const endpoint of endpoints) {
@@ -335,7 +358,7 @@ describe("a tenant that is not set up yet", () => {
 describe("a suspended tenant", () => {
   const suspend = (tenantId = TENANT_A) => changeTenantStatus(h.core, tenantId, "suspended", 1);
 
-  it("answers 403 tenant_suspended to create, open, close and resolve, and changes nothing", async () => {
+  it("answers 403 tenant_suspended to create, open, close, resolve and share, and changes nothing", async () => {
     const draft = await draftMarket(h);
     const open = await openedMarket(h);
     const closed = await closedMarket(h);
@@ -346,6 +369,7 @@ describe("a suspended tenant", () => {
       { method: "POST", url: `${COLLECTION}/${draft["id"]}/open`, contractPath: "/v1/markets/{id}/open" },
       { method: "POST", url: `${COLLECTION}/${open["id"]}/close`, contractPath: "/v1/markets/{id}/close" },
       { method: "POST", url: `${COLLECTION}/${closed["id"]}/resolve`, contractPath: "/v1/markets/{id}/resolve", body: { outcome: "YES" } },
+      { method: "POST", url: `${COLLECTION}/${open["id"]}/share-links`, contractPath: "/v1/markets/{id}/share-links", body: { type: "members" } },
     ] as const;
 
     for (const endpoint of endpoints) {

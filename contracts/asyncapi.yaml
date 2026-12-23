@@ -17,15 +17,18 @@ info:
     Delivery
     - Delivery is at least once. The events of one market stay in order: the outbox relay publishes them in the order
       they were written and the stream keeps that order.
-    - Every event has the market's `version` (DM-04). A consumer should apply an event only if its version is newer
-      than the copy it holds, and should deduplicate on the event `id`.
-    - Events contain ids and never the names or e-mail addresses of people (DM-14).
+    - MarketOpened, MarketClosed and MarketResolved have the market's `version` (DM-04). A consumer should apply one only
+      if its version is newer than the copy it holds, and should deduplicate on the event `id`.
+    - ShareLinkCreated and ShareLinkRevoked do not change the market and have no version. A consumer that keeps a copy of
+      the markets acknowledges them and does nothing.
+    - Events contain ids and never the names or e-mail addresses of people (DM-14). The token of a share link is a secret
+      and is in no event.
 
     Consumed events
     - TenantCreated, TenantSuspended and TenantReactivated, from the tenants service (stream `TENANTS`), are read
-      through the durable pull consumer `markets`. TenantCreated creates the tenant's schema in this service. The
-      other two set the tenant's status; a suspended tenant cannot create, open, close or resolve markets (403
-      `tenant_suspended`) while reads keep working.
+      through the durable pull consumer `markets`. TenantCreated creates the tenant's schema in this service and tells
+      the organization's name. The other two set the tenant's status; a suspended tenant cannot create, open, close or
+      resolve markets or make share links (403 `tenant_suspended`) while reads keep working.
 defaultContentType: application/json
 servers:
   nats:
@@ -61,6 +64,24 @@ channels:
     messages:
       MarketResolved:
         $ref: "#/components/messages/MarketResolved"
+  shareLinkCreated:
+    address: chance.markets.ShareLinkCreated.{tenantId}
+    description: A member made a share link of a market
+    parameters:
+      tenantId:
+        description: UUID of the tenant
+    messages:
+      ShareLinkCreated:
+        $ref: "#/components/messages/ShareLinkCreated"
+  shareLinkRevoked:
+    address: chance.markets.ShareLinkRevoked.{tenantId}
+    description: A share link was revoked and opens nothing from now on. A link that expires publishes no event.
+    parameters:
+      tenantId:
+        description: UUID of the tenant
+    messages:
+      ShareLinkRevoked:
+        $ref: "#/components/messages/ShareLinkRevoked"
   tenantCreated:
     address: chance.tenants.TenantCreated.{tenantId}
     description: |
@@ -109,16 +130,26 @@ operations:
     channel:
       $ref: "#/channels/marketResolved"
     summary: Stored in the same transaction that resolves the market
+  publishShareLinkCreated:
+    action: send
+    channel:
+      $ref: "#/channels/shareLinkCreated"
+    summary: Stored in the same transaction as the link
+  publishShareLinkRevoked:
+    action: send
+    channel:
+      $ref: "#/channels/shareLinkRevoked"
+    summary: Stored in the same transaction that revokes the link, so once per link
   receiveTenantCreated:
     action: receive
     channel:
       $ref: "#/channels/tenantCreated"
     summary: Set up the tenant's schema and register the tenant
     description: |
-      A single transaction records the event id in the inbox, so a repeated event changes nothing. It then creates the
-      schema if it is missing, applies all tenant migrations and registers the tenant. The message is acknowledged
-      after the commit. A transient failure is negatively acknowledged with a delay. A malformed event or an unknown
-      type is logged and acknowledged, so that it cannot block the consumer.
+      A single transaction records the event id in the inbox, creates the schema if it is missing, applies all tenant
+      migrations and registers the tenant with its name. A repeated event changes nothing, except that it names a tenant
+      that has no name yet. The message is acknowledged after the commit. A transient failure is negatively acknowledged
+      with a delay. A malformed event or an unknown type is logged and acknowledged, so that it cannot block the consumer.
   receiveTenantSuspended:
     action: receive
     channel:
@@ -162,6 +193,22 @@ components:
         $ref: "#/components/schemas/NatsHeaders"
       payload:
         $ref: "#/components/schemas/MarketResolvedEvent"
+    ShareLinkCreated:
+      name: ShareLinkCreated
+      title: A share link was made
+      contentType: application/json
+      headers:
+        $ref: "#/components/schemas/NatsHeaders"
+      payload:
+        $ref: "#/components/schemas/ShareLinkCreatedEvent"
+    ShareLinkRevoked:
+      name: ShareLinkRevoked
+      title: A share link was revoked
+      contentType: application/json
+      headers:
+        $ref: "#/components/schemas/NatsHeaders"
+      payload:
+        $ref: "#/components/schemas/ShareLinkRevokedEvent"
     TenantCreated:
       name: TenantCreated
       title: A tenant was created (consumed)
@@ -345,6 +392,58 @@ components:
           description: Subject of the tenant admin who resolved the market
         creatorId:
           type: string
+    ShareLinkCreatedData:
+      type: object
+      additionalProperties: false
+      required:
+        - marketId
+        - shareLinkId
+        - actorId
+        - linkType
+        - expiresAt
+      properties:
+        marketId:
+          type: string
+          format: uuid
+        shareLinkId:
+          type: string
+          format: uuid
+          description: Id of the link, which opens nothing. The token is in no event.
+        actorId:
+          type: string
+          description: Subject of the user who made the link
+        linkType:
+          type: string
+          description: "`members`: for the members of the organization. `profiles`: for listed e-mail addresses, which are not in the event. `everyone`: for everybody who has it."
+          enum:
+            - members
+            - profiles
+            - everyone
+        expiresAt:
+          type: [string, "null"]
+          format: date-time
+          description: Null for a link that does not expire
+    ShareLinkRevokedData:
+      type: object
+      additionalProperties: false
+      required:
+        - marketId
+        - shareLinkId
+        - actorId
+        - revokedAt
+      properties:
+        marketId:
+          type: string
+          format: uuid
+        shareLinkId:
+          type: string
+          format: uuid
+        actorId:
+          type: string
+          description: Subject of the user who revoked the link, its maker or a tenant admin
+        revokedAt:
+          type: string
+          format: date-time
     MarketOpenedEvent:
       allOf:
         - $ref: "#/components/schemas/CloudEventEnvelope"
@@ -372,6 +471,24 @@ components:
               const: si.chance.markets.MarketResolved.v1
             data:
               $ref: "#/components/schemas/MarketResolvedData"
+    ShareLinkCreatedEvent:
+      allOf:
+        - $ref: "#/components/schemas/CloudEventEnvelope"
+        - type: object
+          properties:
+            type:
+              const: si.chance.markets.ShareLinkCreated.v1
+            data:
+              $ref: "#/components/schemas/ShareLinkCreatedData"
+    ShareLinkRevokedEvent:
+      allOf:
+        - $ref: "#/components/schemas/CloudEventEnvelope"
+        - type: object
+          properties:
+            type:
+              const: si.chance.markets.ShareLinkRevoked.v1
+            data:
+              $ref: "#/components/schemas/ShareLinkRevokedData"
     TenantCreatedEvent:
       type: object
       description: |
@@ -406,6 +523,11 @@ components:
               type: string
               format: uuid
               description: If present it has to equal `tenantid`. Otherwise the event is malformed and skipped.
+            name:
+              type: string
+              description: |
+                Display name of the organization, shown to people who open a share link. A name that is missing, empty or
+                longer than 200 characters is not kept; the tenant is set up all the same.
     TenantSuspendedEvent:
       type: object
       description: |

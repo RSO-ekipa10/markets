@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,17 +14,27 @@ import { OutboxRelay } from "../../src/adapters/outbox/relay.js";
 import { MIGRATIONS_DIRS, provisionTenantSchema, runMigrations } from "../../src/adapters/postgres/migrate.js";
 import type { MigrationFolders } from "../../src/adapters/postgres/migrate.js";
 import { OUTBOX_RELAY_LOCK_KEY, PostgresStore, createPool } from "../../src/adapters/postgres/postgres-store.js";
+import { randomShareTokens } from "../../src/adapters/system.js";
 import { DomainError } from "../../src/domain/errors.js";
 import { newMarket } from "../../src/domain/market.js";
 import type { Market, MarketRules } from "../../src/domain/market.js";
+import { hashShareToken } from "../../src/domain/share-link.js";
+import type { ShareLink } from "../../src/domain/share-link.js";
 import { TENANT_CREATED_TYPE, tenantSchemaName } from "../../src/domain/tenant.js";
+import { AdmitShareLink } from "../../src/usecases/admit-share-link.js";
 import { ChangeTenantStatus } from "../../src/usecases/change-tenant-status.js";
 import { CreateMarket } from "../../src/usecases/create-market.js";
+import { CreateShareLink } from "../../src/usecases/create-share-link.js";
 import { FinishOpening } from "../../src/usecases/finish-opening.js";
+import { ListShareLinks } from "../../src/usecases/list-share-links.js";
+import { LookupSharedMarket } from "../../src/usecases/lookup-shared-market.js";
 import { OpenMarket } from "../../src/usecases/open-market.js";
+import type { Store } from "../../src/usecases/ports.js";
 import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
 import { RetryOpening } from "../../src/usecases/retry-opening.js";
+import { RevokeShareLink } from "../../src/usecases/revoke-share-link.js";
 import { RecordingLogger, TestClock, actor } from "../support/fakes.js";
+import { failingOutboxFor } from "../usecases/core.js";
 
 // Needs a running Docker daemon: `npm run test:integration`. Not part of `npm test`.
 
@@ -37,6 +47,12 @@ const T2 = "00000000-0000-7000-8000-000000000002";
 const T3 = "00000000-0000-7000-8000-000000000003";
 const T4 = "00000000-0000-7000-8000-000000000004";
 const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
+
+/** The files of migrations/shared and migrations/tenant. */
+const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql"];
+const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql"];
+/** The tenant files as they are, for folderWith. */
+const REAL_FILES = Object.fromEntries(TENANT_FILES.map((name) => [name, null]));
 
 let container: StartedPostgreSqlContainer;
 let pool: pg.Pool;
@@ -159,15 +175,15 @@ const waitUntil = async (condition: () => boolean): Promise<void> => {
 
 describe("the shared schema", () => {
   it("is created by the first run, which a second run leaves alone", async () => {
-    expect(await tablesIn("shared")).toEqual(["inbox", "outbox", "pending_openings", "schema_migrations", "tenant_registry"]);
-    expect(await ledgerOf("shared")).toEqual(["001_init.sql", "002_tenant_status.sql"]);
+    expect(await tablesIn("shared")).toEqual(["inbox", "outbox", "pending_openings", "schema_migrations", "share_links", "tenant_registry"]);
+    expect(await ledgerOf("shared")).toEqual(SHARED_FILES);
 
     expect(await runMigrations(pool, logger)).toEqual({ shared: [], tenants: {} });
   });
 
   it("records the sha256 of every file it applied", async () => {
     const sums = await Promise.all(
-      ["001_init.sql", "002_tenant_status.sql"].map(async (name) => createHash("sha256").update(await readFile(new URL(name, MIGRATIONS_DIRS.shared), "utf8")).digest("hex")),
+      SHARED_FILES.map(async (name) => createHash("sha256").update(await readFile(new URL(name, MIGRATIONS_DIRS.shared), "utf8")).digest("hex")),
     );
     expect(await column("SELECT checksum AS v FROM shared.schema_migrations ORDER BY version")).toEqual(sums);
   });
@@ -201,9 +217,14 @@ describe("the shared schema", () => {
       pool.query("UPDATE shared.tenant_registry SET status = $1, status_version = $2 WHERE tenant_id = $3", [status, version, T4]);
     expect(await violation(status("frozen", 1))).toBe("23514:tenant_registry_status_valid");
     expect(await violation(status("suspended", -1))).toBe("23514:tenant_registry_status_version_nonnegative");
+
+    const named = (name: string): Promise<unknown> => pool.query("UPDATE shared.tenant_registry SET name = $1 WHERE tenant_id = $2", [name, T4]);
+    expect(await violation(named(""))).toBe("23514:tenant_registry_name_length");
+    expect(await violation(named("a".repeat(201)))).toBe("23514:tenant_registry_name_length");
+    expect(await violation(named("🎲".repeat(200)))).toBe("none");
   });
 
-  it("gives a tenant that was registered before the status columns existed the status active at version 0", async () => {
+  it("gives a tenant that was registered before the status and name columns existed the status active at version 0 and no name", async () => {
     const old = await freshDatabase("beforestatus");
     const first = await mkdtemp(join(scratch, "shared-"));
     await copyFile(fileURLToPath(new URL("001_init.sql", MIGRATIONS_DIRS.shared)), join(first, "001_init.sql"));
@@ -212,8 +233,8 @@ describe("the shared schema", () => {
 
     await runMigrations(old, logger);
 
-    const rows = await old.query("SELECT status, status_version FROM shared.tenant_registry WHERE tenant_id = $1", [T4]);
-    expect(rows.rows).toEqual([{ status: "active", status_version: 0 }]);
+    const rows = await old.query("SELECT status, status_version, name FROM shared.tenant_registry WHERE tenant_id = $1", [T4]);
+    expect(rows.rows).toEqual([{ status: "active", status_version: 0, name: null }]);
   });
 
   it("refuses a file that was changed after it was applied, and runs nothing", async () => {
@@ -231,8 +252,8 @@ describe("the shared schema", () => {
     const empty = await freshDatabase("race");
     const reports = await Promise.all([1, 2, 3, 4].map(() => runMigrations(empty, logger)));
 
-    expect(reports.map((report) => report.shared.length).sort()).toEqual([0, 0, 0, 2]);
-    expect(await ledgerOf("shared", empty)).toEqual(["001_init.sql", "002_tenant_status.sql"]);
+    expect(reports.map((report) => report.shared.length).sort()).toEqual([0, 0, 0, SHARED_FILES.length]);
+    expect(await ledgerOf("shared", empty)).toEqual(SHARED_FILES);
   });
 
   it("rolls a failing file back with its whole schema and leaves the lock free", async () => {
@@ -243,17 +264,17 @@ describe("the shared schema", () => {
     await expect(runMigrations(empty, logger, { ...MIGRATIONS_DIRS, shared: pathToFileURL(`${broken}/`) })).rejects.toThrow("division by zero");
     expect(await column("SELECT table_name AS v FROM information_schema.tables WHERE table_name = 'half'")).toEqual([]);
     // The advisory lock went with the failed run, so the real files can run at once.
-    expect((await runMigrations(empty, logger)).shared).toEqual(["001_init.sql", "002_tenant_status.sql"]);
+    expect((await runMigrations(empty, logger)).shared).toEqual(SHARED_FILES);
   });
 });
 
 describe("tenant schemas", () => {
   it("are created, migrated and registered by provisionTenantSchema, once", async () => {
-    expect(await provision(T1)).toEqual(["001_init.sql"]);
+    expect(await provision(T1)).toEqual(TENANT_FILES);
 
     const schema = tenantSchemaName(T1);
     expect(await tablesIn(schema)).toEqual(["markets", "schema_migrations"]);
-    expect(await ledgerOf(schema)).toEqual(["001_init.sql"]);
+    expect(await ledgerOf(schema)).toEqual(TENANT_FILES);
     expect(await column("SELECT schema_name AS v FROM shared.tenant_registry WHERE tenant_id = $1", [T1])).toEqual([schema]);
 
     expect(await provision(T1)).toEqual([]);
@@ -296,8 +317,8 @@ describe("tenant schemas", () => {
   it("are provisioned once when two transactions provision the same tenant at the same time", async () => {
     const applied = await Promise.all([provision(T3), provision(T3)]);
 
-    expect(applied.map((files) => files.length).sort()).toEqual([0, 1]);
-    expect(await ledgerOf(tenantSchemaName(T3))).toEqual(["001_init.sql"]);
+    expect(applied.map((files) => files.length).sort()).toEqual([0, TENANT_FILES.length]);
+    expect(await ledgerOf(tenantSchemaName(T3))).toEqual(TENANT_FILES);
   });
 
   it("refuse a file that was changed after it was applied", async () => {
@@ -314,31 +335,57 @@ describe("tenant schemas", () => {
     await runMigrations(database, logger);
     await inTransaction((client) => provisionTenantSchema(client, T1, now, logger), database);
     await inTransaction((client) => provisionTenantSchema(client, T2, now, logger), database);
-    const newer = await folderWith({ "001_init.sql": null, "003_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
+    const newer = await folderWith({ ...REAL_FILES, "900_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
 
     const report = await runMigrations(database, logger, { ...MIGRATIONS_DIRS, tenant: newer });
 
-    expect(report.tenants).toEqual({ [tenantSchemaName(T1)]: ["003_add_note.sql"], [tenantSchemaName(T2)]: ["003_add_note.sql"] });
+    expect(report.tenants).toEqual({ [tenantSchemaName(T1)]: ["900_add_note.sql"], [tenantSchemaName(T2)]: ["900_add_note.sql"] });
     // A tenant that arrives afterwards starts at the latest version, in the order of the numbers.
     expect(await inTransaction((client) => provisionTenantSchema(client, T3, now, logger, { ...MIGRATIONS_DIRS, tenant: newer }), database)).toEqual([
-      "001_init.sql",
-      "003_add_note.sql",
+      ...TENANT_FILES,
+      "900_add_note.sql",
     ]);
-    expect(await ledgerOf(tenantSchemaName(T3), database)).toEqual(["001_init.sql", "003_add_note.sql"]);
+    expect(await ledgerOf(tenantSchemaName(T3), database)).toEqual([...TENANT_FILES, "900_add_note.sql"]);
   });
 
   it("run file 1000 after file 999, though it sorts first as text", async () => {
     const database = await freshDatabase("numeric_order");
     await runMigrations(database, logger);
     const folder = await folderWith({
-      "001_init.sql": null,
+      ...REAL_FILES,
       "999_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n",
       "1000_index_note.sql": "CREATE INDEX markets_note ON markets (note);\n",
     });
 
     const applied = await inTransaction((client) => provisionTenantSchema(client, T1, now, logger, { ...MIGRATIONS_DIRS, tenant: folder }), database);
 
-    expect(applied).toEqual(["001_init.sql", "999_add_note.sql", "1000_index_note.sql"]);
+    expect(applied).toEqual([...TENANT_FILES, "999_add_note.sql", "1000_index_note.sql"]);
+  });
+});
+
+describe("the sharing policy of a market", () => {
+  it("is members sharing with members for a market that is older than the policies, and for one the version before inserts", async () => {
+    const database = await freshDatabase("before_sharing");
+    const before = { ...MIGRATIONS_DIRS, tenant: await folderWith({ "001_init.sql": null }) };
+    await runMigrations(database, logger, before);
+    await inTransaction((client) => provisionTenantSchema(client, T1, now, logger, before), database);
+    const insertAsBefore = (id: string): Promise<unknown> =>
+      database.query(
+        `INSERT INTO "${tenantSchemaName(T1)}".markets (id, tenant_id, question, close_time, starting_price, funding_amount, created_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 0.4, 500, 'admin-1', $4, $4)`,
+        [id, T1, TERMS.question, now],
+      );
+    await insertAsBefore(marketId(1));
+
+    const upgraded = new PostgresStore(database, logger);
+    const tenant = await upgraded.forTenant(T1);
+    await insertAsBefore(marketId(2));
+
+    const markets = await tenant!.repositories.markets.list({ statuses: ["draft"], limit: 10, beforeId: null });
+    expect(markets.map(({ id, sharing }) => [id, sharing])).toEqual([
+      [marketId(2), { whoMayShare: "members", linkTypes: ["members"] }],
+      [marketId(1), { whoMayShare: "members", linkTypes: ["members"] }],
+    ]);
   });
 });
 
@@ -348,29 +395,29 @@ describe("a tenant schema on first use", () => {
     await runMigrations(database, logger);
     const oldPod = new PostgresStore(database, logger);
     await oldPod.transaction((repositories) => repositories.tenants.provision(T1, now));
-    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(["001_init.sql"]);
+    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(TENANT_FILES);
 
-    const newer = await folderWith({ "001_init.sql": null, "003_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
+    const newer = await folderWith({ ...REAL_FILES, "900_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
     const newPodLog = new RecordingLogger();
     const newPod = new PostgresStore(database, newPodLog, { ...MIGRATIONS_DIRS, tenant: newer });
 
     // Two requests at once: the schema is migrated once.
     expect(await Promise.all([newPod.forTenant(T1), newPod.forTenant(T1)])).toEqual([expect.anything(), expect.anything()]);
-    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(["001_init.sql", "003_add_note.sql"]);
+    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual([...TENANT_FILES, "900_add_note.sql"]);
     expect(newPodLog.messages("info").filter((message) => message === "Applied a migration")).toHaveLength(1);
 
     // Take the file's record away: a store that checked again would apply it again.
-    await database.query(`DELETE FROM "${tenantSchemaName(T1)}".schema_migrations WHERE version = '003_add_note.sql'`);
+    await database.query(`DELETE FROM "${tenantSchemaName(T1)}".schema_migrations WHERE version = '900_add_note.sql'`);
     await database.query(`ALTER TABLE "${tenantSchemaName(T1)}".markets DROP COLUMN note`);
     await newPod.forTenant(T1);
-    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(["001_init.sql"]);
+    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(TENANT_FILES);
   });
 
   it("does not migrate a tenant that is not registered, and repeats a check that failed", async () => {
     const database = await freshDatabase("first_use_failing");
     await runMigrations(database, logger);
     await new PostgresStore(database, logger).transaction((repositories) => repositories.tenants.provision(T1, now));
-    const broken = await folderWith({ "001_init.sql": null, "002_broken.sql": "SELECT * FROM no_such_table;\n" });
+    const broken = await folderWith({ ...REAL_FILES, "900_broken.sql": "SELECT * FROM no_such_table;\n" });
     const store = new PostgresStore(database, logger, { ...MIGRATIONS_DIRS, tenant: broken });
 
     expect(await store.forTenant(T2)).toBeNull();
@@ -932,7 +979,7 @@ describe("the use cases over PostgreSQL", () => {
 
   it("provisions a tenant from one TenantCreated notice, also when it is delivered twice at once", async () => {
     const provisioning = new ProvisionTenant({ store, clock: new TestClock(now), logger });
-    const notice = { eventId: marketId(700), eventType: "si.chance.tenants.TenantCreated.v1", tenantId: "00000000-0000-7000-8000-0000000000a1", correlationId: null };
+    const notice = { eventId: marketId(700), eventType: "si.chance.tenants.TenantCreated.v1", tenantId: "00000000-0000-7000-8000-0000000000a1", correlationId: null, name: "Acme" };
 
     const results = await Promise.all([provisioning.execute(notice), provisioning.execute(notice)]);
 
@@ -949,7 +996,7 @@ describe("the use cases over PostgreSQL", () => {
     await pool.query(`CREATE TABLE "${schema}".schema_migrations (version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`);
     await pool.query(`INSERT INTO "${schema}".schema_migrations (version, checksum) VALUES ('001_init.sql', 'other')`);
     const provisioning = new ProvisionTenant({ store, clock: new TestClock(now), logger });
-    const notice = { eventId: marketId(701), eventType: "si.chance.tenants.TenantCreated.v1", tenantId, correlationId: "c" };
+    const notice = { eventId: marketId(701), eventType: "si.chance.tenants.TenantCreated.v1", tenantId, correlationId: "c", name: null };
 
     await expect(provisioning.execute(notice)).rejects.toThrow("was changed after it was applied");
 
@@ -1018,7 +1065,7 @@ describe("tenant status", () => {
     expect(await schemaExists(tenantSchemaName(B4))).toBe(true);
     expect(await statusRow(B4)).toEqual({ status: "suspended", status_version: 1 });
 
-    const created = { eventId: marketId(711), eventType: TENANT_CREATED_TYPE, tenantId: B4, correlationId: null };
+    const created = { eventId: marketId(711), eventType: TENANT_CREATED_TYPE, tenantId: B4, correlationId: null, name: "Acme" };
     expect(await new ProvisionTenant({ store, clock: new TestClock(now), logger }).execute(created)).toBe("provisioned");
     expect(await statusRow(B4)).toEqual({ status: "suspended", status_version: 1 });
     expect(await column("SELECT count(*)::text AS v FROM shared.tenant_registry WHERE tenant_id = $1", [B4])).toEqual(["1"]);
@@ -1035,5 +1082,311 @@ describe("tenant status", () => {
     expect(await changer.execute(notice(marketId(721), tenantId, "active", 3))).toBe("stale");
     expect(await statusRow(tenantId)).toEqual({ status: "suspended", status_version: 4 });
     expect(await column("SELECT count(*)::text AS v FROM shared.inbox WHERE consumer = 'tenant-status' AND event_id = ANY($1)", [[marketId(720), marketId(721)]])).toEqual(["2"]);
+  });
+});
+
+describe("tenant names", () => {
+  const C1 = "00000000-0000-7000-8000-0000000000c1";
+  const C2 = "00000000-0000-7000-8000-0000000000c2";
+  const nameOf = (tenantId: string): Promise<string | null> => store.repositories.tenants.displayNameOf(tenantId);
+  const named = (tenantId: string, name?: string): Promise<void> => store.transaction((repositories) => repositories.tenants.provision(tenantId, now, name));
+
+  it("are stored with the registration, and a provisioning without a name takes none away", async () => {
+    await named(C1.toUpperCase(), "Društvo Žabci 🐸");
+    expect(await nameOf(C1)).toBe("Društvo Žabci 🐸");
+    expect(await nameOf(C1.toUpperCase())).toBe("Društvo Žabci 🐸");
+
+    await named(C1);
+    expect(await nameOf(C1)).toBe("Društvo Žabci 🐸");
+  });
+
+  it("are added by TenantCreated to a tenant that its suspension registered", async () => {
+    const suspension = { eventId: marketId(730), eventType: "si.chance.tenants.TenantSuspended.v1", tenantId: C2, correlationId: null, status: "suspended" as const, statusVersion: 1 };
+    await new ChangeTenantStatus({ store, clock: new TestClock(now), logger }).execute(suspension);
+    expect(await nameOf(C2)).toBeNull();
+
+    await new ProvisionTenant({ store, clock: new TestClock(now), logger }).execute({ eventId: marketId(731), eventType: TENANT_CREATED_TYPE, tenantId: C2, correlationId: null, name: "Acme" });
+    expect(await nameOf(C2)).toBe("Acme");
+  });
+
+  it("are added by a repeat of a TenantCreated that was handled before names were kept, once and with nothing else", async () => {
+    const database = await freshDatabase("before_names");
+    const shared = await mkdtemp(join(scratch, "shared-"));
+    for (const name of SHARED_FILES.filter((file) => file !== "004_tenant_names.sql")) await copyFile(fileURLToPath(new URL(name, MIGRATIONS_DIRS.shared)), join(shared, name));
+    await runMigrations(database, logger, { ...MIGRATIONS_DIRS, shared: pathToFileURL(`${shared}/`) });
+    const upgraded = new PostgresStore(database, logger);
+    const provisioning = new ProvisionTenant({ store: upgraded, clock: new TestClock(now), logger });
+    const created = { eventId: marketId(732), eventType: TENANT_CREATED_TYPE, tenantId: C1, correlationId: null, name: "Acme" };
+    // Without a name nothing touches the column, which is not there yet: this is what the version before did.
+    expect(await provisioning.execute({ ...created, name: null })).toBe("provisioned");
+    await runMigrations(database, logger);
+    expect(await upgraded.repositories.tenants.displayNameOf(C1)).toBeNull();
+    const rest = async () => (await database.query("SELECT (SELECT json_agg(i) FROM shared.inbox i) AS inbox, (SELECT count(*) FROM shared.outbox) AS outbox, created_at, status FROM shared.tenant_registry")).rows;
+    const before = await rest();
+
+    const results = await Promise.all([provisioning.execute(created), provisioning.execute(created)]);
+
+    expect(results.sort()).toEqual(["duplicate", "named"]);
+    expect(await upgraded.repositories.tenants.displayNameOf(C1)).toBe("Acme");
+    expect(await provisioning.execute({ ...created, name: "Acme before" })).toBe("duplicate");
+    expect(await upgraded.repositories.tenants.displayNameOf(C1)).toBe("Acme");
+    expect(await rest()).toEqual(before);
+  });
+
+  it("are null for a tenant nobody registered and for text that is no tenant id", async () => {
+    expect(await store.repositories.tenants.nameIfUnnamed("00000000-0000-7000-8000-0000000000fe", "Acme")).toBe(false);
+    expect(await nameOf("00000000-0000-7000-8000-0000000000fe")).toBeNull();
+    expect(await nameOf("acme")).toBeNull();
+  });
+});
+
+describe("the share_links table", () => {
+  const insert = (overrides: Record<string, unknown> = {}): Promise<unknown> => {
+    const row = {
+      id: randomUUID(),
+      tenant_id: T1,
+      market_id: marketId(1),
+      token_hash: hashShareToken(randomUUID()),
+      type: "everyone",
+      emails: [],
+      created_by: "admin-1",
+      created_at: now,
+      expires_at: null,
+      revoked_at: null,
+      ...overrides,
+    };
+    const names = Object.keys(row);
+    return pool.query(`INSERT INTO shared.share_links (${names.join(", ")}) VALUES (${names.map((_, i) => `$${i + 1}`).join(", ")})`, Object.values(row));
+  };
+  const addresses = (count: number): string[] => Array.from({ length: count }, (_, n) => `person${n}@example.test`);
+
+  it("accepts a link of every type and the values at the edges", async () => {
+    await register(T1);
+    expect(await violation(insert())).toBe("none");
+    expect(await violation(insert({ type: "members", expires_at: new Date(now.getTime() + 1), revoked_at: now }))).toBe("none");
+    expect(await violation(insert({ type: "profiles", emails: addresses(1), created_by: "c".repeat(255) }))).toBe("none");
+    expect(await violation(insert({ type: "profiles", emails: addresses(50) }))).toBe("none");
+  });
+
+  it.each([
+    ["a hash that is stored already", { token_hash: "a".repeat(64) }, "23505:share_links_token_hash_key"],
+    ["a token in place of its hash", { token_hash: "t".repeat(43) }, "23514:share_links_token_hash_format"],
+    ["a hash in upper case, which no lookup would find", { token_hash: "A".repeat(64) }, "23514:share_links_token_hash_format"],
+    ["an unknown type", { type: "friends" }, "23514:share_links_type_values"],
+    ["a profiles link without addresses", { type: "profiles" }, "23514:share_links_emails_match_type"],
+    ["a profiles link with 51 addresses", { type: "profiles", emails: addresses(51) }, "23514:share_links_emails_match_type"],
+    ["addresses on a link for everyone", { emails: addresses(1) }, "23514:share_links_emails_match_type"],
+    ["an address with an upper-case letter", { type: "profiles", emails: ["Ana@example.test"] }, "23514:share_links_emails_lower_case"],
+    ["an empty creator", { created_by: "" }, "23514:share_links_created_by_length"],
+    ["an expiry at the moment of creation", { expires_at: now }, "23514:share_links_expires_later"],
+    ["a tenant that is not registered", { tenant_id: "00000000-0000-7000-8000-0000000000fe" }, "23503:share_links_tenant_id_fkey"],
+  ])("refuses %s", async (_what, overrides, expected) => {
+    await register(T1);
+    await insert({ token_hash: "a".repeat(64) }).catch(() => undefined);
+    expect(await violation(insert(overrides))).toBe(expected);
+  });
+});
+
+describe("the store: share links", () => {
+  const MARKET = marketId(1000);
+  let lastLink = 1000;
+  const linkOf = (tenantId: string, patch: Partial<ShareLink> = {}): ShareLink => ({
+    id: marketId(++lastLink),
+    tenantId,
+    marketId: MARKET,
+    tokenHash: hashShareToken(randomUUID()),
+    type: "everyone",
+    emails: [],
+    createdBy: "admin-1",
+    createdAt: now,
+    expiresAt: null,
+    revokedAt: null,
+    ...patch,
+  });
+  const linksOf = async (tenantId: string) => {
+    await register(tenantId);
+    return (await store.forTenant(tenantId))!.repositories.shareLinks;
+  };
+
+  it("round-trips a link, and finds it by the hash of its token", async () => {
+    const links = await linksOf(T1);
+    const link = linkOf(T1, { type: "profiles", emails: ["ana@example.test", "žan@example.test"], expiresAt: new Date(now.getTime() + 86_400_000) });
+
+    await links.insert(link);
+
+    expect(await links.findById(link.id)).toEqual(link);
+    expect(await store.repositories.shareLinkIndex.findByTokenHash(link.tokenHash)).toEqual(link);
+    expect(await store.repositories.shareLinkIndex.findByTokenHash(hashShareToken("another token"))).toBeNull();
+    expect(await links.findById("not-an-id")).toBeNull();
+  });
+
+  it("keeps the links of one tenant out of every call of another, also when both name the same market id", async () => {
+    const [mine, theirs] = [await linksOf(T1), await linksOf(T2)];
+    const link = linkOf(T1);
+    await mine.insert(link);
+
+    expect(await theirs.findById(link.id)).toBeNull();
+    expect(await theirs.list({ marketId: MARKET, createdBy: null, limit: 100, beforeId: null })).toEqual([]);
+    expect(await theirs.revoke(link.id, now)).toBe(false);
+    await expect(theirs.insert(linkOf(T1))).rejects.toThrow("belongs to tenant");
+    expect((await mine.findById(link.id))?.revokedAt).toBeNull();
+  });
+
+  it("lists the links of one market newest first, from a cursor, and only one creator's when asked", async () => {
+    const links = await linksOf(T3);
+    const [first, second, third] = [linkOf(T3), linkOf(T3, { createdBy: "trader-1" }), linkOf(T3)];
+    for (const link of [second, third, first, linkOf(T3, { marketId: marketId(1999) })]) await links.insert(link);
+    const ids = async (query: { createdBy?: string; limit?: number; beforeId?: string }): Promise<string[]> =>
+      (await links.list({ marketId: MARKET, createdBy: null, limit: 10, beforeId: null, ...query })).map((link) => link.id);
+
+    expect(await ids({})).toEqual([third.id, second.id, first.id]);
+    expect(await ids({ limit: 2 })).toEqual([third.id, second.id]);
+    expect(await ids({ beforeId: second.id })).toEqual([first.id]);
+    expect(await ids({ createdBy: "trader-1" })).toEqual([second.id]);
+  });
+
+  it("revokes a link once: of five calls at the same time one gets true, and its time stays", async () => {
+    const links = await linksOf(T1);
+    const link = linkOf(T1);
+    await links.insert(link);
+    const times = [1, 2, 3, 4, 5].map((n) => new Date(now.getTime() + n));
+
+    const answers = await Promise.all(times.map((at) => links.revoke(link.id, at)));
+
+    expect(answers.filter(Boolean)).toHaveLength(1);
+    expect((await links.findById(link.id))?.revokedAt).toEqual(times[answers.indexOf(true)]);
+  });
+
+  it("deletes the links of every tenant that ended more than 30 days ago, addresses included, and keeps the others", async () => {
+    await pool.query("DELETE FROM shared.share_links");
+    const daysAgo = (days: number): Date => new Date(now.getTime() - days * 86_400_000);
+    const createdAt = daysAgo(60);
+    const listed = { type: "profiles", emails: ["ana@example.test"] } as const;
+    const [first, second] = [await linksOf(T1), await linksOf(T2)];
+    const gone = [
+      linkOf(T1, { ...listed, createdAt, revokedAt: daysAgo(31) }),
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(31) }),
+      // Revoked after it had expired: it ended at the expiry.
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(31), revokedAt: daysAgo(1) }),
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(-5), revokedAt: daysAgo(31) }),
+    ];
+    const kept = [
+      linkOf(T1, { ...listed, createdAt }),
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(-5) }),
+      linkOf(T1, { ...listed, createdAt, revokedAt: daysAgo(29) }),
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(29) }),
+      linkOf(T1, { ...listed, createdAt, expiresAt: daysAgo(30) }),
+    ];
+    for (const link of [...gone, ...kept]) await first.insert(link);
+    const elsewhere = linkOf(T2, { createdAt, revokedAt: daysAgo(31) });
+    await second.insert(elsewhere);
+    const relay = new OutboxRelay({ store, publisher: new MemoryEventPublisher(), clock: new TestClock(now), logger, pollMs: 50, streamMaxAgeMs: 30 * 86_400_000 });
+
+    await relay.purgeIfDue();
+
+    expect(await column("SELECT id::text AS v FROM shared.share_links ORDER BY id")).toEqual(kept.map(({ id }) => id));
+    for (const { tokenHash } of [...gone, elsewhere]) expect(await store.repositories.shareLinkIndex.findByTokenHash(tokenHash)).toBeNull();
+    expect(logger.lines.at(-1)).toEqual({ level: "info", message: "Deleted share links that ended long ago", fields: { purged: 5 } });
+  });
+});
+
+describe("sharing over PostgreSQL", () => {
+  const D1 = "00000000-0000-7000-8000-0000000000d1";
+  const D2 = "00000000-0000-7000-8000-0000000000d2";
+  const [admin, stranger] = [actor("admin-1", "tenant-admin", D1), actor("admin-1", "tenant-admin", D2)];
+  let lastId = 2000;
+
+  function services(over: Store = store) {
+    const deps = { store: over, clock: new TestClock(now), ids: { newId: (): string => marketId(++lastId) }, logger };
+    return {
+      create: new CreateMarket(deps, { current: () => RULES }),
+      open: new OpenMarket(deps, new FinishOpening({ ...deps, funding: new FakeFundingClient("funded") })),
+      share: new CreateShareLink({ ...deps, tokens: randomShareTokens }),
+      list: new ListShareLinks(deps),
+      revoke: new RevokeShareLink(deps),
+      lookup: new LookupSharedMarket(deps),
+      admit: new AdmitShareLink(deps),
+    };
+  }
+
+  async function sharedMarket(app: ReturnType<typeof services>): Promise<Market> {
+    for (const [tenantId, name] of [[D1, "Acme"], [D2, "Globex"]] as const) await store.transaction((repositories) => repositories.tenants.provision(tenantId, now, name));
+    const { id } = await app.create.execute({ actor: admin, ...TERMS, sharing: { whoMayShare: "admins", linkTypes: ["everyone", "profiles"] } });
+    return (await app.open.execute({ actor: admin, marketId: id })).market;
+  }
+
+  const eventsOf = (id: string): Promise<string[]> => column("SELECT type AS v FROM shared.outbox WHERE aggregate_id = $1 AND type LIKE '%ShareLink%' ORDER BY id", [id]);
+
+  it("stores the policy of a market with it, and keeps it through the transitions", async () => {
+    const market = await sharedMarket(services());
+
+    const stored = await (await store.forTenant(D1))!.repositories.markets.findById(market.id);
+
+    expect(stored).toMatchObject({ status: "open", sharing: { whoMayShare: "admins", linkTypes: ["profiles", "everyone"] } });
+  });
+
+  it("takes a link from its making to its end: made, opened, admitted, revoked, opening nothing", async () => {
+    const app = services();
+    const market = await sharedMarket(app);
+
+    const { token, link } = await app.share.execute({ actor: admin, marketId: market.id, type: "everyone" });
+    expect(await app.lookup.execute({ token, visitor: null })).toMatchObject({ market: { id: market.id }, organization: { alias: D1, name: "Acme" }, next: ["sign_in"] });
+    expect(await app.admit.execute({ token, userEmail: null, emailVerified: false })).toEqual({ decision: "join", linkType: "everyone", tenantId: D1, marketId: market.id });
+
+    const revocation = { actor: admin, marketId: market.id, linkId: link.id };
+    await Promise.all([app.revoke.execute(revocation), app.revoke.execute(revocation)]);
+    await expect(app.lookup.execute({ token, visitor: null })).rejects.toMatchObject({ kind: "not_found" });
+    await expect(app.admit.execute({ token, userEmail: null, emailVerified: false })).rejects.toMatchObject({ kind: "not_found" });
+    // Two calls revoked it, and there is one event of it.
+    expect(await eventsOf(market.id)).toEqual(["si.chance.markets.ShareLinkCreated.v1", "si.chance.markets.ShareLinkRevoked.v1"]);
+  });
+
+  it("goes on showing the market of a suspended organization, and offers a join or a trade only once it is active again", async () => {
+    const app = services();
+    const market = await sharedMarket(app);
+    const { token } = await app.share.execute({ actor: admin, marketId: market.id, type: "everyone" });
+    const nextOf = async (tenantId: string) =>
+      (await app.lookup.execute({ token, visitor: { tenantId, role: "trader", email: null, emailVerified: false } })).next;
+
+    await store.transaction((repositories) => repositories.tenants.applyStatus(D1, "suspended", 1));
+    expect([await nextOf(D1), await nextOf(D2)]).toEqual([[], []]);
+
+    await store.transaction((repositories) => repositories.tenants.applyStatus(D1, "active", 2));
+    expect([await nextOf(D1), await nextOf(D2)]).toEqual([["trade"], ["join"]]);
+  });
+
+  it("gives an admin of another organization no way to a market's links, whose ids and market id are known to them", async () => {
+    const app = services();
+    const market = await sharedMarket(app);
+    const { token, link } = await app.share.execute({ actor: admin, marketId: market.id, type: "everyone" });
+
+    await expect(app.share.execute({ actor: stranger, marketId: market.id, type: "everyone" })).rejects.toMatchObject({ kind: "not_found" });
+    await expect(app.list.execute({ actor: stranger, marketId: market.id })).rejects.toMatchObject({ kind: "not_found" });
+    await expect(app.revoke.execute({ actor: stranger, marketId: market.id, linkId: link.id })).rejects.toMatchObject({ kind: "not_found" });
+
+    expect((await app.list.execute({ actor: admin, marketId: market.id })).items).toMatchObject([{ id: link.id, status: "active" }]);
+    await expect(app.lookup.execute({ token, visitor: null })).resolves.toBeDefined();
+  });
+
+  it("writes link and event together: without room for the event there is no link", async () => {
+    const market = await sharedMarket(services());
+    const app = services(failingOutboxFor(store, market.id));
+
+    await expect(app.share.execute({ actor: admin, marketId: market.id, type: "everyone" })).rejects.toThrow("store error");
+
+    expect(await column("SELECT id::text AS v FROM shared.share_links WHERE market_id = $1", [market.id])).toEqual([]);
+    expect(await eventsOf(market.id)).toEqual([]);
+  });
+
+  it("keeps the token out of every table and the hash and the addresses out of the outbox", async () => {
+    const app = services();
+    const market = await sharedMarket(app);
+
+    const { token } = await app.share.execute({ actor: admin, marketId: market.id, type: "profiles", emails: ["ana@example.test"] });
+
+    const rowsWith = (table: string, text: string): Promise<string[]> => column(`SELECT count(*)::text AS v FROM ${table} AS t WHERE position($1 in t::text) > 0`, [text]);
+    for (const table of await tablesIn("shared")) expect(await rowsWith(`shared.${table}`, token), table).toEqual(["0"]);
+    expect(await rowsWith("shared.share_links", hashShareToken(token))).toEqual(["1"]);
+    for (const secret of [hashShareToken(token), "ana@example.test"]) expect(await rowsWith("shared.outbox", secret)).toEqual(["0"]);
   });
 });

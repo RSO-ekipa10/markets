@@ -1,5 +1,7 @@
 import { DomainError } from "./errors.js";
 import type { DomainErrorCode } from "./errors.js";
+import { parseSharing } from "./sharing.js";
+import type { SharingInput, SharingPolicy } from "./sharing.js";
 
 // A tenant's market (SVC-MKT) as plain data plus the rules that change it. Nothing here reads a clock, makes an id or
 // does I/O: the use cases hand in whatever is needed.
@@ -20,6 +22,8 @@ type Terms = Readonly<{
   startingPrice: number;
   /** Credits the creator pays to open the market, a positive whole number. */
   fundingAmount: number;
+  /** Who may make share links of the market, and of which types. */
+  sharing: SharingPolicy;
 }>;
 
 /** Where the market is in its life, and who moved it there. */
@@ -209,6 +213,7 @@ export type NewMarketInput = {
   id: string; tenantId: string; createdBy: string; now: Date;
   question: string; description?: string | undefined; closeTime: string;
   startingPrice: number; fundingAmount: number;
+  sharing?: SharingInput | undefined;
 };
 
 /** Checks the fields the creator chose, in the order of the request body, so the first problem found is the one reported. */
@@ -219,6 +224,7 @@ function checkTerms(raw: NewMarketInput, rules: MarketRules): Terms {
     closeTime: validateCloseTime(raw.closeTime, raw.now, rules.minLeadMs),
     startingPrice: validateStartingPrice(raw.startingPrice),
     fundingAmount: validateFundingAmount(raw.fundingAmount, rules),
+    sharing: parseSharing(raw.sharing),
   };
 }
 

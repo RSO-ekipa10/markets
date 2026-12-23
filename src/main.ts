@@ -11,24 +11,29 @@ import { runMigrations } from "./adapters/postgres/migrate.js";
 import { PostgresStore, createPool } from "./adapters/postgres/postgres-store.js";
 import { RuntimeConfigWatcher, RuntimeSettingsHolder, applySettings } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
-import { randomIds, systemClock } from "./adapters/system.js";
+import { randomIds, randomShareTokens, systemClock } from "./adapters/system.js";
 import { ClientCredentialsTokenProvider } from "./adapters/trading/token-provider.js";
 import { TradingFundingClient } from "./adapters/trading/trading-funding-client.js";
 import type { Config } from "./config.js";
 import { ConfigError, keycloakTokenUrl, loadConfig, runtimeKeysInEnv, runtimeSettingsOf, worstFundingCallMs } from "./config.js";
 import { createLogger } from "./logger.js";
 import { createShutdown, registerShutdownSignals } from "./shutdown.js";
+import { AdmitShareLink } from "./usecases/admit-share-link.js";
 import { CloseMarket } from "./usecases/close-market.js";
 import { CreateMarket } from "./usecases/create-market.js";
+import { CreateShareLink } from "./usecases/create-share-link.js";
 import { FinishOpening } from "./usecases/finish-opening.js";
 import { GetMarket } from "./usecases/get-market.js";
 import { ListMarkets } from "./usecases/list-markets.js";
+import { ListShareLinks } from "./usecases/list-share-links.js";
+import { LookupSharedMarket } from "./usecases/lookup-shared-market.js";
 import { ChangeTenantStatus } from "./usecases/change-tenant-status.js";
 import { OpenMarket } from "./usecases/open-market.js";
 import { ProvisionTenant } from "./usecases/provision-tenant.js";
 import type { EventPublisher, FundingClient, Logger, Store } from "./usecases/ports.js";
 import { ResolveMarket } from "./usecases/resolve-market.js";
 import { RetryOpening } from "./usecases/retry-opening.js";
+import { RevokeShareLink } from "./usecases/revoke-share-link.js";
 import { buildApp } from "./web/app.js";
 
 const MIGRATION_ATTEMPTS = 20;
@@ -151,6 +156,11 @@ async function main(): Promise<void> {
       openMarket: new OpenMarket(deps, finishOpening),
       closeMarket: new CloseMarket(deps),
       resolveMarket: new ResolveMarket(deps),
+      createShareLink: new CreateShareLink({ ...deps, tokens: randomShareTokens }),
+      listShareLinks: new ListShareLinks(deps),
+      revokeShareLink: new RevokeShareLink(deps),
+      lookupSharedMarket: new LookupSharedMarket(deps),
+      admitShareLink: new AdmitShareLink(deps),
     },
     auth: {
       getKey: createRemoteJWKSet(new URL(auth.jwksUrl), { timeoutDuration: 3000 }),
@@ -159,6 +169,7 @@ async function main(): Promise<void> {
       rolesClaim: auth.rolesClaim,
       tenantClaim: auth.tenantClaim,
     },
+    internal: { audience: auth.internalAudience, clientClaim: auth.internalClientClaim, tenantsClientId: auth.tenantsClientId },
     health: { ping: () => store.ping(), isDraining: () => draining, isStarted: () => started },
   });
 

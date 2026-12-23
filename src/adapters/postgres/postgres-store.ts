@@ -1,6 +1,9 @@
 import pg from "pg";
 import type { CloudEvent } from "../../domain/events.js";
 import type { Market, MarketStatus, Outcome } from "../../domain/market.js";
+import type { ShareLink } from "../../domain/share-link.js";
+import { parseSharing } from "../../domain/sharing.js";
+import type { LinkType } from "../../domain/sharing.js";
 import { isTenantId, tenantSchemaIdentifier } from "../../domain/tenant.js";
 import type {
   InboxRepository,
@@ -10,6 +13,8 @@ import type {
   OutboxRow,
   PendingOpening,
   PendingOpeningRepository,
+  ShareLinkIndex,
+  ShareLinkRepository,
   SharedRepositories,
   Store,
   TenantRegistry,
@@ -107,9 +112,11 @@ function inboxOver(db: Db): InboxRepository {
 /** `provision` creates a schema and takes a transaction-bound lock, so it only works on a connection inside a transaction. */
 function registryOver(db: Db, withinTransaction: boolean, logger: Logger): TenantRegistry {
   const registry: TenantRegistry = {
-    async provision(tenantId, now) {
+    async provision(tenantId, now, name = null) {
       if (!withinTransaction) throw new Error("A tenant is provisioned inside a transaction only");
       await provisionTenantSchema(db, tenantId, now, logger);
+      // Apart from the registration, which may be older: a suspension registers a tenant before its name is known.
+      if (name !== null) await db.query("UPDATE shared.tenant_registry SET name = $2 WHERE tenant_id = $1", [tenantId.toLowerCase(), name]);
     },
     async isRegistered(id) {
       if (!isTenantId(id)) return false;
@@ -130,6 +137,14 @@ function registryOver(db: Db, withinTransaction: boolean, logger: Logger): Tenan
       if (!isTenantId(id)) return false;
       const found = await db.query<{ status: string }>("SELECT status FROM shared.tenant_registry WHERE tenant_id = $1", [id.toLowerCase()]);
       return found.rows[0]?.status === "suspended";
+    },
+    async displayNameOf(id) {
+      if (!isTenantId(id)) return null;
+      const found = await db.query<{ name: string | null }>("SELECT name FROM shared.tenant_registry WHERE tenant_id = $1", [id.toLowerCase()]);
+      return found.rows[0]?.name ?? null;
+    },
+    async nameIfUnnamed(tenantId, name) {
+      return affected(await db.query("UPDATE shared.tenant_registry SET name = $2 WHERE tenant_id = $1 AND name IS NULL", [tenantId.toLowerCase(), name])) === 1;
     },
   };
   return registry;
@@ -203,13 +218,14 @@ type MarketColumns = {
   starting_price: string;
   funding_amount: number; status: MarketStatus; outcome: Outcome | null; version: number; created_by: string;
   created_at: Date; updated_at: Date; opened_at: Date | null; closed_at: Date | null; closed_by: string | null;
-  resolved_at: Date | null; resolved_by: string | null;
+  resolved_at: Date | null; resolved_by: string | null; sharing_who: string; sharing_link_types: string[];
 };
 
 /** Every column of the table in insert order; `valuesOf` below lists the values in the same order. */
 const MARKET_COLUMNS = [
   "id", "tenant_id", "question", "description", "close_time", "starting_price", "funding_amount", "status", "outcome",
   "version", "created_by", "created_at", "updated_at", "opened_at", "closed_at", "closed_by", "resolved_at", "resolved_by",
+  "sharing_who", "sharing_link_types",
 ] as const;
 
 const SELECT_LIST = MARKET_COLUMNS.join(", ");
@@ -218,6 +234,7 @@ const PLACEHOLDERS = MARKET_COLUMNS.map((_, index) => `$${index + 1}`).join(", "
 const valuesOf = (m: Market): unknown[] => [
   m.id, m.tenantId, m.question, m.description, m.closeTime, m.startingPrice, m.fundingAmount, m.status, m.outcome,
   m.version, m.createdBy, m.createdAt, m.updatedAt, m.openedAt, m.closedAt, m.closedBy, m.resolvedAt, m.resolvedBy,
+  m.sharing.whoMayShare, m.sharing.linkTypes,
 ];
 
 const marketOf = (row: MarketColumns): Market => ({
@@ -225,6 +242,7 @@ const marketOf = (row: MarketColumns): Market => ({
   startingPrice: Number(row.starting_price), fundingAmount: row.funding_amount, status: row.status, outcome: row.outcome,
   version: row.version, createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
   openedAt: row.opened_at, closedAt: row.closed_at, closedBy: row.closed_by, resolvedAt: row.resolved_at, resolvedBy: row.resolved_by,
+  sharing: parseSharing({ whoMayShare: row.sharing_who, linkTypes: row.sharing_link_types }),
 });
 
 function marketsOver(db: Db, tenantId: string): MarketRepository {
@@ -268,6 +286,70 @@ function marketsOver(db: Db, tenantId: string): MarketRepository {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Share links
+
+type ShareLinkColumns = {
+  id: string; tenant_id: string; market_id: string; token_hash: string; type: LinkType; emails: string[]; created_by: string;
+  created_at: Date; expires_at: Date | null; revoked_at: Date | null;
+};
+
+const SHARE_LINK_COLUMNS = "id, tenant_id, market_id, token_hash, type, emails, created_by, created_at, expires_at, revoked_at";
+
+const shareLinkOf = (row: ShareLinkColumns): ShareLink => ({
+  id: row.id, tenantId: row.tenant_id, marketId: row.market_id, tokenHash: row.token_hash, type: row.type, emails: row.emails,
+  createdBy: row.created_by, createdAt: row.created_at, expiresAt: row.expires_at, revokedAt: row.revoked_at,
+});
+
+/** Works across tenants, so it finds by the token's hash and by nothing else, and the purge tells a number only. */
+function shareLinkIndexOver(db: Db): ShareLinkIndex {
+  return {
+    async findByTokenHash(tokenHash) {
+      const found = await db.query<ShareLinkColumns>(`SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links WHERE token_hash = $1`, [tokenHash]);
+      const row = found.rows[0];
+      return row === undefined ? null : shareLinkOf(row);
+    },
+    async purgeEnded(olderThan) {
+      // LEAST skips nulls, so a link that is neither revoked nor expiring compares as null and stays. The same expression
+      // is in share_links_ended_idx.
+      return affected(await db.query("DELETE FROM shared.share_links WHERE LEAST(revoked_at, expires_at) < $1", [olderThan]));
+    },
+  };
+}
+
+/** One table holds the links of all tenants, so every statement here names the tenant, always as $1. */
+function shareLinksOver(db: Db, tenantId: string): ShareLinkRepository {
+  return {
+    async insert(link) {
+      if (link.tenantId !== tenantId) throw new Error(`The share link belongs to tenant ${link.tenantId}, not to ${tenantId}`);
+      await db.query(
+        `INSERT INTO shared.share_links (tenant_id, id, market_id, token_hash, type, emails, created_by, created_at, expires_at, revoked_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [tenantId, link.id, link.marketId, link.tokenHash, link.type, link.emails, link.createdBy, link.createdAt, link.expiresAt, link.revokedAt],
+      );
+    },
+    async findById(id) {
+      if (!UUID.test(id)) return null;
+      const found = await db.query<ShareLinkColumns>(`SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+      const row = found.rows[0];
+      return row === undefined ? null : shareLinkOf(row);
+    },
+    async list({ marketId, createdBy, limit, beforeId }) {
+      const found = await db.query<ShareLinkColumns>(
+        `SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links
+          WHERE tenant_id = $1 AND market_id = $2 AND ($3::text IS NULL OR created_by = $3::text) AND ($4::uuid IS NULL OR id < $4::uuid)
+          ORDER BY id DESC LIMIT $5`,
+        [tenantId, marketId, createdBy, beforeId, limit],
+      );
+      return found.rows.map(shareLinkOf);
+    },
+    async revoke(id, at) {
+      const revoked = await db.query("UPDATE shared.share_links SET revoked_at = $3 WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL", [tenantId, id, at]);
+      return affected(revoked) === 1;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // The store
 
 function sharedOver(db: Db, withinTransaction: boolean, logger: Logger): SharedRepositories {
@@ -276,11 +358,12 @@ function sharedOver(db: Db, withinTransaction: boolean, logger: Logger): SharedR
     inbox: inboxOver(db),
     tenants: registryOver(db, withinTransaction, logger),
     pendingOpenings: pendingOpeningsOver(db),
+    shareLinkIndex: shareLinkIndexOver(db),
   };
 }
 
 function tenantOver(db: Db, withinTransaction: boolean, tenantId: string, logger: Logger): TenantRepositories {
-  return { ...sharedOver(db, withinTransaction, logger), markets: marketsOver(db, tenantId) };
+  return { ...sharedOver(db, withinTransaction, logger), markets: marketsOver(db, tenantId), shareLinks: shareLinksOver(db, tenantId) };
 }
 
 export class PostgresStore implements Store {

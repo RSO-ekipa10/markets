@@ -14,22 +14,37 @@ export interface AuthContext {
   roles: readonly string[];
   /** The organization alias of the token, or null when it names none. */
   tenantId: string | null;
+  email: string | null;
+  /** True only for the claim `email_verified: true`; without it the address is what somebody typed. */
+  emailVerified: boolean;
 }
 
-export interface AuthOptions {
+/** What every token is checked against. */
+export interface TokenChecks {
   issuer: string;
   audience: string;
   /** Finds the key that signed a token: the identity provider's JWKS in production, a local key in tests. */
   getKey: JWTVerifyGetKey;
+}
+
+export interface AuthOptions extends TokenChecks {
   /** Dot path to the realm roles inside the token, e.g. "realm_access.roles". */
   rolesClaim: string;
   /** Dot path to the organization claim, e.g. "organization". */
   tenantClaim: string;
 }
 
+export interface ServiceAuthOptions extends TokenChecks {
+  /** Dot path to the client a service token was issued to, e.g. "azp". */
+  clientClaim: string;
+}
+
 declare module "fastify" {
   interface FastifyRequest {
+    /** The user behind the request; null on the internal endpoints and for a visitor who has not signed in. */
     auth: AuthContext | null;
+    /** The client id of a service's token; null outside the internal endpoints. */
+    serviceClient: string | null;
     correlationId: string;
   }
 }
@@ -147,10 +162,13 @@ function contextOf(userId: string, payload: JWTPayload, options: AuthOptions): A
   const organization = organizationIn(payload, options.tenantClaim);
   // A realm role named like a tenant role is dropped: only the organization's group can grant one.
   const realmRoles = strings(claimAt(payload, options.rolesClaim)).filter((role) => !isTenantRole(role));
+  const { email, email_verified: verified } = payload;
   return {
     userId,
     roles: [...realmRoles, ...tenantRoleFrom(organization?.groups ?? [])],
     tenantId: organization?.alias ?? null,
+    email: typeof email === "string" ? email : null,
+    emailVerified: verified === true,
   };
 }
 
@@ -168,15 +186,19 @@ function bearerTokenOf(header: string | undefined): string {
   return token;
 }
 
-/** onRequest hook: verifies the bearer token (signature, issuer, audience, and an exp that must be present) and puts the caller on the request. */
-export function authenticate(options: AuthOptions) {
-  const getKey = tagFetchFailures(options.getKey);
+/** A hook that Fastify awaits: whatever it throws becomes the answer. */
+export type RequestHook = (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
 
-  async function verified(token: string, request: FastifyRequest): Promise<JWTPayload> {
+/** Checks the bearer token of a request (signature, issuer, audience, and an exp that must be present) and returns its claims. */
+function tokenVerifier(checks: TokenChecks): (request: FastifyRequest) => Promise<JWTPayload> {
+  const getKey = tagFetchFailures(checks.getKey);
+
+  return async (request) => {
+    const token = bearerTokenOf(request.headers.authorization);
     try {
       const { payload } = await jwtVerify(token, getKey, {
-        issuer: options.issuer,
-        audience: options.audience,
+        issuer: checks.issuer,
+        audience: checks.audience,
         algorithms: ACCEPTED_ALGORITHMS,
         // A token without exp would otherwise never expire.
         requiredClaims: ["exp"],
@@ -190,15 +212,40 @@ export function authenticate(options: AuthOptions) {
       request.log.info({ reason: failure instanceof Error ? failure.name : "unknown" }, "A token was rejected");
       throw unauthorized("The token is not valid");
     }
-  }
+  };
+}
 
-  return async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const payload = await verified(bearerTokenOf(request.headers.authorization), request);
+/** onRequest hook: verifies the user's token and puts the caller on the request. */
+export function authenticate(options: AuthOptions): RequestHook {
+  const verify = tokenVerifier(options);
+  return async (request, reply) => {
+    const payload = await verify(request);
     if (!payload.sub) throw unauthorized("The token has no subject");
 
     const auth = contextOf(payload.sub, payload, options);
     request.auth = auth;
     request.log = reply.log = request.log.child({ userId: auth.userId, tenantId: auth.tenantId });
+  };
+}
+
+/**
+ * onRequest hook of a public endpoint that serves a signed-in caller better: no Authorization header is a visitor, and
+ * a wrong one still a 401, so the web app learns that its token has run out.
+ */
+export function authenticateIfPresent(options: AuthOptions): RequestHook {
+  const authenticateCaller = authenticate(options);
+  return async (request, reply) => {
+    if (request.headers.authorization !== undefined) await authenticateCaller(request, reply);
+  };
+}
+
+/** onRequest hook of the internal endpoints: verifies the token of another service and notes which client it is. */
+export function authenticateService(options: ServiceAuthOptions): RequestHook {
+  const verify = tokenVerifier(options);
+  return async (request, reply) => {
+    const client = claimAt(await verify(request), options.clientClaim);
+    request.serviceClient = typeof client === "string" ? client : null;
+    request.log = reply.log = request.log.child({ serviceClient: request.serviceClient });
   };
 }
 
@@ -212,22 +259,29 @@ export interface Member {
   role: MarketRole;
 }
 
+const isPlatformAdmin = ({ roles }: AuthContext): boolean => roles.includes("platform-admin");
+
+/** What the caller may be in the token's tenant. A platform admin is nothing there, whatever else the token says. */
+export function marketRoleOf(auth: AuthContext): MarketRole | null {
+  if (isPlatformAdmin(auth)) return null;
+  return (["tenant-admin", "trader"] as const).find((candidate) => auth.roles.includes(candidate)) ?? null;
+}
+
 /**
- * Guard of every markets endpoint: the caller is a trader or a tenant admin of the tenant the token names. A platform
- * admin sees no tenant's data (403, even if the token also names a tenant or a tenant role), and neither does a token
- * with no tenant, with a tenant that is not a UUID, or with neither role. The tenant is the token's, never the request's.
+ * Guard of the endpoints about a tenant's markets: the caller is a trader or a tenant admin of the tenant the token
+ * names. A platform admin sees no tenant's data (403, even if the token also names a tenant or a tenant role), and
+ * neither does a token with no tenant, with a tenant that is not a UUID, or with neither role. The tenant is the
+ * token's, never the request's.
  */
 export function requireMember(request: FastifyRequest): Member {
   const { auth } = request;
   if (!auth) throw unauthorized("A bearer token is required", "Bearer");
-  if (auth.roles.includes("platform-admin")) {
-    throw forbidden("The platform-admin role has no access to a tenant's markets");
-  }
+  if (isPlatformAdmin(auth)) throw forbidden("The platform-admin role has no access to a tenant's markets");
   const { tenantId } = auth;
   if (tenantId === null || !isTenantId(tenantId)) throw forbidden("The token does not belong to a tenant");
 
-  const role = (["tenant-admin", "trader"] as const).find((candidate) => auth.roles.includes(candidate));
-  if (!role) throw forbidden("The trader or tenant-admin role is required");
+  const role = marketRoleOf(auth);
+  if (role === null) throw forbidden("The trader or tenant-admin role is required");
   return { userId: auth.userId, tenantId: tenantId.toLowerCase(), role };
 }
 
@@ -238,9 +292,6 @@ export function requireTenantAdmin(request: FastifyRequest): Member {
   return member;
 }
 
-/** A hook that Fastify awaits: whatever it throws becomes the answer. */
-export type RequestHook = (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
-
 const asHook =
   (guard: (request: FastifyRequest) => unknown): RequestHook =>
   (request) =>
@@ -249,8 +300,17 @@ const asHook =
       resolve();
     });
 
-/** preValidation hook of the read routes: a caller without rights gets 403 before the query or path is validated. */
+/** preValidation hook for any member: a caller without rights gets 403 before the query, path or body is validated. */
 export const memberHook = asHook(requireMember);
 
-/** preValidation hook of the writing routes: 403 comes before the body is validated. */
+/** preValidation hook for tenant admins: 403 comes before the body is validated. */
 export const tenantAdminHook = asHook(requireTenantAdmin);
+
+/**
+ * preValidation hook of an internal endpoint: lets one client in. A user's token is signed by the same provider and may
+ * have the same audience, but it was issued to the web app.
+ */
+export const onlyClient = (clientId: string): RequestHook =>
+  asHook(({ serviceClient }) => {
+    if (serviceClient !== clientId) throw forbidden("This endpoint is for another service");
+  });

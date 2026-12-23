@@ -1,4 +1,6 @@
 import type { Market } from "../../domain/market.js";
+import { endOfLink } from "../../domain/share-link.js";
+import type { ShareLink } from "../../domain/share-link.js";
 import { INITIAL_STATUS_VERSION } from "../../domain/tenant.js";
 import type { TenantStatus } from "../../domain/tenant.js";
 import type {
@@ -10,6 +12,8 @@ import type {
   OutboxRow,
   PendingOpening,
   PendingOpeningRepository,
+  ShareLinkIndex,
+  ShareLinkRepository,
   SharedRepositories,
   Store,
   TenantRegistry,
@@ -17,12 +21,15 @@ import type {
   TenantStore,
 } from "../../usecases/ports.js";
 
-/** Everything the store holds: the tenant registry, the markets, the outbox, the inbox and the pending openings. */
+/** Everything the store holds, of all tenants. */
 export interface MemorySnapshot {
   tenants: string[];
   /** The status of the tenants an event has changed; a tenant that is absent is active at version 0. */
   tenantStatuses: Record<string, { status: TenantStatus; statusVersion: number }>;
+  /** Display names; a tenant that is absent has none. */
+  tenantNames: Record<string, string>;
   markets: Market[];
+  shareLinks: ShareLink[];
   outbox: OutboxRow[];
   inbox: InboxEntry[];
   pendingOpenings: PendingOpening[];
@@ -36,7 +43,9 @@ interface Lane {
   exec<T>(operation: (data: MemorySnapshot) => T): Promise<T>;
 }
 
-const blankData = (): MemorySnapshot => ({ tenants: [], tenantStatuses: {}, markets: [], outbox: [], inbox: [], pendingOpenings: [] });
+const blankData = (): MemorySnapshot => ({
+  tenants: [], tenantStatuses: {}, tenantNames: {}, markets: [], shareLinks: [], outbox: [], inbox: [], pendingOpenings: [],
+});
 
 const millis = (moment: Date): number => moment.getTime();
 const ascending = (a: string, b: string): number => (a === b ? 0 : a < b ? -1 : 1);
@@ -102,9 +111,10 @@ function inboxOn(lane: Lane): InboxRepository {
 
 function registryOn(lane: Lane): TenantRegistry {
   return {
-    provision: (tenantId) =>
+    provision: (tenantId, _now, name = null) =>
       lane.exec((data) => {
         if (!data.tenants.includes(tenantId)) data.tenants.push(tenantId);
+        if (name !== null) data.tenantNames[tenantId] = name;
       }),
     isRegistered: (id) => lane.exec((data) => data.tenants.includes(id)),
     applyStatus: (tenantId, status, statusVersion) =>
@@ -115,6 +125,13 @@ function registryOn(lane: Lane): TenantRegistry {
         return true;
       }),
     isSuspended: (id) => lane.exec((data) => data.tenantStatuses[id.toLowerCase()]?.status === "suspended"),
+    displayNameOf: (id) => lane.exec((data) => data.tenantNames[id.toLowerCase()] ?? null),
+    nameIfUnnamed: (tenantId, name) =>
+      lane.exec((data) => {
+        if (!data.tenants.includes(tenantId) || data.tenantNames[tenantId] !== undefined) return false;
+        data.tenantNames[tenantId] = name;
+        return true;
+      }),
   };
 }
 
@@ -161,8 +178,24 @@ function pendingOpeningsOn(lane: Lane): PendingOpeningRepository {
   };
 }
 
+function shareLinkIndexOn(lane: Lane): ShareLinkIndex {
+  return {
+    findByTokenHash: (tokenHash) => lane.exec((data) => structuredClone(data.shareLinks.find((link) => link.tokenHash === tokenHash) ?? null)),
+    purgeEnded: (olderThan) =>
+      lane.exec((data) =>
+        removeFrom(data.shareLinks, (link) => {
+          const end = endOfLink(link);
+          return end !== null && millis(end) < millis(olderThan);
+        }),
+      ),
+  };
+}
+
 function sharedOn(lane: Lane): SharedRepositories {
-  return { outbox: outboxOn(lane), inbox: inboxOn(lane), tenants: registryOn(lane), pendingOpenings: pendingOpeningsOn(lane) };
+  return {
+    outbox: outboxOn(lane), inbox: inboxOn(lane), tenants: registryOn(lane), pendingOpenings: pendingOpeningsOn(lane),
+    shareLinkIndex: shareLinkIndexOn(lane),
+  };
 }
 
 /** One tenant's markets. Markets of other tenants are invisible to it. */
@@ -192,6 +225,38 @@ function marketsOf(tenantId: string, lane: Lane): MarketRepository {
         );
         if (slot < 0) return false;
         data.markets[slot] = structuredClone(market);
+        return true;
+      }),
+  };
+}
+
+/** The share links of one tenant's markets; it does not see or change the links of others. */
+function shareLinksOf(tenantId: string, lane: Lane): ShareLinkRepository {
+  const own = (data: MemorySnapshot): ShareLink[] => data.shareLinks.filter((link) => link.tenantId === tenantId);
+  return {
+    insert: (link) =>
+      lane.exec((data) => {
+        if (link.tenantId !== tenantId) throw new Error(`The share link belongs to tenant ${link.tenantId}, not to ${tenantId}`);
+        if (data.shareLinks.some((other) => other.id === link.id || other.tokenHash === link.tokenHash)) throw new Error(`The share link ${link.id} exists already`);
+        data.shareLinks.push(structuredClone(link));
+      }),
+    findById: (id) => lane.exec((data) => structuredClone(own(data).find((link) => link.id === id) ?? null)),
+    list: ({ marketId, createdBy, limit, beforeId }) =>
+      lane.exec((data) => {
+        const listed = own(data).filter(
+          (link) => link.marketId === marketId && (createdBy === null || link.createdBy === createdBy) && (beforeId === null || link.id < beforeId),
+        );
+        return listed
+          .sort((a, b) => ascending(b.id, a.id))
+          .slice(0, limit)
+          .map((link) => structuredClone(link));
+      }),
+    revoke: (id, at) =>
+      lane.exec((data) => {
+        const slot = data.shareLinks.findIndex((link) => link.tenantId === tenantId && link.id === id && link.revokedAt === null);
+        const link = data.shareLinks[slot];
+        if (link === undefined) return false;
+        data.shareLinks[slot] = { ...link, revokedAt: at };
         return true;
       }),
   };
@@ -235,7 +300,7 @@ export class MemoryStore implements Store {
     const standing = await this.enrol(tenantId);
     if (standing === "unknown") return null;
     if (standing === "added") this.logger?.info({ tenantId }, "APP_ENV=local: tenant provisioned on first use");
-    const reposOn = (lane: Lane): TenantRepositories => ({ ...sharedOn(lane), markets: marketsOf(tenantId, lane) });
+    const reposOn = (lane: Lane): TenantRepositories => ({ ...sharedOn(lane), markets: marketsOf(tenantId, lane), shareLinks: shareLinksOf(tenantId, lane) });
     return {
       tenantId,
       repositories: reposOn(this.queued),

@@ -55,6 +55,26 @@ export class TenantSuspended extends UseCaseError {
   }
 }
 
+/** What a visitor of a share link can do next. The web app turns each into a button. */
+export type NextAction = "sign_in" | "join" | "switch_organization" | "trade";
+
+/**
+ * The share link works, but not for this caller. Says what the caller can do about it and nothing of the link or its
+ * market. The organization's name is there only when switching to it may help.
+ */
+export class ShareLinkNotPermitted extends UseCaseError {
+  constructor(
+    private readonly next: readonly NextAction[],
+    private readonly organizationName: string | null = null,
+  ) {
+    super({ kind: "forbidden", code: "share_link_not_permitted" }, "This share link is not meant for you");
+  }
+
+  override get extensions(): Readonly<Record<string, unknown>> {
+    return { organization: { name: this.organizationName }, next: [...this.next] };
+  }
+}
+
 /** There is no such market for this tenant. A trader gets the same answer for a market that is not visible yet. */
 export class NotFound extends UseCaseError {
   constructor(message = "There is no such market") {
@@ -126,6 +146,8 @@ const TRANSLATIONS: Record<DomainErrorCode, (error: DomainError) => UseCaseError
   invalid_starting_price: validation,
   invalid_funding_amount: validation,
   invalid_outcome: validation,
+  invalid_sharing: validation,
+  invalid_share_link: validation,
   invalid_tenant_id: validation,
   invalid_transition: (error) => invalidState(error.message),
 };

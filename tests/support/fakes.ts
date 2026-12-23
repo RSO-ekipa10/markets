@@ -5,6 +5,9 @@ import type { Actor, Clock, IdGenerator, Logger, MarketRole } from "../../src/us
 export const TENANT_A = "018f3c1e-7a00-7000-8000-0000000000aa";
 export const TENANT_B = "018f3c1e-7a00-7000-8000-0000000000bb";
 
+/** The display name the tests give a tenant: "Organization aa" for TENANT_A. */
+export const organizationName = (tenantId: string): string => `Organization ${tenantId.slice(-2)}`;
+
 const HOUR_MS = 3_600_000;
 
 /** A clock that only moves when a test says so. */

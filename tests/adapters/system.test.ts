@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { randomIds, systemClock } from "../../src/adapters/system.js";
+import { randomIds, randomShareTokens, systemClock } from "../../src/adapters/system.js";
+import { SHARE_TOKEN_PATTERN } from "../../src/domain/share-link.js";
 
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -34,5 +35,19 @@ describe("randomIds", () => {
     for (let i = 0; i < 500; i += 1) burst.add(randomIds.newId());
 
     expect(burst.size).toBe(500);
+  });
+});
+
+describe("randomShareTokens", () => {
+  it("makes 32 bytes in base64url, never the same twice and never in a row", () => {
+    const tokens = Array.from({ length: 500 }, () => randomShareTokens.newToken());
+
+    for (const token of tokens) {
+      expect(token).toMatch(SHARE_TOKEN_PATTERN);
+      expect(Buffer.from(token, "base64url")).toHaveLength(32);
+    }
+    expect(new Set(tokens).size).toBe(500);
+    // Ids made from the time start alike; a secret must not.
+    expect(new Set(tokens.map((token) => token.slice(0, 6))).size).toBeGreaterThan(490);
   });
 });

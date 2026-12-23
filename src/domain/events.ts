@@ -1,11 +1,13 @@
 import type { Market, MarketStatus, Outcome } from "./market.js";
+import type { ShareLink } from "./share-link.js";
+import type { LinkType } from "./sharing.js";
 
 // The integration events of the service travel as structured-JSON CloudEvents 1.0; contracts/asyncapi.yaml describes
 // them. They name things by id only, never by person (DM-14).
 export const EVENT_SOURCE = "/chance/markets";
 export const SUBJECT_PREFIX = "chance.markets";
 
-export type EventName = "MarketOpened" | "MarketClosed" | "MarketResolved";
+export type EventName = "MarketOpened" | "MarketClosed" | "MarketResolved" | "ShareLinkCreated" | "ShareLinkRevoked";
 
 export type CloudEvent<TData> = {
   specversion: "1.0"; id: string; source: typeof EVENT_SOURCE; type: string; subject: string; time: string;
@@ -16,7 +18,7 @@ export type CloudEvent<TData> = {
 /** The facts about one request that every event it causes repeats. */
 export type EventContext = { eventId: string; now: Date; correlationId: string; causationId: string };
 
-/** Fields every payload starts with. */
+/** Fields every payload about a change of a market starts with. */
 type OfMarket = { marketId: string; version: number };
 
 export type MarketOpenedData = OfMarket & {
@@ -33,6 +35,13 @@ interface DataByEvent {
   MarketClosed: MarketClosedData;
   MarketResolved: MarketResolvedData;
 }
+
+/** A link does not change its market, so its events have no version. The actor made or revoked the link. */
+type OfShareLink = { marketId: string; shareLinkId: string; actorId: string };
+
+export type ShareLinkCreatedData = OfShareLink & { linkType: LinkType; expiresAt: string | null };
+
+export type ShareLinkRevokedData = OfShareLink & { revokedAt: string };
 
 /** CloudEvents type of an event, e.g. si.chance.markets.MarketOpened.v1. */
 export const eventType = (name: EventName): string => `si.chance.markets.${name}.v1`;
@@ -52,7 +61,7 @@ function mustHave<T>(value: T | null, field: string): T {
 const iso = (value: Date | null, field: string): string => mustHave(value, field).toISOString();
 
 /** For each event: the status its market must be in, and how the market becomes the payload. */
-const RECIPES: { [N in EventName]: { requires: MarketStatus; payload: (market: Market) => DataByEvent[N] } } = {
+const RECIPES: { [N in keyof DataByEvent]: { requires: MarketStatus; payload: (market: Market) => DataByEvent[N] } } = {
   MarketOpened: {
     requires: "open",
     payload: (m) => ({
@@ -88,23 +97,27 @@ const RECIPES: { [N in EventName]: { requires: MarketStatus; payload: (market: M
   },
 };
 
-function build<N extends EventName>(name: N, market: Market, ctx: EventContext): CloudEvent<DataByEvent[N]> {
-  const recipe = RECIPES[name];
-  if (market.status !== recipe.requires) {
-    throw new Error(`${name} needs a market that is ${recipe.requires}, not ${market.status}`);
-  }
+function envelope<TData>(name: EventName, about: { marketId: string; tenantId: string }, ctx: EventContext, data: TData): CloudEvent<TData> {
   const { eventId: id, correlationId: correlationid, causationId: causationid, now } = ctx;
   return {
     specversion: "1.0", datacontenttype: "application/json", source: EVENT_SOURCE,
     id,
     type: eventType(name),
-    subject: marketSubject(market.id),
+    subject: marketSubject(about.marketId),
     time: now.toISOString(),
-    tenantid: market.tenantId,
+    tenantid: about.tenantId,
     correlationid,
     causationid,
-    data: recipe.payload(market),
+    data,
   };
+}
+
+function build<N extends keyof DataByEvent>(name: N, market: Market, ctx: EventContext): CloudEvent<DataByEvent[N]> {
+  const recipe = RECIPES[name];
+  if (market.status !== recipe.requires) {
+    throw new Error(`${name} needs a market that is ${recipe.requires}, not ${market.status}`);
+  }
+  return envelope(name, { marketId: market.id, tenantId: market.tenantId }, ctx, recipe.payload(market));
 }
 
 export const marketOpenedEvent = (market: Market, ctx: EventContext): CloudEvent<MarketOpenedData> => build("MarketOpened", market, ctx);
@@ -112,3 +125,17 @@ export const marketOpenedEvent = (market: Market, ctx: EventContext): CloudEvent
 export const marketClosedEvent = (market: Market, ctx: EventContext): CloudEvent<MarketClosedData> => build("MarketClosed", market, ctx);
 
 export const marketResolvedEvent = (market: Market, ctx: EventContext): CloudEvent<MarketResolvedData> => build("MarketResolved", market, ctx);
+
+// Built field by field: the link's token hash and its e-mail addresses must never get into an event.
+const ofShareLink = (link: ShareLink, actorId: string): OfShareLink => ({ marketId: link.marketId, shareLinkId: link.id, actorId });
+
+export const shareLinkCreatedEvent = (link: ShareLink, ctx: EventContext): CloudEvent<ShareLinkCreatedData> =>
+  envelope("ShareLinkCreated", link, ctx, {
+    ...ofShareLink(link, link.createdBy),
+    linkType: link.type,
+    expiresAt: link.expiresAt === null ? null : link.expiresAt.toISOString(),
+  });
+
+/** The link was revoked at the context's time. */
+export const shareLinkRevokedEvent = (link: ShareLink, revokedBy: string, ctx: EventContext): CloudEvent<ShareLinkRevokedData> =>
+  envelope("ShareLinkRevoked", link, ctx, { ...ofShareLink(link, revokedBy), revokedAt: ctx.now.toISOString() });

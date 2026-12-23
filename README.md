@@ -50,6 +50,21 @@ The lookup shows the question, the status, the close time and the organization's
 
 Joining is the tenants service's business. It asks the internal endpoint with a token of its client `tenants-markets`, together with the person's e-mail claims, and gets `join`, `members_only` or `denied`. A token of any other client, or of a person, does not open that endpoint.
 
+### Two locks between organizations
+
+The markets of an organization are in a schema of their own. The share links of all organizations are in one table, `shared.share_links`, so a query that forgets its organization would reach everybody's. Two things have to fail before that happens:
+
+1. The queries name the organization, which comes from the checked token, or the hash of a link's token.
+2. PostgreSQL checks it again with row-level security (`migrations/shared/005_share_link_policies.sql`). Every statement on the table says what it is about: the links of one organization, the one link of a token (to read only), or the links that ended before a moment (for the cleanup). Without that it finds nothing and may write nothing. It holds until the end of the transaction, so a pooled connection takes none of it along.
+
+Opening a link costs no more round trips than without the second lock, as the scope and the query are one statement. Making or revoking one costs one more.
+
+The policies hold the owner of the table too, but never a superuser or a role with `BYPASSRLS`, so the service's role must be neither.
+
+- A later migration that changes rows of this table has to name the organization too, with `set_config('app.tenant_id', '<id>', true)` in its transaction, or it changes none.
+- A dump needs a superuser. `pg_dump` as the service's role stops with an error, so it never leaves the links out quietly.
+- An instance from before migration 005 names nothing. While one still runs during a rollout, or after a rollback to it, share links do not work there: opening or revoking one answers `404` and changes nothing, and making one answers `500`. Everything else works, and no link is lost.
+
 ## Events
 
 Contract: [`contracts/asyncapi.yaml`](contracts/asyncapi.yaml) (AsyncAPI 3.0), with notes for consumers in [`contracts/README.md`](contracts/README.md).
@@ -203,7 +218,7 @@ npm run test:integration
 
 The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too, and the funding request is checked against `contracts/outgoing/trading-market-funding.openapi.yaml`, and the admission endpoint against the contract tenants wrote for it (`contracts/external`). Two organizations with an admin and a trader each try every endpoint on the other's markets and links; an endpoint that is new in the contract fails that test until it is covered. The trading client and its token provider are tested without a network: `fetch` is replaced and the waits run on fake timers. `npm test -- --coverage` writes the coverage report and enforces 80 %.
 
-`npm run test:integration` needs a running Docker daemon. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings under concurrency, the share links of two organizations in one table and the database constraints. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
+`npm run test:integration` needs a running Docker daemon. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings under concurrency, the share links of two organizations in one table, the row-level security of that table and the database constraints. They run as a plain role that owns the database, as in the cluster. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
 
 The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does), also with `--set networkPolicy.enabled=true`.
 
@@ -233,7 +248,7 @@ With `networkPolicy.enabled` it also installs a NetworkPolicy, which is off by d
 
 ## What it needs
 
-- **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings, share links) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for up to two minutes, while the probes answer `503`; the chart's startup probe allows 150 seconds.
+- **PostgreSQL 18**: the schema `shared` (tenant registry, outbox, inbox, pending openings, share links) and a schema `tenant_<32 hex digits>` per tenant with the table `markets`. The service's role owns the database and is a plain login, neither a superuser nor one with `BYPASSRLS` (see "Two locks between organizations"). At startup the service applies the files of `migrations` under an advisory lock, each schema recording its files and their checksums in `schema_migrations`, and it refuses to start when a file that was applied has changed: a change goes into a new file. A database that is not ready yet is retried for up to two minutes, while the probes answer `503`; the chart's startup probe allows 150 seconds.
 - **NATS with JetStream**: the stream `MARKETS` is created by the service itself. A broker that is not reachable at startup is retried at every publish.
 - **The tenants service**: its `TenantCreated`, `TenantSuspended` and `TenantReactivated` events on the stream `TENANTS`. A tenant has no schema here, and every request of it answers `503 tenant_not_ready`, until its event has been handled.
 - **The identity provider**: the signing keys of the tokens, and the client `markets` (a service account) whose client-credentials token goes to trading. The tokens of tenants come from its client `tenants-markets`.

@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
-import type pg from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import pg from "pg";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { FakeFundingClient } from "../../src/adapters/memory/fake-funding-client.js";
 import { MemoryEventPublisher } from "../../src/adapters/memory/memory-publisher.js";
 import { OpeningRetryWorker } from "../../src/adapters/opening-retry/worker.js";
@@ -49,21 +49,31 @@ const T4 = "00000000-0000-7000-8000-000000000004";
 const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 
 /** The files of migrations/shared and migrations/tenant. */
-const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql"];
+const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql", "005_share_link_policies.sql"];
 const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql"];
 /** The tenant files as they are, for folderWith. */
 const REAL_FILES = Object.fromEntries(TENANT_FILES.map((name) => [name, null]));
 
 let container: StartedPostgreSqlContainer;
+/** The service's role as the cluster has it: a plain login that owns the database, so row-level security holds it. */
 let pool: pg.Pool;
+/** Not held by it: for preparing rows, and for seeing what is really in shared.share_links. */
+let superuser: pg.Pool;
 let store: PostgresStore;
 let scratch: string;
 const extraPools: pg.Pool[] = [];
 
+function serviceUri(): URL {
+  const uri = new URL(container.getConnectionUri());
+  uri.username = "markets";
+  uri.password = "local";
+  return uri;
+}
+
 /** A database of its own on the same server, for tests that must start from nothing or change every schema. */
 async function freshDatabase(name: string): Promise<pg.Pool> {
-  await pool.query(`CREATE DATABASE ${name}`);
-  const uri = new URL(container.getConnectionUri());
+  await superuser.query(`CREATE DATABASE ${name} OWNER markets`);
+  const uri = serviceUri();
   uri.pathname = `/${name}`;
   const extra = createPool(uri.toString(), 10, logger);
   extraPools.push(extra);
@@ -72,7 +82,7 @@ async function freshDatabase(name: string): Promise<pg.Pool> {
 
 /** A pool whose connections show up as `name` in pg_stat_activity, so a test can find and end them. */
 function namedPool(name: string, max: number): pg.Pool {
-  const uri = new URL(container.getConnectionUri());
+  const uri = serviceUri();
   uri.searchParams.set("application_name", name);
   const named = createPool(uri.toString(), max, logger);
   extraPools.push(named);
@@ -97,7 +107,10 @@ async function folderWith(files: Record<string, string | null>): Promise<URL> {
 
 beforeAll(async () => {
   container = await new PostgreSqlContainer("postgres:18").withDatabase("markets").start();
-  pool = createPool(container.getConnectionUri(), 10, logger);
+  superuser = createPool(container.getConnectionUri(), 5, logger);
+  await superuser.query("CREATE ROLE markets LOGIN PASSWORD 'local'");
+  await superuser.query("ALTER DATABASE markets OWNER TO markets");
+  pool = createPool(serviceUri().toString(), 10, logger);
   scratch = await mkdtemp(join(tmpdir(), "markets-migrations-"));
   await runMigrations(pool, logger);
   store = new PostgresStore(pool, logger);
@@ -106,12 +119,13 @@ beforeAll(async () => {
 afterAll(async () => {
   await Promise.all(extraPools.map((extra) => extra.end()));
   await pool?.end();
+  await superuser?.end();
   await container?.stop();
   if (scratch) await rm(scratch, { recursive: true, force: true });
 });
 
-const column = async (sql: string, params: unknown[] = []): Promise<string[]> =>
-  (await pool.query<{ v: string }>(sql, params)).rows.map((row) => row.v);
+const column = async (sql: string, params: unknown[] = [], db: pg.Pool = pool): Promise<string[]> =>
+  (await db.query<{ v: string }>(sql, params)).rows.map((row) => row.v);
 
 const tablesIn = (schema: string): Promise<string[]> =>
   column("SELECT table_name AS v FROM information_schema.tables WHERE table_schema = $1 ORDER BY 1", [schema]);
@@ -1156,7 +1170,7 @@ describe("the share_links table", () => {
       ...overrides,
     };
     const names = Object.keys(row);
-    return pool.query(`INSERT INTO shared.share_links (${names.join(", ")}) VALUES (${names.map((_, i) => `$${i + 1}`).join(", ")})`, Object.values(row));
+    return superuser.query(`INSERT INTO shared.share_links (${names.join(", ")}) VALUES (${names.map((_, i) => `$${i + 1}`).join(", ")})`, Object.values(row));
   };
   const addresses = (count: number): string[] => Array.from({ length: count }, (_, n) => `person${n}@example.test`);
 
@@ -1258,7 +1272,7 @@ describe("the store: share links", () => {
   });
 
   it("deletes the links of every tenant that ended more than 30 days ago, addresses included, and keeps the others", async () => {
-    await pool.query("DELETE FROM shared.share_links");
+    await superuser.query("DELETE FROM shared.share_links");
     const daysAgo = (days: number): Date => new Date(now.getTime() - days * 86_400_000);
     const createdAt = daysAgo(60);
     const listed = { type: "profiles", emails: ["ana@example.test"] } as const;
@@ -1284,9 +1298,213 @@ describe("the store: share links", () => {
 
     await relay.purgeIfDue();
 
-    expect(await column("SELECT id::text AS v FROM shared.share_links ORDER BY id")).toEqual(kept.map(({ id }) => id));
+    expect(await column("SELECT id::text AS v FROM shared.share_links ORDER BY id", [], superuser)).toEqual(kept.map(({ id }) => id));
     for (const { tokenHash } of [...gone, elsewhere]) expect(await store.repositories.shareLinkIndex.findByTokenHash(tokenHash)).toBeNull();
     expect(logger.lines.at(-1)).toEqual({ level: "info", message: "Deleted share links that ended long ago", fields: { purged: 5 } });
+  });
+
+  describe("under row-level security", () => {
+    const ENDED = new Date(now.getTime() - 40 * 86_400_000);
+    const CUTOFF = new Date(now.getTime() - 30 * 86_400_000).toISOString();
+    /** Of each tenant one link that works and one that ended long ago, each with an address on its list. */
+    let active: Record<"one" | "two", ShareLink>;
+    let ended: Record<"one" | "two", ShareLink>;
+
+    const idsIn = (links: Record<"one" | "two", ShareLink>): string[] => [links.one.id, links.two.id].sort();
+
+    beforeEach(async () => {
+      await superuser.query("DELETE FROM shared.share_links");
+      const [one, two] = [await linksOf(T1), await linksOf(T2)];
+      const listed = { type: "profiles", emails: ["ana@example.test"], createdAt: new Date(ENDED.getTime() - 1000) } as const;
+      active = { one: linkOf(T1, listed), two: linkOf(T2, listed) };
+      ended = { one: linkOf(T1, { ...listed, revokedAt: ENDED }), two: linkOf(T2, { ...listed, expiresAt: ENDED }) };
+      for (const link of [active.one, ended.one]) await one.insert(link);
+      for (const link of [active.two, ended.two]) await two.insert(link);
+    });
+
+    /** Runs a statement as the service's role with these settings of its transaction, takes it back and returns its rows. */
+    async function under(settings: Record<string, string>, sql: string, params: unknown[] = []): Promise<Array<Record<string, unknown>>> {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        for (const [name, value] of Object.entries(settings)) await client.query("SELECT set_config($1, $2, true)", [name, value]);
+        return (await client.query<Record<string, unknown>>(sql, params)).rows;
+      } finally {
+        await client.query("ROLLBACK");
+        client.release();
+      }
+    }
+    const idsUnder = async (settings: Record<string, string>, sql: string, params?: unknown[]): Promise<unknown[]> => (await under(settings, sql, params)).map((row) => row["id"]).sort();
+
+    const ALL = "SELECT id FROM shared.share_links";
+    const REVOKE_ALL = "UPDATE shared.share_links SET revoked_at = now() RETURNING id";
+    const DELETE_ALL = "DELETE FROM shared.share_links RETURNING id";
+    const INSERT_FOR = `INSERT INTO shared.share_links (id, tenant_id, market_id, token_hash, type, created_by, created_at)
+                        VALUES ('${marketId(1998)}', $1, '${MARKET}', '${"c".repeat(64)}', 'everyone', 'admin-1', now()) RETURNING id`;
+    const DENIED = { code: "42501" };
+
+    it("is on for the share links and for no other table, and holds the role though it owns them", async () => {
+      const locked = "SELECT oid::regclass::text AS v FROM pg_class WHERE relrowsecurity AND relforcerowsecurity";
+      expect(await column(locked)).toEqual(["shared.share_links"]);
+      expect(await column("SELECT row_security_active('shared.share_links')::text AS v")).toEqual(["true"]);
+      expect(await column("SELECT row_security_active('shared.share_links')::text AS v", [], superuser)).toEqual(["false"]);
+    });
+
+    // The statements of the version before are like that: during a rollout it finds no link and makes none.
+    it.each<[string, Record<string, string>]>([
+      ["no scope", {}],
+      ["the empty settings an earlier transaction leaves", { "app.tenant_id": "", "app.share_token_hash": "", "app.links_ended_before": "" }],
+    ])("shows nothing and lets nothing be written with %s", async (_what, settings) => {
+      expect(await under(settings, ALL)).toEqual([]);
+      expect(await under(settings, "SELECT id FROM shared.share_links WHERE token_hash = $1", [active.one.tokenHash])).toEqual([]);
+      expect(await under(settings, REVOKE_ALL)).toEqual([]);
+      expect(await under(settings, DELETE_ALL)).toEqual([]);
+      await expect(under(settings, INSERT_FOR, [T1])).rejects.toMatchObject(DENIED);
+    });
+
+    it("shows and changes only the links of the tenant in scope, though the statement has no condition", async () => {
+      const scope = { "app.tenant_id": T1 };
+      const own = [active.one.id, ended.one.id].sort();
+      for (const statement of [ALL, REVOKE_ALL, DELETE_ALL]) expect(await idsUnder(scope, statement)).toEqual(own);
+      expect(await idsUnder(scope, `${ALL} WHERE id = $1`, [active.two.id])).toEqual([]);
+      expect(await under(scope, INSERT_FOR, [T1])).toHaveLength(1);
+    });
+
+    it("lets no link be put into another tenant or moved there", async () => {
+      const scope = { "app.tenant_id": T1 };
+      await expect(under(scope, INSERT_FOR, [T2])).rejects.toMatchObject(DENIED);
+      await expect(under(scope, "UPDATE shared.share_links SET tenant_id = $1", [T2])).rejects.toMatchObject(DENIED);
+    });
+
+    it("shows the holder of a token one link, to read and to do nothing else with", async () => {
+      const scope = { "app.share_token_hash": active.two.tokenHash };
+      expect(await idsUnder(scope, ALL)).toEqual([active.two.id]);
+      expect(await under(scope, REVOKE_ALL)).toEqual([]);
+      expect(await under(scope, DELETE_ALL)).toEqual([]);
+      await expect(under(scope, INSERT_FOR, [T2])).rejects.toMatchObject(DENIED);
+      // The hash of no link shows none.
+      expect(await under({ "app.share_token_hash": hashShareToken("another token") }, ALL)).toEqual([]);
+    });
+
+    it("lets the cleanup delete the ended links of all tenants, and hides the others and their addresses from it", async () => {
+      const scope = { "app.links_ended_before": CUTOFF };
+      expect(await idsUnder(scope, ALL)).toEqual(idsIn(ended));
+      expect(await under(scope, "SELECT emails FROM shared.share_links WHERE id = ANY($1::uuid[])", [idsIn(active)])).toEqual([]);
+      expect(await idsUnder(scope, DELETE_ALL)).toEqual(idsIn(ended));
+      expect(await under(scope, REVOKE_ALL)).toEqual([]);
+      await expect(under(scope, INSERT_FOR, [T1])).rejects.toMatchObject(DENIED);
+    });
+
+    // set_config and the policy are in one statement, and the policy has to be checked second. These settings push the
+    // planner towards every other way of reading the table and of joining.
+    it.each([
+      "enable_nestloop=off",
+      "enable_nestloop=off -c enable_indexscan=off -c enable_bitmapscan=off -c enable_indexonlyscan=off",
+      "enable_seqscan=off -c enable_material=off",
+      "enable_seqscan=off -c enable_indexscan=off",
+      "enable_hashjoin=off -c enable_mergejoin=off -c enable_sort=off",
+      "debug_parallel_query=on -c parallel_setup_cost=0 -c parallel_tuple_cost=0 -c min_parallel_table_scan_size=0",
+    ])("finds the link of a token and the links of a tenant however the planner reads the table: %s", async (options) => {
+      const uri = serviceUri();
+      uri.searchParams.set("options", `-c ${options}`);
+      const steered = createPool(uri.toString(), 1, logger);
+      extraPools.push(steered);
+      const other = new PostgresStore(steered, logger);
+      const { shareLinks } = (await other.forTenant(T1))!.repositories;
+
+      expect(await other.repositories.shareLinkIndex.findByTokenHash(active.two.tokenHash)).toEqual(active.two);
+      expect(await shareLinks.findById(active.one.id)).toEqual(active.one);
+      expect(await shareLinks.findById(active.two.id)).toBeNull();
+      expect((await shareLinks.list({ marketId: MARKET, createdBy: null, limit: 10, beforeId: null })).map(({ id }) => id)).toEqual([ended.one.id, active.one.id]);
+    });
+
+    it("keeps the scopes of one transaction apart, and commits link and event together", async () => {
+      const tenant = (await store.forTenant(T1))!;
+      const made = linkOf(T1);
+      const event = { id: marketId(1997), aggregateId: MARKET, subject: "s", type: "t", payload: {} as never, createdAt: now };
+
+      await tenant.transaction(async ({ shareLinks, shareLinkIndex, outbox }) => {
+        await shareLinks.insert(made);
+        await outbox.add(event);
+        // By its token a link of another tenant is found here too, and that opens nothing else of the tenant.
+        expect((await shareLinkIndex.findByTokenHash(active.two.tokenHash))?.id).toBe(active.two.id);
+        expect(await shareLinks.findById(active.two.id)).toBeNull();
+        expect(await shareLinks.revoke(active.two.id, now)).toBe(false);
+        expect(await shareLinks.revoke(active.one.id, now)).toBe(true);
+      });
+
+      expect(await tenant.repositories.shareLinks.findById(made.id)).toEqual(made);
+      expect((await tenant.repositories.shareLinks.findById(active.one.id))?.revokedAt).toEqual(now);
+      expect(await column("SELECT id::text AS v FROM shared.outbox WHERE id = $1", [event.id])).toEqual([event.id]);
+      expect(await column("SELECT revoked_at::text AS v FROM shared.share_links WHERE id = $1", [active.two.id], superuser)).toEqual([null]);
+    });
+
+    it("leaves nothing of a scope to the next user of the connection, whatever ended the transaction", async () => {
+      const single = namedPool("one-connection", 1);
+      const over = new PostgresStore(single, logger);
+      const tenant = (await over.forTenant(T1))!;
+      const left = async () =>
+        (await single.query("SELECT count(*)::int AS links, concat(current_setting('app.tenant_id', true), current_setting('app.share_token_hash', true), current_setting('app.links_ended_before', true)) AS scope FROM shared.share_links")).rows;
+      const uses: Array<() => Promise<unknown>> = [
+        () => over.repositories.shareLinkIndex.findByTokenHash(active.one.tokenHash),
+        () => tenant.repositories.shareLinks.findById(active.one.id),
+        () => tenant.repositories.shareLinks.insert(linkOf(T1)),
+        () => tenant.repositories.shareLinks.insert(active.one).catch((error: { code?: string }) => expect(error.code).toBe("23505")),
+        () => tenant.transaction(({ shareLinks }) => shareLinks.revoke(active.one.id, now)),
+        () => tenant.transaction(async ({ shareLinks }) => { await shareLinks.revoke(active.one.id, now); throw new Error("too late"); }).catch(() => undefined),
+        () => over.repositories.shareLinkIndex.purgeEnded(ENDED),
+      ];
+      for (const use of uses) {
+        await use();
+        expect(await left(), use.toString()).toEqual([{ links: 0, scope: "" }]);
+      }
+    });
+
+    it("mixes nothing up when two tenants and a token share two connections", async () => {
+      const over = new PostgresStore(namedPool("two-connections", 2), logger);
+      const [one, two] = [(await over.forTenant(T1))!.repositories.shareLinks, (await over.forTenant(T2))!.repositories.shareLinks];
+      const query = { marketId: MARKET, createdBy: null, limit: 10, beforeId: null };
+
+      const answers = await Promise.all(
+        Array.from({ length: 30 }, async () => [
+          (await one.list(query)).map(({ tenantId }) => tenantId),
+          (await two.list(query)).map(({ tenantId }) => tenantId),
+          (await over.repositories.shareLinkIndex.findByTokenHash(active.two.tokenHash))?.id,
+        ]),
+      );
+
+      for (const answer of answers) expect(answer).toEqual([[T1, T1], [T2, T2], active.two.id]);
+    });
+
+    it("takes one statement to read links, as without it, and one more to write them inside a transaction", async () => {
+      const statements: string[] = [];
+      class Noting extends pg.Client {
+        override query(...args: unknown[]): never {
+          statements.push(String(args[0]));
+          return (super.query as (...all: unknown[]) => never)(...args);
+        }
+      }
+      const noting = new pg.Pool({ connectionString: serviceUri().toString(), max: 1, Client: Noting });
+      extraPools.push(noting);
+      const over = new PostgresStore(noting, logger);
+      const tenant = (await over.forTenant(T1))!;
+      const costOf = async (work: () => Promise<unknown>): Promise<number> => {
+        statements.length = 0;
+        await work();
+        return statements.length;
+      };
+
+      expect(await costOf(() => over.repositories.shareLinkIndex.findByTokenHash(active.one.tokenHash))).toBe(1);
+      expect(await costOf(() => tenant.repositories.shareLinks.findById(active.one.id))).toBe(1);
+      expect(await costOf(() => tenant.repositories.shareLinks.list({ marketId: MARKET, createdBy: null, limit: 10, beforeId: null }))).toBe(1);
+      // BEGIN, the scope, the UPDATE and COMMIT.
+      expect(await costOf(() => tenant.transaction(({ shareLinks }) => shareLinks.revoke(active.one.id, now)))).toBe(4);
+    });
+
+    it("makes a dump by the service's role fail rather than leave the links out", async () => {
+      // pg_dump turns it off, so that a policy raises an error where it would hide rows.
+      await expect(under({ row_security: "off" }, ALL)).rejects.toMatchObject(DENIED);
+    });
   });
 });
 
@@ -1374,7 +1592,7 @@ describe("sharing over PostgreSQL", () => {
 
     await expect(app.share.execute({ actor: admin, marketId: market.id, type: "everyone" })).rejects.toThrow("store error");
 
-    expect(await column("SELECT id::text AS v FROM shared.share_links WHERE market_id = $1", [market.id])).toEqual([]);
+    expect(await column("SELECT id::text AS v FROM shared.share_links WHERE market_id = $1", [market.id], superuser)).toEqual([]);
     expect(await eventsOf(market.id)).toEqual([]);
   });
 
@@ -1384,7 +1602,7 @@ describe("sharing over PostgreSQL", () => {
 
     const { token } = await app.share.execute({ actor: admin, marketId: market.id, type: "profiles", emails: ["ana@example.test"] });
 
-    const rowsWith = (table: string, text: string): Promise<string[]> => column(`SELECT count(*)::text AS v FROM ${table} AS t WHERE position($1 in t::text) > 0`, [text]);
+    const rowsWith = (table: string, text: string): Promise<string[]> => column(`SELECT count(*)::text AS v FROM ${table} AS t WHERE position($1 in t::text) > 0`, [text], superuser);
     for (const table of await tablesIn("shared")) expect(await rowsWith(`shared.${table}`, token), table).toEqual(["0"]);
     expect(await rowsWith("shared.share_links", hashShareToken(token))).toEqual(["1"]);
     for (const secret of [hashShareToken(token), "ana@example.test"]) expect(await rowsWith("shared.outbox", secret)).toEqual(["0"]);

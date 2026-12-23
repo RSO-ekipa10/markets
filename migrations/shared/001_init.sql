@@ -1,12 +1,12 @@
 -- The schema every tenant shares: what belongs to no single tenant. The markets live in migrations/tenant, once per
 -- tenant schema.
--- Ids are UUIDv7 made by the service and timestamps come from its clock. Checks repeat the rules of the code (DM-10).
--- Nothing points across databases (DM-02), and shared.schema_migrations is made by the migrator, not by this file.
+-- Ids are UUIDv7 made by the service and timestamps come from its clock. Checks repeat the rules of the code.
+-- Nothing points across databases, and shared.schema_migrations is made by the migrator, not by this file.
 
 CREATE SCHEMA IF NOT EXISTS shared;
 
 -- Written in the transaction that creates a tenant's schema, so every registered tenant has one and the startup
--- migration can bring them all to the same version (DM-01).
+-- migration can bring them all to the same version.
 CREATE TABLE shared.tenant_registry (
   tenant_id   uuid NOT NULL,
   schema_name text NOT NULL,
@@ -18,7 +18,7 @@ CREATE TABLE shared.tenant_registry (
   CONSTRAINT tenant_registry_schema_matches_id CHECK (schema_name = 'tenant_' || replace(tenant_id::text, '-', ''))
 );
 
--- Outbox (REL-01): a row is written with the change it reports and published by the relay afterwards.
+-- Outbox: a row is written with the change it reports and published by the relay afterwards.
 CREATE TABLE shared.outbox (
   id           uuid NOT NULL,
   aggregate_id text NOT NULL,
@@ -35,7 +35,7 @@ CREATE TABLE shared.outbox (
 -- Only unsent rows are indexed: the relay's poll stays cheap however many sent rows are still kept.
 CREATE INDEX outbox_unpublished_idx ON shared.outbox (created_at) WHERE published_at IS NULL;
 
--- Inbox (DM-06): a handled event's id is stored in the transaction that applies it, so a redelivery changes nothing.
+-- Inbox: a handled event's id is stored in the transaction that applies it, so a redelivery changes nothing.
 -- Entries are per consumer, and old ones are purged.
 CREATE TABLE shared.inbox (
   consumer     text NOT NULL,
@@ -49,7 +49,7 @@ CREATE TABLE shared.inbox (
 
 CREATE INDEX inbox_processed_idx ON shared.inbox (processed_at);
 
--- A market that is "opening" until trading's funding answer is settled (DM-19). The row appears when the market leaves
+-- A market that is "opening" until trading's funding answer is settled. The row appears when the market leaves
 -- draft and goes when the opening is settled. market_id has no foreign key: the market is in a tenant schema.
 CREATE TABLE shared.pending_openings (
   tenant_id       uuid NOT NULL,

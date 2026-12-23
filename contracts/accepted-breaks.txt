@@ -1,0 +1,5 @@
+# Breaks of a contract or a migration that are meant, one "FINDING # REASON" per line. A line counts only in the pull
+# request that adds it.
+migrations/shared/001_init.sql changed # comments only, and the service has not been deployed yet
+migrations/shared/002_tenant_status.sql changed # comments only, and the service has not been deployed yet
+migrations/tenant/001_init.sql changed # comments only, and the service has not been deployed yet

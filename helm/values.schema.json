@@ -3,9 +3,31 @@
   "title": "Values of the markets chart",
   "type": "object",
   "additionalProperties": false,
-  "required": ["replicaCount", "image", "service", "trading", "env", "existingSecret", "resources", "probes", "smokeTest"],
+  "required": ["replicaCount", "image", "service", "trading", "env", "runtime", "networkPolicy", "existingSecret", "resources", "probes", "smokeTest"],
   "definitions": {
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "labels": {
+      "type": "object",
+      "description": "Never empty: an empty selector matches every Pod.",
+      "minProperties": 1,
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "destination": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["podLabels"],
+      "properties": { "podLabels": { "$ref": "#/definitions/labels" } }
+    },
+    "destinationWithPort": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["podLabels", "port"],
+      "properties": {
+        "podLabels": { "$ref": "#/definitions/labels" },
+        "port": { "$ref": "#/definitions/port" }
+      }
+    },
+    "digits": { "type": "string", "pattern": "^[0-9]+$" },
     "probe": {
       "type": "object",
       "additionalProperties": false,
@@ -51,10 +73,10 @@
     },
     "env": {
       "type": "object",
-      "description": "Startup settings that are not secret. The chart renders PORT from service.port and TRADING_URL from trading; DATABASE_URL and MARKETS_CLIENT_SECRET belong in the Secret; FAKE_FUNDING_MODE is for APP_ENV=local only and never goes into a cluster.",
+      "description": "Startup settings that are not secret. The chart renders PORT from service.port, TRADING_URL from trading and RUNTIME_CONFIG_FILE from the mount; the keys of runtime belong there, because the environment wins over the file; DATABASE_URL and MARKETS_CLIENT_SECRET belong in the Secret; FAKE_FUNDING_MODE is for APP_ENV=local only and never goes into a cluster.",
       "propertyNames": {
         "pattern": "^[A-Z][A-Z0-9_]*$",
-        "not": { "enum": ["PORT", "TRADING_URL", "DATABASE_URL", "MARKETS_CLIENT_SECRET", "FAKE_FUNDING_MODE"] }
+        "not": { "enum": ["PORT", "TRADING_URL", "DATABASE_URL", "MARKETS_CLIENT_SECRET", "FAKE_FUNDING_MODE", "RUNTIME_CONFIG_FILE", "LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS"] }
       },
       "additionalProperties": { "type": "string" },
       "properties": {
@@ -62,6 +84,39 @@
           "type": "string",
           "description": "Whole days from 1 to 365, the range src/config.ts accepts.",
           "pattern": "^([1-9][0-9]?|[12][0-9]{2}|3[0-5][0-9]|36[0-5])$"
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "description": "Settings that change without a restart: the KEY=value lines of the runtime file.",
+      "additionalProperties": false,
+      "properties": {
+        "LOG_LEVEL": { "enum": ["fatal", "error", "warn", "info", "debug", "trace", "silent"] },
+        "MARKET_FUNDING_MIN": { "$ref": "#/definitions/digits" },
+        "MARKET_FUNDING_MAX": { "$ref": "#/definitions/digits" },
+        "MARKET_MIN_LEAD_MS": { "$ref": "#/definitions/digits" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "gatewayNamespaceLabels", "gatewayPodLabels", "egress"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "gatewayNamespaceLabels": { "$ref": "#/definitions/labels" },
+        "gatewayPodLabels": { "$ref": "#/definitions/labels" },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["postgres", "nats", "keycloak", "trading", "dnsNamespaceLabels"],
+          "properties": {
+            "postgres": { "$ref": "#/definitions/destinationWithPort" },
+            "nats": { "$ref": "#/definitions/destinationWithPort" },
+            "keycloak": { "$ref": "#/definitions/destinationWithPort" },
+            "trading": { "$ref": "#/definitions/destination" },
+            "dnsNamespaceLabels": { "$ref": "#/definitions/labels" }
+          }
         }
       }
     },

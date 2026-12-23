@@ -2,10 +2,17 @@ import { DEFAULT_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AG
 import type { MarketRules } from "./domain/market.js";
 import { OPENING_LEASE_MS } from "./usecases/support.js";
 
-// Everything is read from the environment once, at startup. A bad value stops the process with one message that lists
+// The environment is read once, at startup. A bad value stops the process with one message that lists
 // every problem; the value itself is never part of it, because it may be a password.
+//
+// The keys in RUNTIME_KEYS can also change later (ADR-037): defaults, then the watched runtime file, then the
+// environment, which always wins. A bad value in the file stops nothing; the one in force stays.
 
 export const LOG_LEVELS = ["fatal", "error", "warn", "info", "debug", "trace", "silent"] as const;
+/** What the runtime file may set. */
+export const RUNTIME_KEYS = ["LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS"] as const;
+type RuntimeKey = (typeof RUNTIME_KEYS)[number];
+
 export const FAKE_FUNDING_MODES = ["funded", "insufficient", "unknown"] as const;
 export type FakeFundingMode = (typeof FAKE_FUNDING_MODES)[number];
 
@@ -76,6 +83,9 @@ export interface Config {
   port: number;
   logLevel: string;
   marketRules: MarketRules;
+  /** The mounted file with the runtime keys. Null when there is none to watch. */
+  runtimeConfigFile: string | null;
+  runtimeConfigPollMs: number;
   /**
    * After SIGTERM the readiness probe answers 503 and the service keeps serving for this long, so that the load
    * balancer stops sending requests before the server closes.
@@ -135,12 +145,14 @@ interface IntegerRange {
   fallback: number;
   min: number;
   max: number;
+  /** Taken instead of a bad value. */
+  whenBad: number;
 }
 
-const between = (fallback: number, min: number, max: number): IntegerRange => ({ fallback, min, max });
+const between = (fallback: number, min: number, max: number, whenBad = fallback): IntegerRange => ({ fallback, min, max, whenBad });
 const stripSlashes = (address: string): string => address.replace(/\/+$/, "");
 
-/** Typed access to the environment. A bad value is noted in `problems` and replaced by its fallback, so all are reported. */
+/** Typed access to settings. A bad value is noted in `problems` and replaced, so all of them are reported. */
 class Env {
   readonly problems: string[] = [];
 
@@ -152,22 +164,22 @@ class Env {
     return value === "" ? undefined : value;
   }
 
-  integer(name: string, { fallback, min, max }: IntegerRange): number {
+  integer(name: string, { fallback, min, max, whenBad }: IntegerRange): number {
     const raw = this.text(name);
     if (raw === undefined) return fallback;
     const parsed = Number(raw);
     if (Number.isInteger(parsed) && parsed >= min && parsed <= max) return parsed;
     this.problems.push(`${name} must be an integer from ${min} to ${max}`);
-    return fallback;
+    return whenBad;
   }
 
-  choice<T extends string>(name: string, allowed: readonly T[], fallback: T): T {
+  choice<T extends string>(name: string, allowed: readonly T[], fallback: T, whenBad = fallback): T {
     const raw = this.text(name);
     if (raw === undefined) return fallback;
     const match = allowed.find((option) => option === raw);
     if (match !== undefined) return match;
     this.problems.push(`${name} must be one of: ${allowed.join(", ")}`);
-    return fallback;
+    return whenBad;
   }
 
   /** `raw` when it is a URL of one of the protocols, else null. Only a connection string may carry a login. */
@@ -181,18 +193,22 @@ class Env {
     return null;
   }
 
-  /** The market rules and log level, on top of `base`. A minimum above the maximum keeps both of `base`. */
-  runtime(base: RuntimeSettings): RuntimeSettings {
-    const { fundingMin, fundingMax, minLeadMs } = base.marketRules;
-    const logLevel = this.choice("LOG_LEVEL", LOG_LEVELS, base.logLevel);
-    const min = this.integer("MARKET_FUNDING_MIN", between(fundingMin, 1, FUNDING_AMOUNT_LIMIT));
-    const max = this.integer("MARKET_FUNDING_MAX", between(fundingMax, 1, FUNDING_AMOUNT_LIMIT));
-    const lead = this.integer("MARKET_MIN_LEAD_MS", between(minLeadMs, 0, MAX_MIN_LEAD_MS));
-    if (min > max) {
+  /**
+   * The runtime keys on top of `base`. A bad value gives the one of `inForce`, and so do both funding bounds when the
+   * minimum is above the maximum.
+   */
+  runtime(base: RuntimeSettings, inForce: RuntimeSettings = base): RuntimeSettings {
+    const { marketRules: rules } = base;
+    const { marketRules: kept } = inForce;
+    const logLevel = this.choice("LOG_LEVEL", LOG_LEVELS, base.logLevel, inForce.logLevel);
+    let fundingMin = this.integer("MARKET_FUNDING_MIN", between(rules.fundingMin, 1, FUNDING_AMOUNT_LIMIT, kept.fundingMin));
+    let fundingMax = this.integer("MARKET_FUNDING_MAX", between(rules.fundingMax, 1, FUNDING_AMOUNT_LIMIT, kept.fundingMax));
+    const minLeadMs = this.integer("MARKET_MIN_LEAD_MS", between(rules.minLeadMs, 0, MAX_MIN_LEAD_MS, kept.minLeadMs));
+    if (fundingMin > fundingMax) {
       this.problems.push("MARKET_FUNDING_MIN must not be greater than MARKET_FUNDING_MAX");
-      return { logLevel, marketRules: { fundingMin, fundingMax, minLeadMs: lead } };
+      ({ fundingMin, fundingMax } = kept);
     }
-    return { logLevel, marketRules: { fundingMin: min, fundingMax: max, minLeadMs: lead } };
+    return { logLevel, marketRules: { fundingMin, fundingMax, minLeadMs } };
   }
 }
 
@@ -276,6 +292,8 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
     port: env.integer("PORT", between(8080, 1, 65535)),
     logLevel,
     marketRules,
+    runtimeConfigFile: env.text("RUNTIME_CONFIG_FILE") ?? null,
+    runtimeConfigPollMs: env.integer("RUNTIME_CONFIG_POLL_MS", between(10_000, 1000, 3_600_000)),
     auth,
     trading,
     keycloak,
@@ -292,4 +310,65 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
   };
   if (env.problems.length > 0) throw new ConfigError(env.problems);
   return config;
+}
+
+/** The runtime keys that the environment sets. */
+export function runtimeKeysInEnv(vars: NodeJS.ProcessEnv): RuntimeKey[] {
+  const env = new Env(vars);
+  return RUNTIME_KEYS.filter((key) => env.text(key) !== undefined);
+}
+
+export interface RuntimeFileResult {
+  settings: RuntimeSettings;
+  /** What was ignored and why, for the log. Never contains a value. */
+  problems: string[];
+}
+
+const isRuntimeKey = (name: string): name is RuntimeKey => (RUNTIME_KEYS as readonly string[]).includes(name);
+
+/** KEY=value lines; blank ones and comments are skipped, and the last line of a repeated key counts. */
+function readRuntimeLines(content: string, problems: string[]): Map<RuntimeKey, string> {
+  const values = new Map<RuntimeKey, string>();
+  for (const [index, raw] of content.split(/\r?\n/).entries()) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const [, name = "", value = ""] = /^([^=]*)=(.*)$/.exec(line) ?? [];
+    const key = name.trim();
+    if (isRuntimeKey(key)) values.set(key, value.trim());
+    else problems.push(`Line ${index + 1} does not set a runtime key (${RUNTIME_KEYS.join(", ")})`);
+  }
+  return values;
+}
+
+/**
+ * The settings that the content of the runtime file gives. A key that is missing has its `startup` value, so deleting
+ * a line undoes it. A bad or empty value keeps the one of `inForce`, and a key in `envKeys` keeps the environment's.
+ * Never throws.
+ */
+export function parseRuntimeFile(content: string, startup: RuntimeSettings, envKeys: readonly string[], inForce: RuntimeSettings): RuntimeFileResult {
+  const problems: string[] = [];
+  const values = readRuntimeLines(content, problems);
+  const empty = new Set<RuntimeKey>();
+  for (const [key, value] of values) {
+    if (envKeys.includes(key)) {
+      problems.push(`${key} is set in the environment, which wins over the file`);
+      values.delete(key);
+    } else if (value === "") {
+      problems.push(`${key} is empty; delete the line to go back to the startup value`);
+      empty.add(key);
+    }
+  }
+
+  const source = (key: RuntimeKey): RuntimeSettings => (empty.has(key) ? inForce : startup);
+  const base: RuntimeSettings = {
+    logLevel: source("LOG_LEVEL").logLevel,
+    marketRules: {
+      fundingMin: source("MARKET_FUNDING_MIN").marketRules.fundingMin,
+      fundingMax: source("MARKET_FUNDING_MAX").marketRules.fundingMax,
+      minLeadMs: source("MARKET_MIN_LEAD_MS").marketRules.minLeadMs,
+    },
+  };
+  const env = new Env(Object.fromEntries(values));
+  const settings = env.runtime(base, inForce);
+  return { settings, problems: [...problems, ...env.problems] };
 }

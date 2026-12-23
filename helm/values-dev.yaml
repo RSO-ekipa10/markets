@@ -1,3 +1,6 @@
 # Dev overrides. Everything else stays as in values.yaml.
 env:
   APP_ENV: dev
+
+runtime:
+  LOG_LEVEL: debug

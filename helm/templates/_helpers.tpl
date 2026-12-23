@@ -3,6 +3,15 @@
 {{- trimSuffix "-" (trunc 63 .Release.Name) -}}
 {{- end -}}
 
+{{/* ConfigMap of the runtime file. */}}
+{{- define "markets.runtimeName" -}}
+{{- printf "%s-runtime" (trimSuffix "-" (trunc 55 .Release.Name)) -}}
+{{- end -}}
+
+{{- define "markets.runtimeDir" -}}
+/etc/markets/runtime
+{{- end -}}
+
 {{- define "markets.matchLabels" -}}
 app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}

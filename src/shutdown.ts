@@ -14,6 +14,8 @@ export interface ShutdownSteps {
   readonly stopOpeningRetry: () => Promise<void>;
   /** Stops the outbox relay: it finishes the batch it is publishing. */
   readonly stopRelay: () => Promise<void>;
+  /** Stops reading the runtime file. */
+  readonly stopRuntimeConfig: () => Promise<void>;
   /** Sends what the broker connections still hold and closes them. */
   readonly closeEvents: () => Promise<void>;
   /** Closes the database connections. Last, because everything before it may still use them. */
@@ -43,10 +45,10 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(
 /**
  * Handles the first SIGTERM or SIGINT; later ones are ignored. Readiness flips to 503 and the process keeps serving for
  * delayMs so the load balancer can stop sending traffic. Then it runs, in this order, the server close, the consumer
- * stop, the retry worker stop, the relay stop, the close of the broker connections and the database close. A request
- * in flight may still write what the workers read, the consumer writes to the database while it handles a message, and
- * the relay and the retry worker use the database until they have stopped. A failing step, or one that hangs past the
- * timeout, exits with 1 and the steps after it do not run.
+ * stop, the retry worker stop, the relay stop, the end of the runtime file's polling, the close of the broker
+ * connections and the database close. A request in flight may still write what the workers read, the consumer writes to
+ * the database while it handles a message, and the relay and the retry worker use the database until they have stopped.
+ * A failing step, or one that hangs past the timeout, exits with 1 and the steps after it do not run.
  */
 export function createShutdown(steps: ShutdownSteps, settings: ShutdownOptions): (signal: string) => Promise<void> {
   const { logger, delayMs, exit } = settings;
@@ -75,6 +77,7 @@ export function createShutdown(steps: ShutdownSteps, settings: ShutdownOptions):
       await steps.stopConsumer();
       await steps.stopOpeningRetry();
       await steps.stopRelay();
+      await steps.stopRuntimeConfig();
       await steps.closeEvents();
       await steps.closeDatabase();
     } catch (error) {

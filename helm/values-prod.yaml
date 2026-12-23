@@ -4,3 +4,9 @@ env:
   # Left empty on purpose: the service then refuses to start with "AUTH_ISSUER is required", where a wrong issuer would
   # make it answer 401 to every token.
   AUTH_ISSUER: ""
+
+runtime:
+  LOG_LEVEL: info
+  MARKET_FUNDING_MIN: "100"
+  MARKET_FUNDING_MAX: "100000"
+  MARKET_MIN_LEAD_MS: "300000"

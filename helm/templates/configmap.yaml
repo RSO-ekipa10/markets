@@ -1,4 +1,4 @@
-{{- /* PORT and TRADING_URL come from service and trading; the schema keeps them out of env. */ -}}
+{{- /* PORT, TRADING_URL and RUNTIME_CONFIG_FILE follow the rest of the chart; the schema keeps them out of env. */ -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,6 +8,7 @@ metadata:
 data:
   PORT: {{ quote .Values.service.port }}
   TRADING_URL: {{ include "markets.tradingEndpoint" . | quote }}
+  RUNTIME_CONFIG_FILE: {{ include "markets.runtimeDir" . }}/runtime.env
   {{- range $name, $setting := .Values.env }}
   {{ $name }}: {{ quote $setting }}
   {{- end }}

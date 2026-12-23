@@ -72,21 +72,23 @@ When the outcome of the call is unknown (a timeout, a network error, a server er
 
 ## Configuration
 
-Settings are read once at startup. A bad value stops the process and names every problem; the value itself is never printed. `APP_ENV=local` is the only mode that may leave out the settings marked required.
+Settings are read once at startup, except the four marked **runtime**, which can also change later (see "Runtime configuration"). A bad value stops the process and names every problem; the value itself is never printed. `APP_ENV=local` is the only mode that may leave out the settings marked required.
 
 | Name | Default | Meaning |
 |---|---|---|
 | `APP_ENV` | `production` | `local` allows the local defaults. Any other value is a deployed environment. |
 | `PORT` | `8080` | HTTP port, 1 to 65535. |
-| `LOG_LEVEL` | `info` | One of `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent`. |
+| `RUNTIME_CONFIG_FILE` | none | The file with the runtime settings. Without it nothing is watched. The chart sets it to `/etc/markets/runtime/runtime.env` and refuses it in `env`. |
+| `RUNTIME_CONFIG_POLL_MS` | `10000` | How often that file is read again, 1000 to 3600000. |
+| `LOG_LEVEL` | `info` | **runtime.** One of `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent`. |
 | `AUTH_JWKS_URL` | required (local default) | Where the token signing keys are published. |
 | `AUTH_ISSUER` | required (local default) | Expected `iss` of the tokens. |
 | `AUTH_AUDIENCE` | required (local default) | Expected `aud` of the tokens. |
 | `AUTH_ROLES_CLAIM` | `realm_access.roles` | Claim path of the realm roles. |
 | `AUTH_TENANT_CLAIM` | `organization` | Claim of the tenant (the organization alias is the tenant id); the tenant role is read from `<claim>.<alias>.groups`. |
-| `MARKET_FUNDING_MIN` | `100` | Smallest funding amount of a market, in credits (1 to 1000000, not above the maximum). |
-| `MARKET_FUNDING_MAX` | `100000` | Largest funding amount (1 to 1000000). |
-| `MARKET_MIN_LEAD_MS` | `300000` | How far ahead of now a new market's close time must lie (0 to one week). |
+| `MARKET_FUNDING_MIN` | `100` | **runtime.** Smallest funding amount of a market, in credits (1 to 1000000, not above the maximum). |
+| `MARKET_FUNDING_MAX` | `100000` | **runtime.** Largest funding amount (1 to 1000000). |
+| `MARKET_MIN_LEAD_MS` | `300000` | **runtime.** How far ahead of now a new market's close time must lie (0 to one week). |
 | `DATABASE_URL` | required (local: none) | PostgreSQL connection string with its login, `postgres://` or `postgresql://`. It comes from the Secret and never from `env`; it is not printed. Only `APP_ENV=local` may leave it out, and the data then stays in memory. |
 | `DATABASE_POOL_MAX` | `5` | Most connections the service opens to the database, 1 to 50. |
 | `NATS_URL` | required (local: none) | The NATS server, `nats://` or `tls://`, for example `nats://nats:4222`. Only `APP_ENV=local` may leave it out, and then only without `DATABASE_URL`: with a database, no tenant is registered without the `TenantCreated` events from the broker, so it is required. Without it the events are only logged. |
@@ -107,6 +109,30 @@ Settings are read once at startup. A bad value stops the process and names every
 
 With `APP_ENV=local` the token settings default to a Keycloak on port 8081 (`AUTH_JWKS_URL`, `AUTH_ISSUER` and `AUTH_AUDIENCE` as in `src/config.ts`). Tokens are always verified. A local run may leave out `TRADING_URL`; once it is set, `KEYCLOAK_URL`, `KEYCLOAK_REALM` and `MARKETS_CLIENT_SECRET` are needed as well. A deployed run needs all of them.
 
+### Runtime configuration
+
+Four keys change without a restart: `LOG_LEVEL`, `MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX` and `MARKET_MIN_LEAD_MS`. Their value comes from the defaults, then the file `RUNTIME_CONFIG_FILE`, then the environment, and the last one that sets a key wins (ADR-037). The file has `KEY=value` lines; blank lines and lines that start with `#` are skipped. It is read before the server listens and then every `RUNTIME_CONFIG_POLL_MS`, and applied when its content has changed. New market rules hold from the next request on; existing markets keep what they were created with.
+
+- A key that is missing from the file has its startup value, so deleting a line undoes it.
+- A bad or empty value is logged as a warning and the value in force stays. The same goes for both funding bounds when the minimum would be above the maximum.
+- A key that the environment sets keeps that value, and the file's is logged and ignored.
+- Any other line is logged and ignored.
+- A file that cannot be read changes nothing and is logged once.
+
+The chart writes its `runtime` values into the ConfigMap `markets-runtime` and mounts it as a directory. It is not part of the checksum that restarts the Pods, and the chart refuses the four keys in `env`, where they would switch the file off.
+
+#### Changing a runtime key in the cluster
+
+The usual way is a release, from an up-to-date `main`, because Helm also applies whatever else differs in the chart:
+
+```bash
+helm upgrade markets ./helm -n prod --reuse-values --set-string runtime.MARKET_FUNDING_MAX=50000
+```
+
+The same command with `--dry-run=server` shows first what would change. The Pods are not restarted: the kubelet updates the mounted file within about a minute, and the service applies it at its next read. The log line "Applied the runtime configuration" confirms it, unless the new `LOG_LEVEL` hides `info`.
+
+Editing the ConfigMap by hand (`kubectl -n prod edit configmap markets-runtime`) is for an incident only. Either way the next deploy from the pipeline renders the values in Git again, so a change that should last goes into `helm/values-prod.yaml` through a pull request.
+
 ## Shutdown
 
 On SIGTERM (Kubernetes) or SIGINT (a terminal):
@@ -115,6 +141,7 @@ On SIGTERM (Kubernetes) or SIGINT (a terminal):
 - the HTTP server then closes, so requests in flight finish;
 - the tenant events consumer finishes the message in hand and closes its connection;
 - the opening-retry worker and the outbox relay stop after the row or batch in progress;
+- the runtime file is no longer read;
 - the publisher's NATS connection drains and closes;
 - the database connections close;
 - the process exits.
@@ -148,7 +175,7 @@ The use cases run against in-memory adapters and the web tests send real signed 
 
 `npm run test:integration` needs a running Docker daemon. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings under concurrency and the database constraints. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
 
-The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does).
+The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does), also with `--set networkPolicy.enabled=true`.
 
 ## Layout
 
@@ -156,13 +183,13 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 |---|---|
 | `src/domain` | The market and its rules, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
-| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change |
+| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change and the runtime-file watcher |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
 | `migrations/shared`, `migrations/tenant` | The SQL files: the schema `shared` once, and the tables of a tenant schema |
 | `contracts` | The OpenAPI and AsyncAPI contracts, and what markets expects of trading |
-| `helm` | Chart: Deployment, Service, ConfigMap, smoke test |
+| `helm` | Chart: Deployment, Service, ConfigMap, a watched runtime ConfigMap, smoke test |
 
 The linter keeps dependencies pointing inward.
 
@@ -170,7 +197,9 @@ The linter keeps dependencies pointing inward.
 
 A pull request runs the shared pipeline: lint, type check, tests and the chart. A merge to `main` builds the image and does not deploy yet. The image holds `dist/`, the production dependencies and the whole `migrations` tree.
 
-The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`).
+The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap and a smoke test, and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`).
+
+With `networkPolicy.enabled` it also installs a NetworkPolicy, which is off by default. The HTTP port then admits only the API gateway and the smoke test of this release, and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port and DNS.
 
 ## What it needs
 
@@ -186,6 +215,7 @@ The chart installs a Deployment, a Service, a ConfigMap, a smoke test and expect
 Still to come:
 
 - Delivery of the chart into the cluster.
+- Chart: before `networkPolicy.enabled` is switched on, check its labels against the Pods in the cluster, which also needs a policy engine; a label that matches nothing blocks the service.
 - Older `TenantCreated` events: the stream `TENANTS` keeps its events for 30 days by default, so a tenant created earlier has no schema here until its event is published again.
 - The Keycloak client `markets` with its service account, and its secret in `markets-env`.
 - Trading's funding endpoint, which the outgoing contract describes; until it answers, an opening in a cluster stays `opening` or goes back to `draft`.

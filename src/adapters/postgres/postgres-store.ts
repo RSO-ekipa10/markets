@@ -300,28 +300,84 @@ const shareLinkOf = (row: ShareLinkColumns): ShareLink => ({
   createdBy: row.created_by, createdAt: row.created_at, expiresAt: row.expires_at, revokedAt: row.revoked_at,
 });
 
+/**
+ * What a statement is about: the links of a tenant, the one link of a token, or the links that ended before a moment.
+ * One table holds the links of all tenants, so PostgreSQL holds a statement to its scope, whatever its conditions say
+ * (migrations/shared/005_share_link_policies.sql). Without a scope it finds nothing.
+ */
+type LinkScope = { tenantId: string } | { tokenHash: string } | { endedBefore: Date };
+
+/** Sets the scope from the three values at $first. They last until the end of the transaction. */
+const enterScope = (first: number): string =>
+  `set_config('app.tenant_id', $${first}, true), set_config('app.share_token_hash', $${first + 1}, true), set_config('app.links_ended_before', $${first + 2}, true)`;
+
+/** Always all three, so that nothing stays of a scope that the same transaction was in before. */
+const valuesOfScope = (scope: LinkScope): string[] => [
+  "tenantId" in scope ? scope.tenantId : "",
+  "tokenHash" in scope ? scope.tokenHash : "",
+  "endedBefore" in scope ? scope.endedBefore.toISOString() : "",
+];
+
+/** The only way to the table: no statement on it goes out without a scope. */
+type LinkTable = {
+  /** The links that match, newest first. `condition` is what follows WHERE, a LIMIT included. */
+  read(scope: LinkScope, condition: string, values: unknown[]): Promise<ShareLink[]>;
+  /** Runs an INSERT, UPDATE or DELETE and returns how many rows it changed. */
+  write(scope: LinkScope, statement: string, values: unknown[]): Promise<number>;
+};
+
+/** Runs `work` in the open transaction, or in one of its own when there is none. */
+type Atomically = <T>(work: (db: Db) => Promise<T>) => Promise<T>;
+
+function linkTableOver(db: Db, atomically: Atomically): LinkTable {
+  return {
+    async read(scope, condition, values) {
+      // Scope and rows in one statement, so opening a link takes no more round trips than without the policies. That is
+      // only right if the scope is set before the first row is checked, and SQL promises no order: with set_config simply
+      // next to the table, PostgreSQL reads the table first and finds nothing. A LATERAL subquery that uses a column of
+      // the other side cannot run before it has that row, and OFFSET keeps the planner from merging the two.
+      const found = await db.query<ShareLinkColumns>(
+        `WITH scope AS MATERIALIZED (SELECT concat(${enterScope(values.length + 1)}) IS NOT NULL AS entered)
+         SELECT link.* FROM scope CROSS JOIN LATERAL (
+                  SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links WHERE scope.entered AND ${condition} OFFSET 0
+                ) AS link
+          ORDER BY link.id DESC`,
+        [...values, ...valuesOfScope(scope)],
+      );
+      return found.rows.map(shareLinkOf);
+    },
+    write: (scope, statement, values) =>
+      // Two statements: the policy of an UPDATE or DELETE may be checked before anything else in the same one.
+      atomically(async (connection) => {
+        await connection.query(`SELECT ${enterScope(1)}`, valuesOfScope(scope));
+        return affected(await connection.query(statement, values));
+      }),
+  };
+}
+
 /** Works across tenants, so it finds by the token's hash and by nothing else, and the purge tells a number only. */
-function shareLinkIndexOver(db: Db): ShareLinkIndex {
+function shareLinkIndexOver(links: LinkTable): ShareLinkIndex {
   return {
     async findByTokenHash(tokenHash) {
-      const found = await db.query<ShareLinkColumns>(`SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links WHERE token_hash = $1`, [tokenHash]);
-      const row = found.rows[0];
-      return row === undefined ? null : shareLinkOf(row);
+      const [link] = await links.read({ tokenHash }, "token_hash = $1", [tokenHash]);
+      return link ?? null;
     },
-    async purgeEnded(olderThan) {
+    purgeEnded(olderThan) {
       // LEAST skips nulls, so a link that is neither revoked nor expiring compares as null and stays. The same expression
-      // is in share_links_ended_idx.
-      return affected(await db.query("DELETE FROM shared.share_links WHERE LEAST(revoked_at, expires_at) < $1", [olderThan]));
+      // is in share_links_ended_idx. The condition stays beside the policy, which does not hold a superuser: without it
+      // the purge of a local run would delete every link.
+      return links.write({ endedBefore: olderThan }, "DELETE FROM shared.share_links WHERE LEAST(revoked_at, expires_at) < $1", [olderThan]);
     },
   };
 }
 
-/** One table holds the links of all tenants, so every statement here names the tenant, always as $1. */
-function shareLinksOver(db: Db, tenantId: string): ShareLinkRepository {
+/** Every statement here names the tenant, always as $1, and is in the scope of that tenant besides. */
+function shareLinksOver(links: LinkTable, tenantId: string): ShareLinkRepository {
   return {
     async insert(link) {
       if (link.tenantId !== tenantId) throw new Error(`The share link belongs to tenant ${link.tenantId}, not to ${tenantId}`);
-      await db.query(
+      await links.write(
+        { tenantId },
         `INSERT INTO shared.share_links (tenant_id, id, market_id, token_hash, type, emails, created_by, created_at, expires_at, revoked_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [tenantId, link.id, link.marketId, link.tokenHash, link.type, link.emails, link.createdBy, link.createdAt, link.expiresAt, link.revokedAt],
@@ -329,22 +385,20 @@ function shareLinksOver(db: Db, tenantId: string): ShareLinkRepository {
     },
     async findById(id) {
       if (!UUID.test(id)) return null;
-      const found = await db.query<ShareLinkColumns>(`SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
-      const row = found.rows[0];
-      return row === undefined ? null : shareLinkOf(row);
+      const [link] = await links.read({ tenantId }, "tenant_id = $1 AND id = $2", [tenantId, id]);
+      return link ?? null;
     },
-    async list({ marketId, createdBy, limit, beforeId }) {
-      const found = await db.query<ShareLinkColumns>(
-        `SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links
-          WHERE tenant_id = $1 AND market_id = $2 AND ($3::text IS NULL OR created_by = $3::text) AND ($4::uuid IS NULL OR id < $4::uuid)
+    list({ marketId, createdBy, limit, beforeId }) {
+      return links.read(
+        { tenantId },
+        `tenant_id = $1 AND market_id = $2 AND ($3::text IS NULL OR created_by = $3::text) AND ($4::uuid IS NULL OR id < $4::uuid)
           ORDER BY id DESC LIMIT $5`,
         [tenantId, marketId, createdBy, beforeId, limit],
       );
-      return found.rows.map(shareLinkOf);
     },
     async revoke(id, at) {
-      const revoked = await db.query("UPDATE shared.share_links SET revoked_at = $3 WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL", [tenantId, id, at]);
-      return affected(revoked) === 1;
+      const revoked = await links.write({ tenantId }, "UPDATE shared.share_links SET revoked_at = $3 WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL", [tenantId, id, at]);
+      return revoked === 1;
     },
   };
 }
@@ -352,18 +406,24 @@ function shareLinksOver(db: Db, tenantId: string): ShareLinkRepository {
 // ---------------------------------------------------------------------------------------------------------------
 // The store
 
-function sharedOver(db: Db, withinTransaction: boolean, logger: Logger): SharedRepositories {
+/** What the repositories run on: the pool, or the connection of an open transaction. */
+type Ground = { db: Db; withinTransaction: boolean; atomically: Atomically };
+
+const onTransaction = (connection: Db): Ground => ({ db: connection, withinTransaction: true, atomically: (work) => work(connection) });
+
+function sharedOver({ db, withinTransaction, atomically }: Ground, logger: Logger): SharedRepositories {
   return {
     outbox: outboxOver(db),
     inbox: inboxOver(db),
     tenants: registryOver(db, withinTransaction, logger),
     pendingOpenings: pendingOpeningsOver(db),
-    shareLinkIndex: shareLinkIndexOver(db),
+    shareLinkIndex: shareLinkIndexOver(linkTableOver(db, atomically)),
   };
 }
 
-function tenantOver(db: Db, withinTransaction: boolean, tenantId: string, logger: Logger): TenantRepositories {
-  return { ...sharedOver(db, withinTransaction, logger), markets: marketsOver(db, tenantId), shareLinks: shareLinksOver(db, tenantId) };
+function tenantOver(ground: Ground, tenantId: string, logger: Logger): TenantRepositories {
+  const { db, atomically } = ground;
+  return { ...sharedOver(ground, logger), markets: marketsOver(db, tenantId), shareLinks: shareLinksOver(linkTableOver(db, atomically), tenantId) };
 }
 
 export class PostgresStore implements Store {
@@ -375,17 +435,19 @@ export class PostgresStore implements Store {
    * Pod may provision a tenant during a rollout and leave its schema behind this version's files.
    */
   private readonly checked = new Map<string, Promise<void>>();
+  private readonly onPool: Ground;
 
   constructor(
     private readonly pool: pg.Pool,
     private readonly logger: Logger = quiet,
     private readonly folders: MigrationFolders = MIGRATIONS_DIRS,
   ) {
-    this.repositories = sharedOver(pool, false, logger);
+    this.onPool = { db: pool, withinTransaction: false, atomically: (work) => this.withTransaction(work) };
+    this.repositories = sharedOver(this.onPool, logger);
   }
 
   transaction<T>(work: (repositories: SharedRepositories) => Promise<T>): Promise<T> {
-    return this.withTransaction((connection) => work(sharedOver(connection, true, this.logger)));
+    return this.withTransaction((connection) => work(sharedOver(onTransaction(connection), this.logger)));
   }
 
   async forTenant(tenantId: string): Promise<TenantStore | null> {
@@ -398,8 +460,8 @@ export class PostgresStore implements Store {
     await this.migrateOnFirstUse(id);
     return {
       tenantId: id,
-      repositories: tenantOver(this.pool, false, id, this.logger),
-      transaction: (work) => this.withTransaction((connection) => work(tenantOver(connection, true, id, this.logger))),
+      repositories: tenantOver(this.onPool, id, this.logger),
+      transaction: (work) => this.withTransaction((connection) => work(tenantOver(onTransaction(connection), id, this.logger))),
     };
   }
 

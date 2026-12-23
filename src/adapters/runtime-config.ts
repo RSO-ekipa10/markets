@@ -27,6 +27,14 @@ export class RuntimeSettingsHolder implements MarketRulesSource {
   }
 }
 
+/** Puts new settings in force: the rules for the use cases, the level for the logger. */
+export function applySettings(holder: RuntimeSettingsHolder, logger: { level: string }): (settings: RuntimeSettings) => void {
+  return (settings) => {
+    holder.set(settings);
+    logger.level = settings.logLevel;
+  };
+}
+
 export interface RuntimeConfigWatcherOptions {
   /** RUNTIME_CONFIG_FILE. Its ConfigMap has to be mounted as a directory; a subPath mount never changes. */
   readonly file: string;

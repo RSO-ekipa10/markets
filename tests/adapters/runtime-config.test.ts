@@ -2,9 +2,10 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { RuntimeConfigWatcher, RuntimeSettingsHolder } from "../../src/adapters/runtime-config.js";
+import { RuntimeConfigWatcher, RuntimeSettingsHolder, applySettings } from "../../src/adapters/runtime-config.js";
 import { DEFAULT_RUNTIME_SETTINGS } from "../../src/config.js";
 import type { RuntimeSettings } from "../../src/config.js";
+import { createLogger } from "../../src/logger.js";
 import { RecordingLogger } from "../support/fakes.js";
 
 describe("RuntimeSettingsHolder", () => {
@@ -24,6 +25,24 @@ describe("RuntimeSettingsHolder", () => {
     const holder = new RuntimeSettingsHolder(DEFAULT_RUNTIME_SETTINGS);
     holder.get().marketRules.fundingMax = 1;
     expect(DEFAULT_RUNTIME_SETTINGS.marketRules.fundingMax).toBe(100_000);
+  });
+});
+
+describe("applySettings", () => {
+  it("changes the rules and what the logger, and a child made later, writes", () => {
+    const written: string[] = [];
+    const logger = createLogger("info", { write: (line) => void written.push(line) });
+    const holder = new RuntimeSettingsHolder(DEFAULT_RUNTIME_SETTINGS);
+    const apply = applySettings(holder, logger);
+
+    apply({ logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 3 } });
+    logger.debug("shown");
+    logger.child({}).debug("shown by a child");
+    apply({ ...DEFAULT_RUNTIME_SETTINGS, logLevel: "error" });
+    logger.info("hidden");
+
+    expect(written.map((line) => (JSON.parse(line) as { msg: string }).msg)).toEqual(["shown", "shown by a child"]);
+    expect(holder.get()).toEqual({ ...DEFAULT_RUNTIME_SETTINGS, logLevel: "error" });
   });
 });
 

@@ -2,7 +2,7 @@ import { DEFAULT_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AG
 import type { MarketRules } from "./domain/market.js";
 import { OPENING_LEASE_MS } from "./usecases/support.js";
 
-// Everything is read from the environment once, at startup. A bad value stops the process with one message that lists
+// The environment is read once, at startup. A bad value stops the process with one message that lists
 // every problem; the value itself is never part of it, because it may be a password.
 //
 // The keys in RUNTIME_KEYS can also change later (ADR-037): defaults, then the watched runtime file, then the

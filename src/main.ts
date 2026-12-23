@@ -9,7 +9,7 @@ import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
 import { OutboxRelay } from "./adapters/outbox/relay.js";
 import { runMigrations } from "./adapters/postgres/migrate.js";
 import { PostgresStore, createPool } from "./adapters/postgres/postgres-store.js";
-import { RuntimeConfigWatcher, RuntimeSettingsHolder } from "./adapters/runtime-config.js";
+import { RuntimeConfigWatcher, RuntimeSettingsHolder, applySettings } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
 import { randomIds, systemClock } from "./adapters/system.js";
 import { ClientCredentialsTokenProvider } from "./adapters/trading/token-provider.js";
@@ -127,10 +127,7 @@ async function main(): Promise<void> {
           startup,
           envKeys: runtimeKeysInEnv(process.env),
           inForce: () => rules.get(),
-          apply: (settings) => {
-            rules.set(settings);
-            logger.level = settings.logLevel;
-          },
+          apply: applySettings(rules, logger),
           logger,
         });
   await runtimeConfig?.start();

@@ -121,6 +121,18 @@ Four keys change without a restart: `LOG_LEVEL`, `MARKET_FUNDING_MIN`, `MARKET_F
 
 The chart writes its `runtime` values into the ConfigMap `markets-runtime` and mounts it as a directory. It is not part of the checksum that restarts the Pods, and the chart refuses the four keys in `env`, where they would switch the file off.
 
+#### Changing a runtime key in the cluster
+
+The usual way is a release, from an up-to-date `main`, because Helm also applies whatever else differs in the chart:
+
+```bash
+helm upgrade markets ./helm -n prod --reuse-values --set-string runtime.MARKET_FUNDING_MAX=50000
+```
+
+The same command with `--dry-run=server` shows first what would change. The Pods are not restarted: the kubelet updates the mounted file within about a minute, and the service applies it at its next read. The log line "Applied the runtime configuration" confirms it, unless the new `LOG_LEVEL` hides `info`.
+
+Editing the ConfigMap by hand (`kubectl -n prod edit configmap markets-runtime`) is for an incident only. Either way the next deploy from the pipeline renders the values in Git again, so a change that should last goes into `helm/values-prod.yaml` through a pull request.
+
 ## Shutdown
 
 On SIGTERM (Kubernetes) or SIGINT (a terminal):

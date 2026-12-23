@@ -295,7 +295,7 @@ describe("contracts/asyncapi.yaml", () => {
       }],
       ["with another specversion", "MarketOpenedEvent", () => ({ ...opened(), specversion: "0.3" })],
       ["with the type of another event", "MarketOpenedEvent", () => ({ ...opened(), type: "si.chance.markets.MarketClosed.v1" })],
-      // A field the contract does not know, such as an e-mail address, must not slip into the data (DM-14).
+      // A field the contract does not know, such as an e-mail address, must not slip into the data.
       ["with an unknown data field", "MarketOpenedEvent", () => ({ ...opened(), data: { ...opened().data, email: "someone@example.test" } })],
       ["with an id that is not a UUID", "MarketOpenedEvent", () => ({ ...opened(), id: "not-a-uuid" })],
       ["with an outcome other than YES or NO", "MarketResolvedEvent", () => ({ ...resolved(), data: { outcome: "MAYBE" } })],

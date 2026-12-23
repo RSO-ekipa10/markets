@@ -98,6 +98,10 @@ runtime:
   MARKET_FUNDING_MAX: "100000"
   # A new market closes at least this long from now (5 minutes).
   MARKET_MIN_LEAD_MS: "300000"
+  # Open markets whose close time has passed are closed by the service. "false" switches that off, and so does any
+  # other value than "true". The interval is the pause between two runs, 1000 to 3600000 ms.
+  AUTO_CLOSE_ENABLED: "true"
+  AUTO_CLOSE_INTERVAL_MS: "15000"
 
 # Closes the Pods to everything but the gateway and the services that call the internal API, and lets them reach only
 # their dependencies. Off by default: it needs a policy engine in the cluster and labels that match the real Pods, as a

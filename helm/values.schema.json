@@ -76,7 +76,7 @@
       "description": "Startup settings that are not secret. The chart renders PORT from service.port, TRADING_URL from trading and RUNTIME_CONFIG_FILE from the mount; the keys of runtime belong there, because the environment wins over the file; DATABASE_URL and MARKETS_CLIENT_SECRET belong in the Secret; FAKE_FUNDING_MODE is for APP_ENV=local only and never goes into a cluster.",
       "propertyNames": {
         "pattern": "^[A-Z][A-Z0-9_]*$",
-        "not": { "enum": ["PORT", "TRADING_URL", "DATABASE_URL", "MARKETS_CLIENT_SECRET", "FAKE_FUNDING_MODE", "RUNTIME_CONFIG_FILE", "LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS"] }
+        "not": { "enum": ["PORT", "TRADING_URL", "DATABASE_URL", "MARKETS_CLIENT_SECRET", "FAKE_FUNDING_MODE", "RUNTIME_CONFIG_FILE", "LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS", "AUTO_CLOSE_ENABLED", "AUTO_CLOSE_INTERVAL_MS"] }
       },
       "additionalProperties": { "type": "string" },
       "properties": {
@@ -95,7 +95,9 @@
         "LOG_LEVEL": { "enum": ["fatal", "error", "warn", "info", "debug", "trace", "silent"] },
         "MARKET_FUNDING_MIN": { "$ref": "#/definitions/digits" },
         "MARKET_FUNDING_MAX": { "$ref": "#/definitions/digits" },
-        "MARKET_MIN_LEAD_MS": { "$ref": "#/definitions/digits" }
+        "MARKET_MIN_LEAD_MS": { "$ref": "#/definitions/digits" },
+        "AUTO_CLOSE_ENABLED": { "enum": ["true", "false"] },
+        "AUTO_CLOSE_INTERVAL_MS": { "$ref": "#/definitions/digits" }
       }
     },
     "networkPolicy": {

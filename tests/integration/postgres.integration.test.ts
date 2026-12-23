@@ -7,6 +7,7 @@ import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { AutoCloseWorker } from "../../src/adapters/auto-close/worker.js";
 import { FakeFundingClient } from "../../src/adapters/memory/fake-funding-client.js";
 import { MemoryEventPublisher } from "../../src/adapters/memory/memory-publisher.js";
 import { OpeningRetryWorker } from "../../src/adapters/opening-retry/worker.js";
@@ -14,7 +15,7 @@ import { OutboxRelay } from "../../src/adapters/outbox/relay.js";
 import { MIGRATIONS_DIRS, provisionTenantSchema, runMigrations } from "../../src/adapters/postgres/migrate.js";
 import type { MigrationFolders } from "../../src/adapters/postgres/migrate.js";
 import { OUTBOX_RELAY_LOCK_KEY, PostgresStore, createPool } from "../../src/adapters/postgres/postgres-store.js";
-import { randomShareTokens } from "../../src/adapters/system.js";
+import { randomIds, randomShareTokens } from "../../src/adapters/system.js";
 import { DomainError } from "../../src/domain/errors.js";
 import { newMarket } from "../../src/domain/market.js";
 import type { Market, MarketRules } from "../../src/domain/market.js";
@@ -22,6 +23,7 @@ import { hashShareToken } from "../../src/domain/share-link.js";
 import type { ShareLink } from "../../src/domain/share-link.js";
 import { TENANT_CREATED_TYPE, tenantSchemaName } from "../../src/domain/tenant.js";
 import { AdmitShareLink } from "../../src/usecases/admit-share-link.js";
+import { CloseDueMarkets } from "../../src/usecases/close-due-markets.js";
 import { ChangeTenantStatus } from "../../src/usecases/change-tenant-status.js";
 import { CreateMarket } from "../../src/usecases/create-market.js";
 import { CreateShareLink } from "../../src/usecases/create-share-link.js";
@@ -1051,6 +1053,40 @@ describe("the use cases over PostgreSQL", () => {
 
     expect(await column("SELECT count(*)::text AS v FROM shared.inbox WHERE event_id = $1", [notice.eventId])).toEqual(["0"]);
     expect(await store.forTenant(tenantId)).toBeNull();
+  });
+});
+
+describe("the automatic close over PostgreSQL", () => {
+  it("closes every due market exactly once with three instances running at the same time", async () => {
+    const database = await freshDatabase("auto_close");
+    await runMigrations(database, logger);
+    const shared = new PostgresStore(database, logger);
+    const markets = 12;
+    for (const [at, tenantId] of [T1, T2].entries()) {
+      await shared.transaction((repositories) => repositories.tenants.provision(tenantId, now));
+      const tenant = (await shared.forTenant(tenantId))!;
+      for (let n = 1; n <= markets / 2; n += 1) {
+        await tenant.repositories.markets.insert(marketOf(tenantId, marketId(400 + at * 100 + n), { status: "open", version: 3, openedAt: now }));
+      }
+    }
+    const clock = new TestClock(new Date(now.getTime() + 2 * 86_400_000));
+    // A store of its own for each, as separate processes have.
+    const instances = [0, 1, 2].map(() => {
+      const store = new PostgresStore(database, logger);
+      const close = new CloseDueMarkets({ store, clock, ids: randomIds, logger });
+      return new AutoCloseWorker({ store, close, logger, settings: () => ({ enabled: true, intervalMs: 1000 }) });
+    });
+
+    const results = await Promise.all(instances.map((instance) => instance.runOnce()));
+
+    expect(results.reduce((sum, { closed }) => sum + closed, 0)).toBe(markets);
+    const events = await column("SELECT aggregate_id AS v FROM shared.outbox WHERE type = 'si.chance.markets.MarketClosed.v1'", [], database);
+    expect(events).toHaveLength(markets);
+    expect(new Set(events).size).toBe(markets);
+    for (const tenantId of [T1, T2]) {
+      const left = await column(`SELECT status || ' ' || version || ' ' || closed_by AS v FROM "${tenantSchemaName(tenantId)}".markets`, [], database);
+      expect(new Set(left)).toEqual(new Set(["closed 4 system:auto-close"]));
+    }
   });
 });
 

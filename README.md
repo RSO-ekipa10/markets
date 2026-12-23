@@ -1,6 +1,6 @@
 # markets
 
-The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), and a tenant admin closes it and resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Where the market's sharing policy lets them, they also make links that show it to other members, to named people or to everyone. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution, and each link made or revoked, writes an event. The data is kept in PostgreSQL: the markets in one schema per tenant, so no query can reach another tenant's rows, and the share links in one table for all, because a link has to be found before its tenant is known.
+The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), it is closed by a tenant admin or by the service when its close time has passed, and a tenant admin resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Where the market's sharing policy lets them, they also make links that show it to other members, to named people or to everyone. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution, and each link made or revoked, writes an event. The data is kept in PostgreSQL: the markets in one schema per tenant, so no query can reach another tenant's rows, and the share links in one table for all, because a link has to be found before its tenant is known.
 
 ## API
 
@@ -12,7 +12,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 | `GET /v1/markets/{id}` | trader, tenant admin | One market; a draft or opening market is `404` for a trader |
 | `POST /v1/markets` | tenant admin | Create a market in `draft` (`201` and `Location`) |
 | `POST /v1/markets/{id}/open` | tenant admin, the creator | Fund and open a draft market: `200` when it is open, `202` while the funding outcome is unknown and the market stays `opening` |
-| `POST /v1/markets/{id}/close` | tenant admin | Close an open market |
+| `POST /v1/markets/{id}/close` | tenant admin | Close an open market (the service does so itself at its close time) |
 | `POST /v1/markets/{id}/resolve` | tenant admin | Resolve a closed market with `{"outcome": "YES"}` or `{"outcome": "NO"}` |
 | `POST /v1/markets/{id}/share-links` | trader, tenant admin, as the market's policy says | Make a share link; `201` shows its token, this once |
 | `GET /v1/markets/{id}/share-links?limit=&cursor=` | trader, tenant admin | The market's links, newest first, without their tokens. A trader sees the own ones only |
@@ -23,7 +23,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 
 Token contract v2: the token names exactly one organization (the tenant). The tenant role is that organization's group, `/tenant-admin` or `/trader`, in `organization.<alias>.groups`. A token with both groups, another group or none has no tenant role, and a realm role `trader` or `tenant-admin` counts for nothing. `platform-admin` stays a realm role. A platform admin sees no tenant's data and gets `403` on every markets endpoint, as does a token without a tenant or without a tenant role. A market of another tenant answers `404`, exactly like one that does not exist. A trader who asks for `status=draft` or `status=opening` gets `403`.
 
-A market has a `question` (10 to 200 characters), a `description` (up to 2000), a `closeTime` (later than now plus `MARKET_MIN_LEAD_MS`, at most 366 days ahead), a `startingPrice` (the YES price, 0.01 to 0.99, at most 2 decimals; NO starts at 1 minus it) and a `fundingAmount` (a positive integer in the same unit as payments' amount, between `MARKET_FUNDING_MIN` and `MARKET_FUNDING_MAX`). Its status is one of `draft`, `opening`, `open`, `closed` and `resolved`. Every change raises its `version` by one (DM-04). A request that the status does not allow answers `409` with the code `invalid_state`.
+A market has a `question` (10 to 200 characters), a `description` (up to 2000), a `closeTime` (later than now plus `MARKET_MIN_LEAD_MS`, at most 366 days ahead), a `startingPrice` (the YES price, 0.01 to 0.99, at most 2 decimals; NO starts at 1 minus it) and a `fundingAmount` (a positive integer in the same unit as payments' amount, between `MARKET_FUNDING_MIN` and `MARKET_FUNDING_MAX`). Its status is one of `draft`, `opening`, `open`, `closed` and `resolved`. Every change raises its `version` by one. A request that the status does not allow answers `409` with the code `invalid_state`.
 
 Status codes worth knowing:
 
@@ -72,7 +72,7 @@ Contract: [`contracts/asyncapi.yaml`](contracts/asyncapi.yaml) (AsyncAPI 3.0), w
 | Event | When |
 |---|---|
 | `MarketOpened` | The creator's funding was taken and the market is `open` |
-| `MarketClosed` | A tenant admin closed the market |
+| `MarketClosed` | A tenant admin closed the market, or its close time passed (`closedBy` is then `system:auto-close`) |
 | `MarketResolved` | A tenant admin resolved the market as YES or NO |
 | `ShareLinkCreated` | A member made a share link; the event has its id, type and expiry |
 | `ShareLinkRevoked` | A share link was revoked |
@@ -95,13 +95,23 @@ The migrator and the consumer take the same advisory lock, so a start that migra
 
 ## Suspended organizations
 
-The platform admin can suspend an organization. The tenants service publishes `TenantSuspended` and `TenantReactivated`, and the service keeps each tenant's status in the tenant registry (see "Consuming tenant events"). While a tenant is suspended, creating, opening, closing, resolving and sharing one of its markets answer `403` with the code `tenant_suspended` (`urn:chance:problem:tenant-suspended`), and nothing is written. Listing and reading markets work as before, so members can still see them. Share links can still be listed and revoked, and those that exist go on showing their market, but offer neither joining nor trading: the tenants service and trading refuse both for a suspended organization. The status is read at each request, so a suspension holds from the next request on, and a reactivation lifts it the same way.
+The platform admin can suspend an organization. The tenants service publishes `TenantSuspended` and `TenantReactivated`, and the service keeps each tenant's status in the tenant registry (see "Consuming tenant events"). While a tenant is suspended, creating, opening, closing, resolving and sharing one of its markets answer `403` with the code `tenant_suspended` (`urn:chance:problem:tenant-suspended`), and nothing is written. The automatic close leaves its markets open too, and closes those that are past their close time after the reactivation. Listing and reading markets work as before, so members can still see them. Share links can still be listed and revoked, and those that exist go on showing their market, but offer neither joining nor trading: the tenants service and trading refuse both for a suspended organization. The status is read at each request, so a suspension holds from the next request on, and a reactivation lifts it the same way.
 
 An opening that was already under way when the tenant was suspended is not undone: the funding call has been or may have been made, so the market is settled (open, or back in draft) by the request in flight or by the retry worker.
 
 Run this version of the service before the first suspension. When the consumer's filter changes, it keeps how far it has read, so a `TenantSuspended` that was published while an older version was running can be skipped.
 
-## Opening a market (saga, DM-19)
+## Closing markets automatically
+
+An open market whose `closeTime` has passed is closed by the service: the same change and the same `MarketClosed` event as the admin's close, with `closedBy` set to `system:auto-close`. Every instance runs a worker that does this at start and then every `AUTO_CLOSE_INTERVAL_MS`, so a market shows `open` for up to about that long after its close time.
+
+A run reads the tenant registry and asks each tenant's schema whether anything is due, one lookup in a partial index of the open markets. There is no separate list of deadlines that could disagree with the markets. A due market is claimed with `FOR UPDATE SKIP LOCKED` and closed in a transaction of its own, so instances that run at once take different markets, none is closed twice, and a crash leaves each market either closed with its event or still open. Times are those of the service's clock, not the database's.
+
+A market that fails to close is logged, stays open and is tried again at the next run, and so is a tenant whose markets cannot be read; the others go on. A run takes at most 50 markets of a tenant. When a tenant used all of them, the next run follows at once, but not after a failure. The markets of a suspended tenant wait for its reactivation.
+
+The kill switch `AUTO_CLOSE_ENABLED=false` closes nothing. It and the interval are runtime settings (see "Runtime configuration"); a change of the interval is noticed within 5 seconds.
+
+## Opening a market
 
 Opening needs credits from the creator, which another service holds, so it is a saga with a state that survives a crash:
 
@@ -113,7 +123,7 @@ When the outcome of the call is unknown (a timeout, a network error, a server er
 
 ## Configuration
 
-Settings are read once at startup, except the four marked **runtime**, which can also change later (see "Runtime configuration"). A bad value stops the process and names every problem; the value itself is never printed. `APP_ENV=local` is the only mode that may leave out the settings marked required.
+Settings are read once at startup, except the six marked **runtime**, which can also change later (see "Runtime configuration"). A bad value stops the process and names every problem; the value itself is never printed. `APP_ENV=local` is the only mode that may leave out the settings marked required.
 
 | Name | Default | Meaning |
 |---|---|---|
@@ -133,6 +143,8 @@ Settings are read once at startup, except the four marked **runtime**, which can
 | `MARKET_FUNDING_MIN` | `100` | **runtime.** Smallest funding amount of a market, in credits (1 to 1000000, not above the maximum). |
 | `MARKET_FUNDING_MAX` | `100000` | **runtime.** Largest funding amount (1 to 1000000). |
 | `MARKET_MIN_LEAD_MS` | `300000` | **runtime.** How far ahead of now a new market's close time must lie (0 to one week). |
+| `AUTO_CLOSE_ENABLED` | `true` | **runtime.** The kill switch of the automatic close. `false` closes nothing, and so does any other value than `true`; at startup such a value in the environment stops the service. |
+| `AUTO_CLOSE_INTERVAL_MS` | `15000` | **runtime.** The pause between two runs of the automatic close, 1000 to 3600000. |
 | `DATABASE_URL` | required (local: none) | PostgreSQL connection string with its login, `postgres://` or `postgresql://`. It comes from the Secret and never from `env`; it is not printed. Only `APP_ENV=local` may leave it out, and the data then stays in memory. |
 | `DATABASE_POOL_MAX` | `5` | Most connections the service opens to the database, 1 to 50. |
 | `NATS_URL` | required (local: none) | The NATS server, `nats://` or `tls://`, for example `nats://nats:4222`. Only `APP_ENV=local` may leave it out, and then only without `DATABASE_URL`: with a database, no tenant is registered without the `TenantCreated` events from the broker, so it is required. Without it the events are only logged. |
@@ -155,15 +167,16 @@ With `APP_ENV=local` the token settings default to a Keycloak on port 8081 (`AUT
 
 ### Runtime configuration
 
-Four keys change without a restart: `LOG_LEVEL`, `MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX` and `MARKET_MIN_LEAD_MS`. Their value comes from the defaults, then the file `RUNTIME_CONFIG_FILE`, then the environment, and the last one that sets a key wins (ADR-037). The file has `KEY=value` lines; blank lines and lines that start with `#` are skipped. It is read before the server listens and then every `RUNTIME_CONFIG_POLL_MS`, and applied when its content has changed. New market rules hold from the next request on; existing markets keep what they were created with.
+Six keys change without a restart: `LOG_LEVEL`, `MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX`, `MARKET_MIN_LEAD_MS`, `AUTO_CLOSE_ENABLED` and `AUTO_CLOSE_INTERVAL_MS`. Their value comes from the defaults, then the file `RUNTIME_CONFIG_FILE`, then the environment, and the last one that sets a key wins (ADR-037). The file has `KEY=value` lines; blank lines and lines that start with `#` are skipped. It is read before the server listens and then every `RUNTIME_CONFIG_POLL_MS`, and applied when its content has changed. New market rules hold from the next request on; existing markets keep what they were created with.
 
 - A key that is missing from the file has its startup value, so deleting a line undoes it.
 - A bad or empty value is logged as a warning and the value in force stays. The same goes for both funding bounds when the minimum would be above the maximum.
+- The kill switch is the exception: a value that is neither `true` nor `false`, an empty one included, switches the automatic close off and is logged as an error. A misspelled key is only an unknown line, so check the log after changing the switch.
 - A key that the environment sets keeps that value, and the file's is logged and ignored.
 - Any other line is logged and ignored.
 - A file that cannot be read changes nothing and is logged once.
 
-The chart writes its `runtime` values into the ConfigMap `markets-runtime` and mounts it as a directory. It is not part of the checksum that restarts the Pods, and the chart refuses the four keys in `env`, where they would switch the file off.
+The chart writes its `runtime` values into the ConfigMap `markets-runtime` and mounts it as a directory. It is not part of the checksum that restarts the Pods, and the chart refuses the six keys in `env`, where they would switch the file off.
 
 #### Changing a runtime key in the cluster
 
@@ -171,10 +184,10 @@ Argo CD runs the chart, so a key changes in Git: by a pull request in the reposi
 
 ```yaml
 services:
-  markets: { settings: { "runtime.MARKET_FUNDING_MAX": "50000" } }
+  markets: { settings: { "runtime.MARKET_FUNDING_MAX": "50000", "runtime.AUTO_CLOSE_ENABLED": "false" } }
 ```
 
-The quotes around the number stay, because the chart takes text only. After the merge Argo CD updates the ConfigMap. The image is the same and the Pods are not restarted: the kubelet updates the mounted file within about a minute, and the service applies it at its next read. The log line "Applied the runtime configuration" confirms it, unless the new `LOG_LEVEL` hides `info`. Taking the line out again brings back the value of `helm/values-prod.yaml`.
+The quotes around each value stay, because the chart takes text only. After the merge Argo CD updates the ConfigMap. The image is the same and the Pods are not restarted: the kubelet updates the mounted file within about a minute, and the service applies it at its next read. The log line "Applied the runtime configuration" confirms it, unless the new `LOG_LEVEL` hides `info`. Taking the line out again brings back the value of `helm/values-prod.yaml`.
 
 A change made by hand in the cluster does not last: Argo CD puts back what Git says.
 
@@ -185,7 +198,7 @@ On SIGTERM (Kubernetes) or SIGINT (a terminal):
 - readiness answers 503 at once, and the process keeps serving for `SHUTDOWN_DELAY_MS` so the load balancer can stop sending requests;
 - the HTTP server then closes, so requests in flight finish;
 - the tenant events consumer finishes the message in hand and closes its connection;
-- the opening-retry worker and the outbox relay stop after the row or batch in progress;
+- the opening-retry worker, the automatic close and the outbox relay stop after the row, market or batch in progress;
 - the runtime file is no longer read;
 - the publisher's NATS connection drains and closes;
 - the database connections close;
@@ -218,7 +231,7 @@ npm run test:integration
 
 The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too, and the funding request is checked against `contracts/outgoing/trading-market-funding.openapi.yaml`, and the admission endpoint against the contract tenants wrote for it (`contracts/external`). Two organizations with an admin and a trader each try every endpoint on the other's markets and links; an endpoint that is new in the contract fails that test until it is covered. The trading client and its token provider are tested without a network: `fetch` is replaced and the waits run on fake timers. `npm test -- --coverage` writes the coverage report and enforces 80 %.
 
-`npm run test:integration` needs a running Docker daemon; on GitHub its own workflow, [`integration.yml`](.github/workflows/integration.yml), runs it for every pull request and push to `main`. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings under concurrency, the share links of two organizations in one table, the row-level security of that table and the database constraints. They run as a plain role that owns the database, as in the cluster. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
+`npm run test:integration` needs a running Docker daemon; on GitHub its own workflow, [`integration.yml`](.github/workflows/integration.yml), runs it for every pull request and push to `main`. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings and of due markets under concurrency, the share links of two organizations in one table, the row-level security of that table and the database constraints. They run as a plain role that owns the database, as in the cluster. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
 
 The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does), also with `--set networkPolicy.enabled=true`.
 
@@ -228,7 +241,7 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 |---|---|
 | `src/domain` | The market and its rules, the sharing policy, the share links, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
-| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry worker, the system clock and id generator, the holder of the settings that may change and the runtime-file watcher |
+| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry and automatic-close workers, the system clock and id generator, the holder of the settings that may change and the runtime-file watcher |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |

@@ -13,11 +13,12 @@ describe("RuntimeSettingsHolder", () => {
     const holder = new RuntimeSettingsHolder(DEFAULT_RUNTIME_SETTINGS);
     expect(holder.current()).toEqual(DEFAULT_RUNTIME_SETTINGS.marketRules);
 
-    const next: RuntimeSettings = { logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 0 } };
+    const next: RuntimeSettings = { logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 0 }, autoClose: { enabled: false, intervalMs: 2000 } };
     holder.set(next);
     next.marketRules.fundingMax = 99;
 
-    expect(holder.get()).toEqual({ logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 0 } });
+    expect(holder.get()).toEqual({ logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 0 }, autoClose: { enabled: false, intervalMs: 2000 } });
+    expect(holder.autoClose()).toEqual({ enabled: false, intervalMs: 2000 });
     expect(holder.current()).toEqual({ fundingMin: 1, fundingMax: 2, minLeadMs: 0 });
   });
 
@@ -35,7 +36,7 @@ describe("applySettings", () => {
     const holder = new RuntimeSettingsHolder(DEFAULT_RUNTIME_SETTINGS);
     const apply = applySettings(holder, logger);
 
-    apply({ logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 3 } });
+    apply({ ...DEFAULT_RUNTIME_SETTINGS, logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 3 } });
     logger.debug("shown");
     logger.child({}).debug("shown by a child");
     apply({ ...DEFAULT_RUNTIME_SETTINGS, logLevel: "error" });
@@ -127,6 +128,14 @@ describe("RuntimeConfigWatcher", () => {
     await watcher.checkNow();
     expect(holder.get().logLevel).toBe("error");
     expect(holder.current().fundingMin).toBe(3);
+  });
+
+  it("switches the automatic close off for a value that is no switch position, and logs that as an error", async () => {
+    await writeFile(file, "AUTO_CLOSE_ENABLED=flase\n");
+    await watcher.checkNow();
+
+    expect(holder.autoClose().enabled).toBe(false);
+    expect(logger.messages("error")).toEqual([expect.stringContaining("the automatic close is off")]);
   });
 
   it("keeps the settings while the file is missing, and logs that once per loss", async () => {

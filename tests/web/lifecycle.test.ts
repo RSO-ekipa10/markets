@@ -155,7 +155,7 @@ describe("POST /v1/markets/{id}/close", () => {
 });
 
 describe("POST /v1/markets/{id}/resolve", () => {
-  it.each(["YES", "NO"])("resolves a closed market as %s: 200, version 5, the resolver", async (outcome) => {
+  it.each(["YES", "NO", "INVALID"])("resolves a closed market as %s: 200, version 5, the resolver", async (outcome) => {
     const closed = await closedMarket(h, asAdmin("creator-1"));
     h.core.clock.advanceMs(1000);
     const answer = await post(`/v1/markets/${closed["id"]}/resolve`, { token: asAdmin("admin-2"), body: { outcome } });

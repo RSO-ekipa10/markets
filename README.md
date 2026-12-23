@@ -1,6 +1,6 @@
 # markets
 
-The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), it is closed by a tenant admin or by the service when its close time has passed, and a tenant admin resolves it as YES or NO. Members of the tenant list the markets they may see and read one. Where the market's sharing policy lets them, they also make links that show it to other members, to named people or to everyone. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution, and each link made or revoked, writes an event. The data is kept in PostgreSQL: the markets in one schema per tenant, so no query can reach another tenant's rows, and the share links in one table for all, because a link has to be found before its tenant is known.
+The prediction markets of Chance. Inside one tenant (an organization), a tenant admin creates a draft market: a yes/no question with a close time, a starting price and a funding amount. The creator opens it (their credits fund it), it is closed by a tenant admin or by the service when its close time has passed, and a tenant admin resolves it as YES or NO, or as INVALID when the question cannot be answered. Members of the tenant list the markets they may see and read one. Where the market's sharing policy lets them, they also make links that show it to other members, to named people or to everyone. Every market belongs to exactly one tenant, and the tenant always comes from the token. Opening calls trading, which takes the funding from the creator. Each opening, closing and resolution, and each link made or revoked, writes an event. The data is kept in PostgreSQL: the markets in one schema per tenant, so no query can reach another tenant's rows, and the share links in one table for all, because a link has to be found before its tenant is known.
 
 ## API
 
@@ -13,7 +13,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 | `POST /v1/markets` | tenant admin | Create a market in `draft` (`201` and `Location`) |
 | `POST /v1/markets/{id}/open` | tenant admin, the creator | Fund and open a draft market: `200` when it is open, `202` while the funding outcome is unknown and the market stays `opening` |
 | `POST /v1/markets/{id}/close` | tenant admin | Close an open market (the service does so itself at its close time) |
-| `POST /v1/markets/{id}/resolve` | tenant admin | Resolve a closed market with `{"outcome": "YES"}` or `{"outcome": "NO"}` |
+| `POST /v1/markets/{id}/resolve` | tenant admin | Resolve a closed market with `{"outcome": "YES"}`, `{"outcome": "NO"}` or `{"outcome": "INVALID"}` |
 | `POST /v1/markets/{id}/share-links` | trader, tenant admin, as the market's policy says | Make a share link; `201` shows its token, this once |
 | `GET /v1/markets/{id}/share-links?limit=&cursor=` | trader, tenant admin | The market's links, newest first, without their tokens. A trader sees the own ones only |
 | `DELETE /v1/markets/{id}/share-links/{linkId}` | tenant admin, the trader who made it | Revoke a link (`204`, also when it is revoked already) |
@@ -23,7 +23,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 
 Token contract v2: the token names exactly one organization (the tenant). The tenant role is that organization's group, `/tenant-admin` or `/trader`, in `organization.<alias>.groups`. A token with both groups, another group or none has no tenant role, and a realm role `trader` or `tenant-admin` counts for nothing. `platform-admin` stays a realm role. A platform admin sees no tenant's data and gets `403` on every markets endpoint, as does a token without a tenant or without a tenant role. A market of another tenant answers `404`, exactly like one that does not exist. A trader who asks for `status=draft` or `status=opening` gets `403`.
 
-A market has a `question` (10 to 200 characters), a `description` (up to 2000), a `closeTime` (later than now plus `MARKET_MIN_LEAD_MS`, at most 366 days ahead), a `startingPrice` (the YES price, 0.01 to 0.99, at most 2 decimals; NO starts at 1 minus it) and a `fundingAmount` (a positive integer in the same unit as payments' amount, between `MARKET_FUNDING_MIN` and `MARKET_FUNDING_MAX`). Its status is one of `draft`, `opening`, `open`, `closed` and `resolved`. Every change raises its `version` by one. A request that the status does not allow answers `409` with the code `invalid_state`.
+A market has a `question` (10 to 200 characters), a `description` (up to 2000), a `closeTime` (later than now plus `MARKET_MIN_LEAD_MS`, at most 366 days ahead), a `startingPrice` (the YES price, 0.01 to 0.99, at most 2 decimals; NO starts at 1 minus it) and a `fundingAmount` (a positive integer in the same unit as payments' amount, between `MARKET_FUNDING_MIN` and `MARKET_FUNDING_MAX`). Its status is one of `draft`, `opening`, `open`, `closed` and `resolved`. Every change raises its `version` by one. A request that the status does not allow answers `409` with the code `invalid_state`. A market resolved as `INVALID` is `resolved` like any other and stays so; trading refunds its stakes on the event.
 
 Status codes worth knowing:
 
@@ -73,7 +73,7 @@ Contract: [`contracts/asyncapi.yaml`](contracts/asyncapi.yaml) (AsyncAPI 3.0), w
 |---|---|
 | `MarketOpened` | The creator's funding was taken and the market is `open` |
 | `MarketClosed` | A tenant admin closed the market, or its close time passed (`closedBy` is then `system:auto-close`) |
-| `MarketResolved` | A tenant admin resolved the market as YES or NO |
+| `MarketResolved` | A tenant admin resolved the market as YES, NO or INVALID |
 | `ShareLinkCreated` | A member made a share link; the event has its id, type and expiry |
 | `ShareLinkRevoked` | A share link was revoked |
 

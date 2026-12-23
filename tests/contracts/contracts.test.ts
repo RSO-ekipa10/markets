@@ -222,6 +222,7 @@ describe("contracts/asyncapi.yaml", () => {
       ["MarketClosedEvent", marketClosedEvent(market("closed", { ...closedState, version: 4 }), ctx)],
       ["MarketClosedEvent", marketClosedEvent(market("closed", { ...closedByService, version: 4 }), ctx)],
       ["MarketResolvedEvent", marketResolvedEvent(market("resolved", resolvedState), ctx)],
+      ["MarketResolvedEvent", marketResolvedEvent(market("resolved", { ...resolvedState, outcome: "INVALID" }), ctx)],
     ];
     for (const [schema, event] of accepted) {
       expect(eventErrors(schema, event), schema).toEqual([]);
@@ -298,7 +299,7 @@ describe("contracts/asyncapi.yaml", () => {
       // A field the contract does not know, such as an e-mail address, must not slip into the data.
       ["with an unknown data field", "MarketOpenedEvent", () => ({ ...opened(), data: { ...opened().data, email: "someone@example.test" } })],
       ["with an id that is not a UUID", "MarketOpenedEvent", () => ({ ...opened(), id: "not-a-uuid" })],
-      ["with an outcome other than YES or NO", "MarketResolvedEvent", () => ({ ...resolved(), data: { outcome: "MAYBE" } })],
+      ["with an outcome the contract does not have", "MarketResolvedEvent", () => ({ ...resolved(), data: { outcome: "MAYBE" } })],
       ["with the addresses of a share link", "ShareLinkCreatedEvent", () => ({ ...linkCreated(), data: { ...linkCreated().data, emails: ["ana@example.test"] } })],
       ["with the token of a share link", "ShareLinkCreatedEvent", () => ({ ...linkCreated(), data: { ...linkCreated().data, token: TOKEN } })],
     ];

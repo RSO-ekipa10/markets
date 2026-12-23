@@ -32,6 +32,8 @@ download the file again and replace the checksum:
   repeated event then changes nothing.
 - **Share links.** ShareLinkCreated and ShareLinkRevoked change no market and have no `version`. They are there for the
   audit log: acknowledge them if you only follow markets. The link's token and its e-mail addresses are in neither.
+- **Outcomes.** `outcome` of MarketResolved is `YES`, `NO` or `INVALID`. A consumer has to handle all three; on
+  `INVALID` no side has won.
 - **Who closed a market.** `closedBy` of MarketClosed is the subject of the tenant admin, or `system:auto-close` when
   the service closed the market at its close time. Treat it as text, not as the id of a user.
 - **Order.** The events of one market arrive in the order they happened: they are written to the outbox in the

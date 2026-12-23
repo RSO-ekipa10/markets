@@ -78,7 +78,7 @@ export type CloseDueMarketsResult = {
 export type CloseDueMarketsUseCase = UseCase<CloseDueMarketsInput, CloseDueMarketsResult>;
 
 export type ResolveMarketInput = MarketInput & {
-  /** "YES" or "NO"; the domain looks at it once more. */
+  /** "YES", "NO" or "INVALID"; the domain looks at it once more. */
   outcome: string;
 };
 

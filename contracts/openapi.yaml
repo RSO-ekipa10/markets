@@ -289,7 +289,8 @@ paths:
       summary: Resolve a closed market
       description: |
         Allowed for any tenant admin of the tenant, and only while the market is `closed`. The request sets the
-        outcome, `YES` or `NO`. MarketResolved is published.
+        outcome: `YES`, `NO`, or `INVALID` for a question that cannot be answered. MarketResolved is published. The
+        status is `resolved` with any of them, and a resolved market is never resolved again.
       parameters:
         - $ref: "#/components/parameters/MarketId"
       requestBody:
@@ -834,6 +835,7 @@ components:
       enum:
         - "YES"
         - "NO"
+        - INVALID
     Problem:
       type: object
       description: Problem details as defined by RFC 9457

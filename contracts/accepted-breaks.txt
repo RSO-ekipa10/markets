@@ -3,3 +3,10 @@
 migrations/shared/001_init.sql changed # comments only, and the service has not been deployed yet
 migrations/shared/002_tenant_status.sql changed # comments only, and the service has not been deployed yet
 migrations/tenant/001_init.sql changed # comments only, and the service has not been deployed yet
+GET /v1/markets added the new `INVALID` enum value to the `items/items/outcome/oneOf[#/components/schemas/Outcome]` response property for the response status `200` # a third outcome is the point of the change, and trading, which reads it, knows it
+POST /v1/markets added the new `INVALID` enum value to the `outcome/oneOf[#/components/schemas/Outcome]` response property for the response status `201` # a third outcome is the point of the change, and trading, which reads it, knows it
+GET /v1/markets/{id} added the new `INVALID` enum value to the `outcome/oneOf[#/components/schemas/Outcome]` response property for the response status `200` # a third outcome is the point of the change, and trading, which reads it, knows it
+POST /v1/markets/{id}/close added the new `INVALID` enum value to the `outcome/oneOf[#/components/schemas/Outcome]` response property for the response status `200` # a third outcome is the point of the change, and trading, which reads it, knows it
+POST /v1/markets/{id}/open added the new `INVALID` enum value to the `outcome/oneOf[#/components/schemas/Outcome]` response property for the response status `200` # a third outcome is the point of the change, and trading, which reads it, knows it
+POST /v1/markets/{id}/open added the new `INVALID` enum value to the `outcome/oneOf[#/components/schemas/Outcome]` response property for the response status `202` # a third outcome is the point of the change, and trading, which reads it, knows it
+POST /v1/markets/{id}/resolve added the new `INVALID` enum value to the `outcome/oneOf[#/components/schemas/Outcome]` response property for the response status `200` # a third outcome is the point of the change, and trading, which reads it, knows it

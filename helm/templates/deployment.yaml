@@ -31,6 +31,9 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi
+        - name: runtime
+          configMap:
+            name: {{ include "markets.runtimeName" . }}
       containers:
         - name: markets
           image: {{ include "markets.image" . | quote }}
@@ -61,3 +64,7 @@ spec:
           volumeMounts:
             - mountPath: /tmp
               name: tmp
+            # The directory and not a subPath, which would never show an update.
+            - mountPath: {{ include "markets.runtimeDir" . }}
+              name: runtime
+              readOnly: true

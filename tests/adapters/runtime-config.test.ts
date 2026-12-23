@@ -1,7 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { RuntimeSettingsHolder } from "../../src/adapters/runtime-config.js";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RuntimeConfigWatcher, RuntimeSettingsHolder } from "../../src/adapters/runtime-config.js";
 import { DEFAULT_RUNTIME_SETTINGS } from "../../src/config.js";
 import type { RuntimeSettings } from "../../src/config.js";
+import { RecordingLogger } from "../support/fakes.js";
 
 describe("RuntimeSettingsHolder", () => {
   it("hands out the market rules and takes new settings", () => {
@@ -20,5 +24,102 @@ describe("RuntimeSettingsHolder", () => {
     const holder = new RuntimeSettingsHolder(DEFAULT_RUNTIME_SETTINGS);
     holder.get().marketRules.fundingMax = 1;
     expect(DEFAULT_RUNTIME_SETTINGS.marketRules.fundingMax).toBe(100_000);
+  });
+});
+
+describe("RuntimeConfigWatcher", () => {
+  let folder: string;
+  let file: string;
+  let logger: RecordingLogger;
+  let holder: RuntimeSettingsHolder;
+  let watcher: RuntimeConfigWatcher;
+  let applied: number;
+
+  const watch = (envKeys: string[] = [], startup = DEFAULT_RUNTIME_SETTINGS): RuntimeConfigWatcher => {
+    holder = new RuntimeSettingsHolder(startup);
+    return new RuntimeConfigWatcher({
+      file,
+      pollMs: 5,
+      startup,
+      envKeys,
+      inForce: () => holder.get(),
+      apply: (settings) => {
+        applied += 1;
+        holder.set(settings);
+      },
+      logger,
+    });
+  };
+
+  beforeEach(async () => {
+    folder = await mkdtemp(join(tmpdir(), "markets-runtime-"));
+    file = join(folder, "runtime.env");
+    logger = new RecordingLogger();
+    applied = 0;
+    watcher = watch();
+  });
+  afterEach(async () => {
+    await watcher.stop();
+    await rm(folder, { recursive: true, force: true });
+  });
+
+  it("applies the file once per content", async () => {
+    await writeFile(file, "MARKET_FUNDING_MAX=700\n");
+    expect(await watcher.checkNow()).toBe(true);
+    expect(await watcher.checkNow()).toBe(false);
+    expect(holder.current()).toEqual({ ...DEFAULT_RUNTIME_SETTINGS.marketRules, fundingMax: 700 });
+
+    await writeFile(file, "LOG_LEVEL=debug\n");
+    expect(await watcher.checkNow()).toBe(true);
+    expect(holder.get()).toEqual({ ...DEFAULT_RUNTIME_SETTINGS, logLevel: "debug" });
+    expect(applied).toBe(2);
+    expect(logger.messages("warn")).toEqual([]);
+  });
+
+  it("has the file's settings in force when start() resolves, follows it, and stops with stop()", async () => {
+    await writeFile(file, "MARKET_MIN_LEAD_MS=1000\n");
+    await watcher.start();
+    expect(holder.current().minLeadMs).toBe(1000);
+
+    await writeFile(file, "MARKET_MIN_LEAD_MS=2000\n");
+    await vi.waitFor(() => expect(holder.current().minLeadMs).toBe(2000));
+
+    await watcher.stop();
+    await writeFile(file, "MARKET_MIN_LEAD_MS=3000\n");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(holder.current().minLeadMs).toBe(2000);
+  });
+
+  it("keeps a value that the file changed earlier when a later edit breaks it, and warns", async () => {
+    await writeFile(file, "MARKET_FUNDING_MAX=700\n");
+    await watcher.checkNow();
+    await writeFile(file, "MARKET_FUNDING_MAX=7OO\nMARKET_FUNDING_MIN=10\n");
+    await watcher.checkNow();
+
+    expect(holder.current()).toMatchObject({ fundingMin: 10, fundingMax: 700 });
+    expect(logger.lines.filter((line) => line.level === "warn").map((line) => line.fields)).toEqual([
+      { file, problem: expect.stringContaining("MARKET_FUNDING_MAX must be an integer") },
+    ]);
+  });
+
+  it("leaves a key of the environment alone", async () => {
+    watcher = watch(["LOG_LEVEL"], { ...DEFAULT_RUNTIME_SETTINGS, logLevel: "error" });
+    await writeFile(file, "LOG_LEVEL=trace\nMARKET_FUNDING_MIN=3\n");
+    await watcher.checkNow();
+    expect(holder.get().logLevel).toBe("error");
+    expect(holder.current().fundingMin).toBe(3);
+  });
+
+  it("keeps the settings while the file is missing, and logs that once per loss", async () => {
+    expect(await watcher.checkNow()).toBe(false);
+    expect(await watcher.checkNow()).toBe(false);
+    expect(logger.messages("warn")).toHaveLength(1);
+
+    await writeFile(file, "MARKET_FUNDING_MAX=700\n");
+    expect(await watcher.checkNow()).toBe(true);
+    await rm(file);
+    expect(await watcher.checkNow()).toBe(false);
+    expect(logger.messages("warn")).toHaveLength(2);
+    expect(holder.current().fundingMax).toBe(700);
   });
 });

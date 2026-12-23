@@ -9,13 +9,13 @@ import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
 import { OutboxRelay } from "./adapters/outbox/relay.js";
 import { runMigrations } from "./adapters/postgres/migrate.js";
 import { PostgresStore, createPool } from "./adapters/postgres/postgres-store.js";
-import { RuntimeSettingsHolder } from "./adapters/runtime-config.js";
+import { RuntimeConfigWatcher, RuntimeSettingsHolder } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
 import { randomIds, systemClock } from "./adapters/system.js";
 import { ClientCredentialsTokenProvider } from "./adapters/trading/token-provider.js";
 import { TradingFundingClient } from "./adapters/trading/trading-funding-client.js";
 import type { Config } from "./config.js";
-import { ConfigError, keycloakTokenUrl, loadConfig, runtimeSettingsOf, worstFundingCallMs } from "./config.js";
+import { ConfigError, keycloakTokenUrl, loadConfig, runtimeKeysInEnv, runtimeSettingsOf, worstFundingCallMs } from "./config.js";
 import { createLogger } from "./logger.js";
 import { createShutdown, registerShutdownSignals } from "./shutdown.js";
 import { CloseMarket } from "./usecases/close-market.js";
@@ -116,7 +116,24 @@ async function main(): Promise<void> {
 
   const { store, pool } = openStore(config, logger);
   const deps = { store, clock: systemClock, ids: randomIds, logger };
-  const rules = new RuntimeSettingsHolder(runtimeSettingsOf(config));
+  const startup = runtimeSettingsOf(config);
+  const rules = new RuntimeSettingsHolder(startup);
+  const runtimeConfig =
+    config.runtimeConfigFile === null
+      ? null
+      : new RuntimeConfigWatcher({
+          file: config.runtimeConfigFile,
+          pollMs: config.runtimeConfigPollMs,
+          startup,
+          envKeys: runtimeKeysInEnv(process.env),
+          inForce: () => rules.get(),
+          apply: (settings) => {
+            rules.set(settings);
+            logger.level = settings.logLevel;
+          },
+          logger,
+        });
+  await runtimeConfig?.start();
 
   // The relay's purge and everything else that keeps events share this one number.
   const maxEventAgeMs = streamMaxAgeMs(config.streamMaxAgeDays);
@@ -189,6 +206,9 @@ async function main(): Promise<void> {
       },
       stopOpeningRetry: () => openingRetry.stop(),
       stopRelay: () => relay.stop(),
+      stopRuntimeConfig: async () => {
+        await runtimeConfig?.stop();
+      },
       closeEvents,
       closeDatabase: async () => {
         await pool?.end();

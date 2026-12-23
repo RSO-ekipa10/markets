@@ -7,9 +7,12 @@ import {
   MAX_SHUTDOWN_DELAY_MS,
   keycloakTokenUrl,
   loadConfig,
+  parseRuntimeFile,
+  runtimeKeysInEnv,
   runtimeSettingsOf,
   worstFundingCallMs,
 } from "../src/config.js";
+import type { RuntimeSettings } from "../src/config.js";
 import { OPENING_LEASE_MS } from "../src/usecases/support.js";
 
 const CLIENT_SECRET = "client-secret-7d41";
@@ -45,6 +48,8 @@ describe("loadConfig", () => {
       port: 8080,
       logLevel: "info",
       marketRules: { fundingMin: 100, fundingMax: 100_000, minLeadMs: 300_000 },
+      runtimeConfigFile: null,
+      runtimeConfigPollMs: 10_000,
       auth: {
         jwksUrl: production.AUTH_JWKS_URL,
         issuer: production.AUTH_ISSUER,
@@ -75,6 +80,8 @@ describe("loadConfig", () => {
         MARKET_FUNDING_MIN: "10",
         MARKET_FUNDING_MAX: "500",
         MARKET_MIN_LEAD_MS: "0",
+        RUNTIME_CONFIG_FILE: "/etc/markets/runtime/runtime.env",
+        RUNTIME_CONFIG_POLL_MS: "2000",
         SHUTDOWN_DELAY_MS: "0",
         DATABASE_POOL_MAX: "12",
         AUTH_ROLES_CLAIM: "roles",
@@ -92,6 +99,8 @@ describe("loadConfig", () => {
       port: 9090,
       logLevel: "debug",
       marketRules: { fundingMin: 10, fundingMax: 500, minLeadMs: 0 },
+      runtimeConfigFile: "/etc/markets/runtime/runtime.env",
+      runtimeConfigPollMs: 2000,
       shutdownDelayMs: 0,
       databasePoolMax: 12,
       auth: { rolesClaim: "roles", tenantClaim: "tenant" },
@@ -281,5 +290,72 @@ describe("runtimeSettingsOf", () => {
     expect(settings).toEqual({ logLevel: "warn", marketRules: { ...DEFAULT_RUNTIME_SETTINGS.marketRules, fundingMax: 50_000 } });
     settings.marketRules.fundingMax = 1;
     expect(config.marketRules.fundingMax).toBe(50_000);
+  });
+});
+
+describe("runtimeKeysInEnv", () => {
+  it("names the runtime keys that have a value, and no other setting", () => {
+    expect(runtimeKeysInEnv({ PORT: "9090", LOG_LEVEL: "warn", MARKET_FUNDING_MIN: " ", MARKET_MIN_LEAD_MS: "0" })).toEqual(["LOG_LEVEL", "MARKET_MIN_LEAD_MS"]);
+  });
+});
+
+describe("parseRuntimeFile", () => {
+  const startup = DEFAULT_RUNTIME_SETTINGS;
+  const running: RuntimeSettings = { logLevel: "debug", marketRules: { fundingMin: 500, fundingMax: 2000, minLeadMs: 60_000 } };
+  const parse = (lines: string[], envKeys: string[] = []) => parseRuntimeFile(lines.join("\n"), startup, envKeys, running);
+
+  it("takes the four keys from KEY=value lines and skips blank lines and comments", () => {
+    const content = "# limits\r\n\r\nLOG_LEVEL = warn\r\nMARKET_FUNDING_MIN=5\r\nMARKET_FUNDING_MAX=50\r\n  MARKET_MIN_LEAD_MS=0  \r\n";
+    expect(parseRuntimeFile(content, startup, [], running)).toEqual({
+      settings: { logLevel: "warn", marketRules: { fundingMin: 5, fundingMax: 50, minLeadMs: 0 } },
+      problems: [],
+    });
+  });
+
+  it("gives a key that is not in the file its startup value, whatever is in force", () => {
+    expect(parse(["LOG_LEVEL=error"]).settings).toEqual({ ...startup, logLevel: "error" });
+    expect(parse([]).settings).toEqual(startup);
+  });
+
+  it("keeps the value in force for a bad one, applies the others and does not repeat the value", () => {
+    const { settings, problems } = parse(["LOG_LEVEL=loud", "MARKET_FUNDING_MIN=0", "MARKET_FUNDING_MAX=9000", "MARKET_MIN_LEAD_MS=soon"]);
+    expect(settings).toEqual({ logLevel: "debug", marketRules: { fundingMin: 500, fundingMax: 9000, minLeadMs: 60_000 } });
+    expect(problems).toHaveLength(3);
+    expect(problems.join("\n")).not.toMatch(/loud|soon/);
+  });
+
+  it("keeps the value in force for an empty one", () => {
+    const { settings, problems } = parse(["MARKET_FUNDING_MAX=", "LOG_LEVEL="]);
+    expect(settings).toEqual({ logLevel: "debug", marketRules: { ...startup.marketRules, fundingMax: 2000 } });
+    expect(problems).toEqual([expect.stringMatching(/^MARKET_FUNDING_MAX is empty/), expect.stringMatching(/^LOG_LEVEL is empty/)]);
+  });
+
+  it("keeps both funding bounds in force when the minimum would be above the maximum", () => {
+    // Alone in the file, the minimum meets the startup maximum of 100000.
+    for (const lines of [["MARKET_FUNDING_MIN=300", "MARKET_FUNDING_MAX=200"], ["MARKET_FUNDING_MIN=100001"]]) {
+      const { settings, problems } = parse([...lines, "MARKET_MIN_LEAD_MS=1000"]);
+      expect(settings.marketRules).toEqual({ fundingMin: 500, fundingMax: 2000, minLeadMs: 1000 });
+      expect(problems).toEqual(["MARKET_FUNDING_MIN must not be greater than MARKET_FUNDING_MAX"]);
+    }
+  });
+
+  it("leaves a key that the environment sets alone, also when the file's value is empty or bad", () => {
+    for (const value of ["7", "", "many"]) {
+      const { settings, problems } = parse([`MARKET_FUNDING_MIN=${value}`], ["MARKET_FUNDING_MIN"]);
+      expect(settings.marketRules.fundingMin, value).toBe(startup.marketRules.fundingMin);
+      expect(problems).toEqual(["MARKET_FUNDING_MIN is set in the environment, which wins over the file"]);
+    }
+  });
+
+  it("uses the last line of a repeated key", () => {
+    expect(parse(["LOG_LEVEL=error", "LOG_LEVEL=warn"])).toEqual({ settings: { ...startup, logLevel: "warn" }, problems: [] });
+    expect(parse(["LOG_LEVEL=error", "LOG_LEVEL="]).settings.logLevel).toBe("debug");
+  });
+
+  it("reports other settings and lines without a key by their number, not their text", () => {
+    const { settings, problems } = parse(["PORT=9090", "LOG_LEVEL=warn", "hunter2", "=5"]);
+    expect(settings).toEqual({ ...startup, logLevel: "warn" });
+    expect(problems.map((problem) => problem.slice(0, 6))).toEqual(["Line 1", "Line 3", "Line 4"]);
+    expect(problems.join("\n")).not.toMatch(/9090|hunter2/);
   });
 });

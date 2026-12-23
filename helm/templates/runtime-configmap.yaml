@@ -1,0 +1,12 @@
+{{- /* Left out of the Deployment's checksum/config: the service reads the file again, so a change must not restart it. */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "markets.runtimeName" . }}
+  labels:
+    {{- include "markets.labels" . | nindent 4 }}
+data:
+  runtime.env: |
+    {{- range $name, $setting := .Values.runtime }}
+    {{ $name }}={{ $setting }}
+    {{- end }}

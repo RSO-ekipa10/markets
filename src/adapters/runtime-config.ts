@@ -1,6 +1,9 @@
+import { readFile } from "node:fs/promises";
+import { parseRuntimeFile } from "../config.js";
 import type { RuntimeSettings } from "../config.js";
 import type { MarketRules } from "../domain/market.js";
-import type { MarketRulesSource } from "../usecases/ports.js";
+import type { Logger, MarketRulesSource } from "../usecases/ports.js";
+import { Poller } from "./poller.js";
 
 /** The settings in force. Use cases ask it for the market rules on every request, so a change applies at once. */
 export class RuntimeSettingsHolder implements MarketRulesSource {
@@ -21,5 +24,74 @@ export class RuntimeSettingsHolder implements MarketRulesSource {
 
   current(): MarketRules {
     return this.#settings.marketRules;
+  }
+}
+
+export interface RuntimeConfigWatcherOptions {
+  /** RUNTIME_CONFIG_FILE. Its ConfigMap has to be mounted as a directory; a subPath mount never changes. */
+  readonly file: string;
+  readonly pollMs: number;
+  /** Defaults and environment: the value of a key that is not in the file. */
+  readonly startup: RuntimeSettings;
+  /** Runtime keys that the environment sets and the file therefore cannot. */
+  readonly envKeys: readonly string[];
+  /** The settings now in force, which a wrong value leaves as they are. */
+  readonly inForce: () => RuntimeSettings;
+  readonly apply: (settings: RuntimeSettings) => void;
+  readonly logger: Logger;
+}
+
+/**
+ * Applies the runtime file while the service runs (ADR-037). The kubelet updates a mounted ConfigMap by swapping a
+ * link, which file events miss, so the file is read again every `pollMs` and compared with the last content. An
+ * unreadable file changes nothing and is logged once until it can be read again.
+ */
+export class RuntimeConfigWatcher {
+  private readonly poller: Poller;
+  private lastContent: string | null = null;
+  private unreadable = false;
+
+  constructor(private readonly options: RuntimeConfigWatcherOptions) {
+    this.poller = new Poller(async () => {
+      await this.checkNow();
+      return options.pollMs;
+    });
+  }
+
+  /** Reads the file once; true when new content was applied. */
+  async checkNow(): Promise<boolean> {
+    const content = await this.read();
+    if (content === null || content === this.lastContent) return false;
+    this.lastContent = content;
+
+    const { file, startup, envKeys, inForce, apply, logger } = this.options;
+    const { settings, problems } = parseRuntimeFile(content, startup, envKeys, inForce());
+    for (const problem of problems) logger.warn({ file, problem }, "Ignored a setting of the runtime configuration file");
+    apply(settings);
+    logger.info({ file, ...settings }, "Applied the runtime configuration");
+    return true;
+  }
+
+  /** Resolves after the first read, so the service starts with the file's settings. */
+  async start(): Promise<void> {
+    await this.checkNow();
+    this.poller.start();
+  }
+
+  stop(): Promise<void> {
+    return this.poller.stop();
+  }
+
+  private async read(): Promise<string | null> {
+    const { file, logger } = this.options;
+    try {
+      const content = await readFile(file, "utf8");
+      this.unreadable = false;
+      return content;
+    } catch (error) {
+      if (!this.unreadable) logger.warn({ file, err: error }, "The runtime configuration file cannot be read; the settings stay as they are");
+      this.unreadable = true;
+      return null;
+    }
   }
 }

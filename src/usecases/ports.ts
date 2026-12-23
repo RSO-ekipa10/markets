@@ -108,6 +108,14 @@ export type MarketRepository = {
    * With several writers racing, exactly one wins; false means the row had already changed.
    */
   update(market: Market, expected: Pick<Market, "status" | "version">): Promise<boolean>;
+  /** Whether an open market has reached its close time at `now`. All that a tenant with nothing due costs. */
+  hasDue(now: Date): Promise<boolean>;
+  /**
+   * The open market that has been due the longest at `now`, locked until the transaction ends; null when there is none.
+   * A market that another transaction holds is passed over, not waited for, and so are the ids in `skip`. Only inside
+   * a transaction.
+   */
+  claimDue(now: Date, skip: readonly string[]): Promise<Market | null>;
 };
 
 export type LockOption = { lock: boolean };
@@ -173,7 +181,7 @@ export type InboxEntry = {
 export type InboxRepository = {
   /** Writes the entry unless present: true if it was new, false if the event was handled earlier. */
   record(item: InboxEntry): Promise<boolean>;
-  /** Removes entries processed before `olderThan` (DM-06) and returns how many. */
+  /** Removes entries processed before `olderThan` and returns how many. */
   purge(cutoff: Date): Promise<number>;
 };
 
@@ -186,8 +194,10 @@ export type TenantRegistry = {
    */
   provision(tenantId: string, now: Date, name?: string | null): Done;
   isRegistered(id: string): Promise<boolean>;
+  /** Every registered tenant, in the order of their ids. */
+  listIds(): Promise<string[]>;
   /**
-   * Moves the tenant to `status` only when `statusVersion` is above the version it holds (DM-04); a late or repeated
+   * Moves the tenant to `status` only when `statusVersion` is above the version it holds; a late or repeated
    * event changes nothing. True if it was applied. The tenant must be registered. A tenant no event has changed is
    * active at version 0.
    */

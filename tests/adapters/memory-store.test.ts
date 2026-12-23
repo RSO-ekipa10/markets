@@ -471,3 +471,37 @@ describe("MemoryStore pending openings", () => {
     expect(store.snapshot().pendingOpenings).toEqual([]);
   });
 });
+
+describe("MemoryStore due markets", () => {
+  const open = (n: number, closesAt: number, tenantId = TENANT_A): Market => draftMarket(n, { status: "open", closeTime: plus(closesAt) }, tenantId);
+
+  it("claims the open market that has been due the longest, passing over the ids it is told to", async () => {
+    const { tenant } = await storeWithTenant();
+    const { markets } = tenant.repositories;
+    for (const market of [open(1, 20), open(2, 10), open(3, 10), open(4, 31), draftMarket(5, { closeTime: plus(0) })]) await markets.insert(market);
+
+    expect(await markets.hasDue(plus(9))).toBe(false);
+    expect(await markets.hasDue(plus(10))).toBe(true);
+    expect((await markets.claimDue(plus(30), []))?.id).toBe(marketId(2));
+    expect((await markets.claimDue(plus(30), [marketId(2)]))?.id).toBe(marketId(3));
+    expect((await markets.claimDue(plus(30), [marketId(2), marketId(3)]))?.id).toBe(marketId(1));
+    expect(await markets.claimDue(plus(30), [marketId(1), marketId(2), marketId(3)])).toBeNull();
+  });
+
+  it("sees the due markets of its own tenant only", async () => {
+    const { store, tenant } = await storeWithTenant();
+    const other = await registerTenant(store, TENANT_B);
+    await other.repositories.markets.insert(open(1, 0, TENANT_B));
+
+    expect(await tenant.repositories.markets.hasDue(plus(5))).toBe(false);
+    expect(await tenant.repositories.markets.claimDue(plus(5), [])).toBeNull();
+  });
+
+  it("lists the registered tenants in the order of their ids", async () => {
+    const store = new MemoryStore();
+    await registerTenant(store, TENANT_B);
+    await registerTenant(store, TENANT_A);
+
+    expect(await store.repositories.tenants.listIds()).toEqual([TENANT_A, TENANT_B]);
+  });
+});

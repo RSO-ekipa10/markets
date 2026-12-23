@@ -1,24 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { TenantSuspended } from "../../src/usecases/errors.js";
 import { requireActiveTenant } from "../../src/usecases/support.js";
-import { TENANT_A, TENANT_B, createCore, createDraft, createClosedMarket, createOpenMarket, tenantAdmin, trader } from "./core.js";
+import { TENANT_A, TENANT_B, createCore, createDraft, createClosedMarket, createOpenMarket, setStatus as apply, tenantAdmin, trader } from "./core.js";
 import type { Core } from "./core.js";
 
 // While an organization is suspended, creating, opening, closing and resolving its markets are refused and nothing is
 // written; reads keep working, and other tenants are not affected.
 
 let version = 0;
-async function setStatus(core: Core, status: "suspended" | "active", tenantId = TENANT_A): Promise<void> {
-  version += 1;
-  await core.useCases.changeTenantStatus.execute({
-    eventId: `00000000-0000-7000-8000-${String(version).padStart(12, "0")}`,
-    eventType: `si.chance.tenants.${status === "suspended" ? "TenantSuspended" : "TenantReactivated"}.v1`,
-    tenantId,
-    correlationId: null,
-    status,
-    statusVersion: version,
-  });
-}
+const setStatus = (core: Core, status: "suspended" | "active", tenantId = TENANT_A) => apply(core, status, (version += 1), tenantId);
 
 const refused = { kind: "forbidden", code: "tenant_suspended" };
 

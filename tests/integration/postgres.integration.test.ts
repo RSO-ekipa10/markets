@@ -50,7 +50,7 @@ const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).pad
 
 /** The files of migrations/shared and migrations/tenant. */
 const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql", "005_share_link_policies.sql"];
-const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql"];
+const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql", "003_auto_close_index.sql"];
 /** The tenant files as they are, for folderWith. */
 const REAL_FILES = Object.fromEntries(TENANT_FILES.map((name) => [name, null]));
 
@@ -631,6 +631,41 @@ describe("the store: a lost connection", () => {
     ).rejects.toThrow();
 
     expect(await victim.ping()).toBeUndefined();
+  });
+});
+
+describe("the store: due markets", () => {
+  const tenantId = "00000000-0000-7000-8000-0000000000d1";
+  const later = new Date(now.getTime() + 2 * 86_400_000);
+  const open = (n: number, closeTime: Date) => marketOf(tenantId, marketId(n), { status: "open", version: 3, openedAt: now, closeTime });
+
+  it("passes over a market that another transaction holds, and claims the next one due", async () => {
+    await register(tenantId);
+    const tenant = (await store.forTenant(tenantId))!;
+    await tenant.repositories.markets.insert(open(301, new Date(now.getTime() + 2000)));
+    await tenant.repositories.markets.insert(open(302, new Date(now.getTime() + 1000)));
+
+    expect(await tenant.repositories.markets.hasDue(now)).toBe(false);
+    expect(await tenant.repositories.markets.hasDue(later)).toBe(true);
+    await tenant.transaction(async (first) => {
+      expect((await first.markets.claimDue(later, []))?.id).toBe(marketId(302));
+      await tenant.transaction(async (second) => {
+        expect((await second.markets.claimDue(later, []))?.id).toBe(marketId(301));
+        await tenant.transaction(async (third) => expect(await third.markets.claimDue(later, [])).toBeNull());
+      });
+    });
+    expect((await tenant.transaction((repositories) => repositories.markets.claimDue(later, [marketId(302)])))?.id).toBe(marketId(301));
+  });
+
+  it("has an index of the open markets by close time", async () => {
+    const [index] = await column("SELECT indexdef AS v FROM pg_indexes WHERE schemaname = $1 AND indexname = 'markets_open_close_time_idx'", [tenantSchemaName(tenantId)]);
+    expect(index).toContain("(close_time, id) WHERE (status = 'open'::text)");
+  });
+
+  it("lists the registered tenants in the order of their ids", async () => {
+    const ids = await store.repositories.tenants.listIds();
+    expect(ids).toContain(tenantId);
+    expect(ids).toEqual([...ids].sort());
   });
 });
 

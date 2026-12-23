@@ -27,18 +27,20 @@ download the file again and replace the checksum:
   `si.chance.markets.MarketResolved.v1`, `si.chance.markets.ShareLinkCreated.v1`, `si.chance.markets.ShareLinkRevoked.v1`.
 - **Delivery is at least once.** Deduplicate by the event `id` (a UUIDv7, also sent in the NATS header
   `Nats-Msg-Id`): store it in the same transaction as your change and skip a repeat.
-- **Version guard (DM-04).** The three events about a change of a market carry its `version` (1 at creation, +1 on every
+- **Version guard.** The three events about a change of a market carry its `version` (1 at creation, +1 on every
   change). Update your copy of a market only when the event's version is greater than the one you hold; an older or
   repeated event then changes nothing.
 - **Share links.** ShareLinkCreated and ShareLinkRevoked change no market and have no `version`. They are there for the
   audit log: acknowledge them if you only follow markets. The link's token and its e-mail addresses are in neither.
+- **Who closed a market.** `closedBy` of MarketClosed is the subject of the tenant admin, or `system:auto-close` when
+  the service closed the market at its close time. Treat it as text, not as the id of a user.
 - **Order.** The events of one market arrive in the order they happened: they are written to the outbox in the
   transaction of the change and published in that order to one stream. Do not depend on order between different
   markets or tenants.
 - **Tenant.** Take the tenant from `tenantid`, never from the payload alone.
 - **Ignore unknown fields.** New fields are added as optional ones. A breaking change gets a new type
   (`...MarketOpened.v2`) and is published next to the old one for a while.
-- **No personal data (DM-14).** Events carry ids (`creatorId`, `closedBy`, `resolvedBy`, `actorId` are identity provider
+- **No personal data.** Events carry ids (`creatorId`, `closedBy`, `resolvedBy`, `actorId` are identity provider
   subjects). User names and e-mail addresses are never in them.
 - **Retention.** The stream keeps messages 30 days by default (`STREAM_MAX_AGE_DAYS` of the service, 1 to 365), so
   a service that starts later still sees the events of that time and never older ones.
@@ -52,7 +54,7 @@ pull consumer `markets` (filters `chance.tenants.TenantCreated.*`, `chance.tenan
 - One transaction stores the event id in the inbox (one consumer name per kind of event), creates the tenant's
   schema if it is missing, applies every tenant migration and registers the tenant with `data.name`, which a share link
   shows. The message is acknowledged only after the commit.
-- TenantSuspended and TenantReactivated set the tenant's status, each with a `data.statusVersion` (DM-04). One
+- TenantSuspended and TenantReactivated set the tenant's status, each with a `data.statusVersion`. One
   transaction stores the event id, registers the tenant first if its TenantCreated has not been handled yet (a
   suspension that arrives first is kept, and the later TenantCreated only adds the name), and applies the
   status only when the version is above the one stored. An older or repeated event changes nothing. An event without

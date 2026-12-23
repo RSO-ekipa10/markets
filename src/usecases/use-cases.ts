@@ -49,7 +49,7 @@ export type OpenMarketResult = {
 };
 
 /**
- * The opening saga (DM-19), run by the creator, who has to be a tenant admin. A market already opening answers
+ * The opening saga, run by the creator, who has to be a tenant admin. A market already opening answers
  * "opening" and triggers no further funding call. Errors: Forbidden, NotFound, Conflict invalid_state,
  * InsufficientCredits, FundingRejected, TradingUnavailable, TenantNotReady, TenantSuspended.
  */
@@ -57,6 +57,25 @@ export type OpenMarketUseCase = UseCase<MarketInput, OpenMarketResult>;
 
 /** open -> closed by any tenant admin. Errors: Forbidden, NotFound, Conflict invalid_state, TenantNotReady, TenantSuspended. */
 export type CloseMarketUseCase = UseCase<MarketInput, Market>;
+
+export type CloseDueMarketsInput = {
+  tenantId: string;
+  /** The most markets this run takes on. */
+  limit: number;
+  /** Asked before each market; true ends the run and leaves the rest open. */
+  shouldStop?: (() => boolean) | undefined;
+};
+
+export type CloseDueMarketsResult = {
+  closed: number;
+  /** Markets whose close failed; they stay open. */
+  failed: number;
+  /** The limit was reached with nothing failing, so more may be due. */
+  more: boolean;
+};
+
+/** open -> closed for the tenant's markets whose close time has come. Throws only when the tenant's markets cannot be read. */
+export type CloseDueMarketsUseCase = UseCase<CloseDueMarketsInput, CloseDueMarketsResult>;
 
 export type ResolveMarketInput = MarketInput & {
   /** "YES" or "NO"; the domain looks at it once more. */

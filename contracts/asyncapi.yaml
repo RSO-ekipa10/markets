@@ -57,7 +57,7 @@ channels:
         $ref: "#/components/messages/MarketClosed"
   marketResolved:
     address: chance.markets.MarketResolved.{tenantId}
-    description: A closed market was resolved to an outcome, YES or NO
+    description: A closed market was resolved to an outcome, YES, NO or INVALID
     parameters:
       tenantId:
         description: UUID of the tenant
@@ -249,7 +249,10 @@ components:
       enum:
         - "YES"
         - "NO"
-      description: The answer to the market's question. Each winning share pays one credit.
+        - INVALID
+      description: |
+        The answer to the market's question. With YES or NO each winning share pays one credit. INVALID means the
+        question cannot be answered: no side wins and trading refunds the stakes.
     CloudEventEnvelope:
       type: object
       description: The CloudEvents 1.0 attributes that every event of this service has

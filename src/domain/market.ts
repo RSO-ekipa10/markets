@@ -12,7 +12,8 @@ export type MarketStatus = (typeof MARKET_STATUSES)[number];
 /** Traders only see markets that are open, closed or resolved; drafts and openings are the admins' work in progress. */
 export const TRADER_VISIBLE_STATUSES: readonly MarketStatus[] = ["open", "closed", "resolved"];
 
-export const OUTCOMES = ["YES", "NO"] as const;
+/** INVALID is for a question that cannot be answered: neither side won, and trading gives the stakes back. */
+export const OUTCOMES = ["YES", "NO", "INVALID"] as const;
 export type Outcome = (typeof OUTCOMES)[number];
 
 /** What the creator decided when the market was made. */
@@ -203,7 +204,7 @@ export const isMarketStatus = (value: unknown): value is MarketStatus => memberO
 
 export function parseOutcome(candidate: unknown): Outcome {
   if (isOutcome(candidate)) return candidate;
-  throw new DomainError("invalid_outcome", `outcome has to be ${OUTCOMES.join(" or ")}`, "outcome");
+  throw new DomainError("invalid_outcome", `outcome has to be one of ${OUTCOMES.join(", ")}`, "outcome");
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -224,10 +224,9 @@ describe("statuses and outcomes", () => {
     expect(isMarketStatus(undefined)).toBe(false);
   });
 
-  it("knows YES and NO as outcomes and nothing else", () => {
-    expect(isOutcome("YES")).toBe(true);
-    expect(isOutcome("NO")).toBe(true);
-    for (const other of ["yes", "DRAW", "", 1, null, undefined]) expect(isOutcome(other), String(other)).toBe(false);
+  it("knows YES, NO and INVALID as outcomes and nothing else", () => {
+    for (const outcome of ["YES", "NO", "INVALID"]) expect(isOutcome(outcome), outcome).toBe(true);
+    for (const other of ["yes", "invalid", "DRAW", "", 1, null, undefined]) expect(isOutcome(other), String(other)).toBe(false);
   });
 
   it("parses an outcome, or names the field of a bad one", () => {

@@ -87,7 +87,7 @@ describe("CloseMarket", () => {
 });
 
 describe("ResolveMarket", () => {
-  it.each(["YES", "NO"] as const)("resolves a closed market as %s: version 5, the resolver and one MarketResolved event with the creator", async (outcome) => {
+  it.each(["YES", "NO", "INVALID"] as const)("resolves a closed market as %s: version 5, the resolver and one MarketResolved event with the creator", async (outcome) => {
     const core = await createCore();
     const closed = await createClosedMarket(core);
     core.clock.advanceMs(1000);
@@ -100,6 +100,15 @@ describe("ResolveMarket", () => {
       correlationid: "corr-admin-2",
       data: { marketId: closed.id, outcome, version: 5, resolvedBy: "admin-2", creatorId: "admin-1" },
     });
+  });
+
+  it("never resolves a market resolved as INVALID again", async () => {
+    const core = await createCore();
+    const closed = await createClosedMarket(core);
+    await core.useCases.resolveMarket.execute({ actor: tenantAdmin(), marketId: closed.id, outcome: "INVALID" });
+
+    await expect(core.useCases.resolveMarket.execute({ actor: tenantAdmin(), marketId: closed.id, outcome: "YES" })).rejects.toMatchObject({ code: "invalid_state" });
+    expect(core.store.snapshot().markets[0]).toMatchObject({ outcome: "INVALID", version: 5 });
   });
 
   it("raises the version once per transition and every event carries the version of its market", async () => {

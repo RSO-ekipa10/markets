@@ -52,7 +52,7 @@ const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).pad
 
 /** The files of migrations/shared and migrations/tenant. */
 const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql", "005_share_link_policies.sql"];
-const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql", "003_auto_close_index.sql"];
+const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql", "003_auto_close_index.sql", "004_invalid_outcome.sql"];
 /** The tenant files as they are, for folderWith. */
 const REAL_FILES = Object.fromEntries(TENANT_FILES.map((name) => [name, null]));
 
@@ -472,6 +472,7 @@ describe("the markets table", () => {
     expect(await violation(insert())).toBe("none");
     expect(await violation(insert({ question: "🎲".repeat(10), description: "🎲".repeat(2000), starting_price: 0.01, funding_amount: 1 }))).toBe("none");
     expect(await violation(insert({ question: "q".repeat(200), starting_price: 0.99, status: "resolved", outcome: "NO" }))).toBe("none");
+    expect(await violation(insert({ status: "resolved", outcome: "INVALID" }))).toBe("none");
   });
 
   it.each([

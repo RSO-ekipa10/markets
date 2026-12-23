@@ -128,6 +128,17 @@ async function inOwnTransaction<T>(db: Db, discard: (reason: Error) => void, wor
 }
 
 /**
+ * Says so when the policies of shared.share_links do not hold this role, as with a superuser, a role with BYPASSRLS or
+ * a table without FORCE. Nothing would show it otherwise, because every query goes on working.
+ */
+async function warnWithoutPolicies(db: Db, logger: Logger): Promise<void> {
+  const [row] = (await db.query<{ held: boolean | null }>("SELECT row_security_active(to_regclass('shared.share_links')) AS held")).rows;
+  if (row?.held === false) {
+    logger.warn({ table: "shared.share_links" }, "Row-level security does not hold the database role, so only the queries keep the share links of the tenants apart");
+  }
+}
+
+/**
  * Startup: migrates `shared`, then every schema listed in shared.tenant_registry, holding the migration lock all the
  * time. Instances that start together take turns, and the ones after the first find nothing left to do. Each schema is
  * one transaction, so a failing script leaves that schema as it was and stops the run.
@@ -145,6 +156,7 @@ export async function runMigrations(pool: pg.Pool, logger: Logger, folders: Migr
         const done = await inOwnTransaction(connection, discard, () => migrateSchema(connection, schema, tenantScripts, "tenant", logger));
         if (done.length > 0) report.tenants[schema] = done;
       }
+      await warnWithoutPolicies(connection, logger);
     } finally {
       // A session lock outlives the work; if it cannot be dropped, the connection is destroyed instead of pooled.
       await connection.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]).catch(discard);

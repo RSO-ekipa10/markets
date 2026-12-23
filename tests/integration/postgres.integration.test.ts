@@ -1505,6 +1505,18 @@ describe("the store: share links", () => {
       // pg_dump turns it off, so that a policy raises an error where it would hide rows.
       await expect(under({ row_security: "off" }, ALL)).rejects.toMatchObject(DENIED);
     });
+
+    it("is missed at the start by a role it does not hold: one warning, and the start goes on", async () => {
+      const [held, exempt] = [new RecordingLogger(), new RecordingLogger()];
+
+      await runMigrations(pool, held);
+      await runMigrations(superuser, exempt);
+
+      expect(held.lines).toEqual([]);
+      expect(exempt.lines).toEqual([
+        { level: "warn", fields: { table: "shared.share_links" }, message: "Row-level security does not hold the database role, so only the queries keep the share links of the tenants apart" },
+      ]);
+    });
   });
 });
 

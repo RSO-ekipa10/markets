@@ -59,7 +59,7 @@ The markets of an organization are in a schema of their own. The share links of 
 
 Opening a link costs no more round trips than without the second lock, as the scope and the query are one statement. Making or revoking one costs one more.
 
-The policies hold the owner of the table too, but never a superuser or a role with `BYPASSRLS`, so the service's role must be neither.
+The policies hold the owner of the table too, but never a superuser or a role with `BYPASSRLS`, so the service's role must be neither. If they do not hold it, the service logs one warning at start and goes on; with the `compose.yaml` here it does.
 
 - A later migration that changes rows of this table has to name the organization too, with `set_config('app.tenant_id', '<id>', true)` in its transaction, or it changes none.
 - A dump needs a superuser. `pg_dump` as the service's role stops with an error, so it never leaves the links out quietly.

@@ -46,6 +46,7 @@ describe("loadConfig", () => {
       appEnv: "production",
       isLocal: false,
       port: 8080,
+      metricsPort: 9464,
       logLevel: "info",
       marketRules: { fundingMin: 100, fundingMax: 100_000, minLeadMs: 300_000 },
       autoClose: { enabled: true, intervalMs: 15_000 },
@@ -80,6 +81,7 @@ describe("loadConfig", () => {
       loadConfig({
         ...production,
         PORT: "9090",
+        METRICS_PORT: "9100",
         LOG_LEVEL: "debug",
         MARKET_FUNDING_MIN: "10",
         MARKET_FUNDING_MAX: "500",
@@ -106,6 +108,7 @@ describe("loadConfig", () => {
       }),
     ).toMatchObject({
       port: 9090,
+      metricsPort: 9100,
       logLevel: "debug",
       marketRules: { fundingMin: 10, fundingMax: 500, minLeadMs: 0 },
       autoClose: { enabled: false, intervalMs: 1000 },
@@ -120,6 +123,14 @@ describe("loadConfig", () => {
       keycloak: { clientId: "markets-test" },
       funding: { timeoutMs: 1500, retries: 4, circuitFailures: 3, circuitHalfOpenMs: 2000 },
     });
+  });
+
+  it("keeps the metrics port apart from the API port, whichever of the two was moved", () => {
+    const clash = ["METRICS_PORT must differ from PORT"];
+    expect(problemsOf({ ...production, METRICS_PORT: "8080" })).toEqual(clash);
+    expect(problemsOf({ ...production, PORT: "9464" })).toEqual(clash);
+    expect(problemsOf({ ...production, METRICS_PORT: "0" })).toEqual(["METRICS_PORT must be an integer from 1 to 65535"]);
+    expect(loadConfig({ ...production, PORT: "9464", METRICS_PORT: "8080" })).toMatchObject({ port: 9464, metricsPort: 8080 });
   });
 
   it("takes the addresses of trading and the identity provider without a trailing slash, and builds the token endpoint of the realm", () => {

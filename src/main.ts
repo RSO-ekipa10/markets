@@ -4,6 +4,8 @@ import { AutoCloseWorker } from "./adapters/auto-close/worker.js";
 import { FakeFundingClient } from "./adapters/memory/fake-funding-client.js";
 import { MemoryEventPublisher } from "./adapters/memory/memory-publisher.js";
 import { MemoryStore } from "./adapters/memory/memory-store.js";
+import { countAutoCloses } from "./adapters/metrics/auto-close-metrics.js";
+import { createMetrics, startMetricsServer } from "./adapters/metrics/metrics.js";
 import { NatsEventPublisher } from "./adapters/nats/nats-event-publisher.js";
 import { TenantCreatedConsumer } from "./adapters/nats/tenant-created-consumer.js";
 import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
@@ -37,6 +39,7 @@ import { ResolveMarket } from "./usecases/resolve-market.js";
 import { RetryOpening } from "./usecases/retry-opening.js";
 import { RevokeShareLink } from "./usecases/revoke-share-link.js";
 import { buildApp } from "./web/app.js";
+import { tenantOfRequest } from "./web/auth.js";
 
 const MIGRATION_ATTEMPTS = 20;
 const MIGRATION_PAUSE_MS = 3000;
@@ -146,11 +149,15 @@ async function main(): Promise<void> {
   // A request and the retry worker settle an opening with the same FinishOpening.
   const finishOpening = new FinishOpening({ ...deps, funding: createFunding(config, logger) });
 
+  // The automatic close counts on the same registry as the requests.
+  const metrics = createMetrics({ tenantOf: tenantOfRequest, pool: pool ?? undefined });
+
   let draining = false;
   // The server listens before the migrations run, so the probes can answer 503 meanwhile.
   let started = false;
   const app = buildApp({
     logger,
+    metrics,
     useCases: {
       createMarket: new CreateMarket(deps, rules),
       listMarkets: new ListMarkets(store),
@@ -193,7 +200,12 @@ async function main(): Promise<void> {
     intervalMs: config.openingRetryIntervalMs,
     worstCallMs: worstFundingCallMs(config.funding),
   });
-  const autoClose = new AutoCloseWorker({ store, close: new CloseDueMarkets(deps), logger, settings: () => rules.autoClose() });
+  const autoClose = new AutoCloseWorker({
+    store,
+    close: countAutoCloses(new CloseDueMarkets(deps), metrics.registry),
+    logger,
+    settings: () => rules.autoClose(),
+  });
   // Tenants and their suspensions come in as events. Without a broker only the memory store is left (a database needs
   // NATS_URL), and it registers a tenant on its first request.
   const tenantEvents =
@@ -201,6 +213,8 @@ async function main(): Promise<void> {
       ? null
       : new TenantCreatedConsumer({ url: config.natsUrl, provision: new ProvisionTenant(deps), changeStatus: new ChangeTenantStatus(deps), logger });
 
+  const metricsServer = await startMetricsServer(metrics.registry, { port: config.metricsPort });
+  logger.info({ port: metricsServer.port }, "Serving GET /metrics");
   await app.listen({ port: config.port, host: "0.0.0.0" });
   logger.info({ port: config.port }, "Listening");
   if (pool !== null) await migrateWhenReachable(pool, logger);
@@ -212,7 +226,11 @@ async function main(): Promise<void> {
       drain: () => {
         draining = true;
       },
-      closeServer: () => app.close(),
+      // The metrics go last, so that the requests being finished can still be scraped.
+      closeServer: async () => {
+        await app.close();
+        await metricsServer.close();
+      },
       stopConsumer: async () => {
         await tenantEvents?.stop();
       },

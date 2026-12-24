@@ -33,6 +33,8 @@ export interface WebDeps {
   /** Tokens of other services: same provider and keys as the users' tokens, their own audience. */
   internal: Pick<ServiceAuthOptions, "audience" | "clientClaim"> & { tenantsClientId: string };
   health: HealthChecks;
+  /** Records the request metrics; without it none are recorded. */
+  metrics?: { attach(app: FastifyInstance): void };
 }
 
 /** Longer than any UUID, short enough that an absurd parameter is a 414 and not silently accepted. */
@@ -105,6 +107,7 @@ export function buildApp(deps: WebDeps): FastifyInstance {
   app.decorateRequest("auth", null);
   app.decorateRequest("serviceClient", null);
   correlateRequests(app);
+  deps.metrics?.attach(app);
   app.addHook("onSend", (request, reply, payload, done) => {
     keepOutOfCaches(request, reply);
     done(null, payload);

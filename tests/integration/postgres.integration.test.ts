@@ -284,6 +284,34 @@ describe("the shared schema", () => {
   });
 });
 
+describe("a migration that needs a table in use", () => {
+  it("gives up after the lock timeout instead of holding up the queries behind it, and applies at the next run", async () => {
+    const database = await freshDatabase("lock_timeout");
+    await runMigrations(database, logger);
+    await new PostgresStore(database, logger).transaction((repositories) => repositories.tenants.provision(T1, now));
+    const schema = tenantSchemaName(T1);
+    const newer = await folderWith({ ...REAL_FILES, "900_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" });
+    const folders = { ...MIGRATIONS_DIRS, tenant: newer };
+
+    // The version that still serves is in the middle of a transaction that has read the table.
+    const busy = await database.connect();
+    try {
+      await busy.query("BEGIN");
+      await busy.query(`SELECT count(*) FROM "${schema}".markets`);
+
+      await expect(runMigrations(database, logger, folders)).rejects.toThrow(`Migration 900_add_note.sql of schema ${schema} did not get a lock within 2000 ms`);
+      expect(await ledgerOf(schema, database)).toEqual(TENANT_FILES);
+      // Nothing waits for the table any more, so a new query is answered while that transaction is still open.
+      expect((await database.query(`SELECT count(*) FROM "${schema}".markets`)).rowCount).toBe(1);
+      await busy.query("COMMIT");
+    } finally {
+      busy.release();
+    }
+
+    expect(await runMigrations(database, logger, folders)).toEqual({ shared: [], tenants: { [schema]: ["900_add_note.sql"] } });
+  });
+});
+
 describe("tenant schemas", () => {
   it("are created, migrated and registered by provisionTenantSchema, once", async () => {
     expect(await provision(T1)).toEqual(TENANT_FILES);

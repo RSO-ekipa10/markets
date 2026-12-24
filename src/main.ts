@@ -56,7 +56,7 @@ function readConfig(): Config {
   }
 }
 
-/** The database may still be starting next to this process, so a failed migration is repeated for a while. */
+/** The database may still be starting, or a table be in use, so a failed migration is repeated for a while. */
 async function migrateWhenReachable(pool: pg.Pool, logger: Logger): Promise<void> {
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -64,7 +64,7 @@ async function migrateWhenReachable(pool: pg.Pool, logger: Logger): Promise<void
       return;
     } catch (error) {
       if (attempt >= MIGRATION_ATTEMPTS) throw error;
-      logger.warn({ attempt, err: error }, "The database is not ready for migrations; trying again");
+      logger.warn({ attempt, err: error }, "The migrations did not run; trying again");
       await pause(MIGRATION_PAUSE_MS);
     }
   }

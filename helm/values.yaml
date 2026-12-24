@@ -50,7 +50,8 @@ resources:
 smokeTest:
   image: docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
 
-# Environment variables that hold secrets come from this Secret, which the pipeline creates (the chart renders without it):
+# Environment variables that hold secrets come from this Secret, which the repository deployments
+# creates (the chart renders without it):
 # DATABASE_URL (the PostgreSQL connection string, login included) and MARKETS_CLIENT_SECRET (the secret of the
 # identity provider's client `markets`).
 existingSecret: markets-env

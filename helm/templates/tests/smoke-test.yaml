@@ -1,10 +1,14 @@
 {{- $target := printf "http://%s:%v%s" (include "markets.name" .) .Values.service.port .Values.probes.readiness.path -}}
+# Runs after every release: the readiness endpoint answers through the Service. When it fails, the version is taken back.
 apiVersion: v1
 kind: Pod
 metadata:
   annotations:
     helm.sh/hook: test
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    # Argo CD skips Helm's test hooks, so it gets its own: after every sync, and a failure fails the sync.
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
   labels:
     {{- include "markets.labels" . | nindent 4 }}
     app.kubernetes.io/component: smoke-test
@@ -21,8 +25,8 @@ spec:
   containers:
     - name: smoke-test
       image: {{ .Values.smokeTest.image }}
-      # A short fetch of the readiness endpoint: wget exits non-zero unless the answer is a 2xx.
-      command: ["wget", "-q", "-T", "5", "-O", "-", {{ $target | quote }}]
+      # A short fetch of the readiness endpoint: wget exits non-zero unless the answer is a 2xx. The network rules of a new Pod take a moment to apply, so its first connection may be refused.
+      command: ["sh", "-c", 'for attempt in 1 2 3 4 5; do wget -q -T 5 -O - "$0" && exit 0; sleep 2; done; exit 1', {{ $target | quote }}]
       resources:
         limits:
           memory: 32Mi

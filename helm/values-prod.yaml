@@ -12,3 +12,7 @@ runtime:
   MARKET_MIN_LEAD_MS: "300000"
   AUTO_CLOSE_ENABLED: "true"
   AUTO_CLOSE_INTERVAL_MS: "15000"
+
+# Only takes effect where the cluster has a network policy engine.
+networkPolicy:
+  enabled: true

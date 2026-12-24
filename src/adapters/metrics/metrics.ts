@@ -8,6 +8,8 @@
 //     has no tenant: a histogram is 14 series for each combination of labels, and anybody can create a tenant.
 //   - route is the template of the matched route ("/v1/items/:id"), or "unmatched" when no route matched. A raw URL or
 //     an id as a label value would grow the number of series without bound.
+//   - Fastify answers a URL it cannot route (400 for a broken encoding, 414 for too long a parameter) without running
+//     any hook. The service's frameworkErrors handler reports those through recordFrameworkError, as "unmatched".
 //   - tenant is the tenant of the token that the service itself verified, or "none". It is never read from a header
 //     or the body, which any caller can write.
 //   - A service with a database also reports its connection pool, read at every scrape: db_pool_connections (gauge,
@@ -22,6 +24,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from "prom-client";
+
+declare module "fastify" {
+  interface FastifyInstance {
+    /** Counts an answer of the frameworkErrors handler; call it once the answer is sent. Set by Metrics.attach. */
+    recordFrameworkError?: (request: FastifyRequest, reply: FastifyReply) => void;
+  }
+}
 
 export const METRICS_PATH = "/metrics";
 /** The route label of a request that no route matched. */
@@ -41,7 +50,10 @@ export interface MetricsOptions {
 
 export interface Metrics {
   registry: Registry;
-  /** Adds the hook that records every answered request. Fastify takes no hook once the application is ready. */
+  /**
+   * Adds the hook that records every answered request, and recordFrameworkError for the answers no hook sees. Fastify
+   * takes no hook once the application is ready.
+   */
   attach(app: FastifyInstance): void;
 }
 
@@ -134,6 +146,8 @@ export function createMetrics(options: MetricsOptions): Metrics {
         record(request, reply, routeLabel(request), tenantLabel(request));
         done();
       });
+      // No route matched and no token was checked before these answers.
+      app.decorate("recordFrameworkError", (request: FastifyRequest, reply: FastifyReply) => record(request, reply, UNMATCHED_ROUTE, NO_TENANT));
     },
   };
 }

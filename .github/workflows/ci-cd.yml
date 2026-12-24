@@ -36,6 +36,10 @@ jobs:
       deploy: false
       azure-client-id: ${{ vars.AZURE_CLIENT_ID }}
       dockerhub-username: ${{ vars.DOCKERHUB_USERNAME }}
+      # The tokens carry the public address of the identity provider as their issuer.
+      public-host: ${{ vars.PUBLIC_HOST }}
+      host-values: |
+        env.AUTH_ISSUER=https://{host}/realms/chance
     secrets:
       app-env: ${{ secrets.MARKETS_ENV }}
       azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}

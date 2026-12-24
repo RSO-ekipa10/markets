@@ -279,6 +279,8 @@ A pull request runs the shared pipeline: lint, type check, tests and the chart. 
 
 The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap and a smoke test, and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`).
 
+`AUTH_ISSUER` is empty in `helm/values-prod.yaml` on purpose. The shared pipeline sets it to `https://<public host>/realms/chance` from the organization variable `PUBLIC_HOST`, for the production chart checks and for a deploy, and a deploy without the variable stops. A pull request that gets no organization variables, as from Dependabot or a fork, checks the chart with a stand-in host.
+
 With `networkPolicy.enabled` it also installs a NetworkPolicy, which is off by default. The HTTP port then admits only the API gateway, the smoke test of this release and the services in `networkPolicy.internal.allowedApps` (tenants), the metrics port admits only the namespace `networkPolicy.metrics.namespace` (`monitoring`), and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port and DNS.
 
 ## What it needs
@@ -301,4 +303,3 @@ Still to come:
 - The Keycloak client `markets` with its service account, and its secret in `markets-env`.
 - Trading's funding endpoint, which the outgoing contract describes; until it answers, an opening in a cluster stays `opening` or goes back to `draft`.
 - The bounds of a market's funding amount (`MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX`) are not final.
-- `AUTH_ISSUER` is empty in `helm/values-prod.yaml` and needs the identity provider's public address before a deploy.

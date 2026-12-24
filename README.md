@@ -255,7 +255,7 @@ The use cases run against in-memory adapters and the web tests send real signed 
 
 `npm run test:integration` needs a running Docker daemon; on GitHub its own workflow, [`integration.yml`](.github/workflows/integration.yml), runs it for every pull request and push to `main`. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings and of due markets under concurrency, the share links of two organizations in one table, the row-level security of that table and the database constraints. They run as a plain role that owns the database, as in the cluster. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
 
-The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does), also with `--set networkPolicy.enabled=true`.
+The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does).
 
 ## Layout
 
@@ -281,7 +281,7 @@ The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap a
 
 `AUTH_ISSUER` is empty in `helm/values-prod.yaml` on purpose. The shared pipeline sets it to `https://<public host>/realms/chance` from the organization variable `PUBLIC_HOST`, for the production chart checks and for a deploy, and a deploy without the variable stops. A pull request that gets no organization variables, as from Dependabot or a fork, checks the chart with a stand-in host.
 
-With `networkPolicy.enabled` it also installs a NetworkPolicy, which is off by default. The HTTP port then admits only the API gateway, the smoke test of this release and the services in `networkPolicy.internal.allowedApps` (tenants), the metrics port admits only the namespace `networkPolicy.metrics.namespace` (`monitoring`), and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port and DNS.
+With `networkPolicy.enabled` it also installs a NetworkPolicy, off by default and on in the prod values. The HTTP port then admits only the API gateway, the smoke test of this release and the services in `networkPolicy.internal.allowedApps` (tenants), the metrics port admits only the namespace `networkPolicy.metrics.namespace` (`monitoring`), and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port and DNS.
 
 ## What it needs
 
@@ -297,7 +297,7 @@ With `networkPolicy.enabled` it also installs a NetworkPolicy, which is off by d
 Still to come:
 
 - Delivery of the chart into the cluster.
-- Chart: before `networkPolicy.enabled` is switched on, check its labels against the Pods in the cluster, which also needs a policy engine; a label that matches nothing blocks the service.
+- Chart: the prod values install the NetworkPolicy, which only takes effect with a policy engine in the cluster. Before one is added, check the policy's labels against the Pods; a label that matches nothing blocks the service.
 - Older `TenantCreated` events: the stream `TENANTS` keeps its events for 30 days by default, so a tenant created earlier has no schema here until its event is published again. A tenant that was registered before this service kept names, or by an older instance during a rollout, has none, and its share links show none. Publishing its `TenantCreated` again adds it, with the same event id or a new one; nothing does so on its own.
 - The route `/v1/shared-markets` at the API gateway, and the web app's pages that make and open share links.
 - The Keycloak client `markets` with its service account, and its secret in `markets-env`.

@@ -51,7 +51,7 @@ describe("ChangeTenantStatus", () => {
     expect(statusOf(memory)).toEqual({ status: "suspended", statusVersion: 3 });
   });
 
-  describe("the version guard (DM-04)", () => {
+  describe("the version guard", () => {
     it("changes nothing for an event whose version is not above the stored one, but notes it in the inbox", async () => {
       const memory = new MemoryStore();
       const { handle, clock, logger } = handlerOn(memory);

@@ -3,7 +3,7 @@ import type { FinishOpeningOutcome, FinishOpeningUseCase, RetryOpeningUseCase } 
 
 /**
  * Run by the opening-retry worker for each row it claims. It is the request's FinishOpening again, with the same
- * idempotency key, so repeating a call whose outcome was unknown cannot fund the market twice (DM-19).
+ * idempotency key, so repeating a call whose outcome was unknown cannot fund the market twice.
  */
 export class RetryOpening implements RetryOpeningUseCase {
   constructor(private readonly finishOpening: FinishOpeningUseCase, private readonly logger?: Logger) {}

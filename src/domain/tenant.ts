@@ -1,7 +1,7 @@
 import { DomainError } from "./errors.js";
 
 // Tenants as markets sees them: an id taken from a token or a TenantCreated event, and the name of the schema that
-// keeps the tenant's rows apart from every other tenant's (DM-01: one schema per tenant).
+// keeps the tenant's rows apart from every other tenant's (one schema per tenant).
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -32,7 +32,7 @@ export const TENANT_REACTIVATED_TYPE = "si.chance.tenants.TenantReactivated.v1";
 /** Whether the tenant's organization may change its markets. A suspended one is frozen; reads keep working. */
 export type TenantStatus = "active" | "suspended";
 
-/** What the registry holds of a tenant that no event has changed yet: active, at version 0 (DM-04). */
+/** What the registry holds of a tenant that no event has changed yet: active, at version 0. */
 export const INITIAL_STATUS_VERSION = 0;
 
 /** The registry keeps the version in an integer column. */

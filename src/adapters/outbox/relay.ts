@@ -16,7 +16,7 @@ export interface RelayOptions {
   readonly batchSize?: number;
   /** Upper bound of the wait after failures. Default 30 s. */
   readonly maxBackoffMs?: number;
-  /** How long an inbox entry is kept. Default: the max age and a day (DM-06). */
+  /** How long an inbox entry is kept. Default: the max age and a day. */
   readonly inboxRetentionMs?: number;
   /** Old rows, entries and links are deleted at most this often. Default 1 hour. */
   readonly purgeEveryMs?: number;
@@ -30,7 +30,7 @@ export interface RunResult {
 const DEFAULTS = { batchSize: 50, maxBackoffMs: 30_000, purgeEveryMs: 3_600_000 } as const;
 
 /**
- * The outbox relay (REL-01, ADR-031). Each poll takes the relay lock, reads a batch of unsent rows, publishes them in
+ * The outbox relay (ADR-031). Each poll takes the relay lock, reads a batch of unsent rows, publishes them in
  * order and marks each one on its own, so the events of a tenant keep their order even while two replicas overlap and
  * no transaction stays open while the broker is slow. The first failure ends the batch, counts an attempt on that row
  * and makes the relay back off. Delivery is at least once (a crash between the publish and the mark publishes the row

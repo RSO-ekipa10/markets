@@ -11,8 +11,8 @@ const MESSAGES: Record<ProvisionTenantResult, string> = {
 
 /**
  * Handles one TenantCreated event of the tenants service. The inbox entry, the tenant's schema with its migrations and
- * the registration commit together or not at all. A redelivered event is found in the inbox and changes nothing
- * (DM-06); an error propagates so the delivery is repeated, and a crash never leaves a half-provisioned tenant.
+ * the registration commit together or not at all. A redelivered event is found in the inbox and changes nothing.
+ * An error propagates so the delivery is repeated, and a crash never leaves a half-provisioned tenant.
  *
  * One thing a repeat may still do is to name a tenant that has no name: a version of this service that did not keep
  * names has handled the event, and its inbox entry would stand in the way for a month.

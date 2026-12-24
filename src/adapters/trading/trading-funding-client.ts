@@ -118,10 +118,10 @@ class CallTrace {
 }
 
 /**
- * The FundingClient for trading's internal endpoint (contracts/outgoing/trading-market-funding.openapi.yaml, DM-19):
+ * The FundingClient for trading's internal endpoint (contracts/outgoing/trading-market-funding.openapi.yaml):
  * POST /v1/internal/market-funding with the market id as Idempotency-Key and the service token of the client `markets`.
  *
- * One policy per client (REL-04), outermost first: retries with exponential backoff and jitter, a circuit breaker, a
+ * One policy per client, outermost first: retries with exponential backoff and jitter, a circuit breaker, a
  * timeout per attempt. Only network errors, timeouts, 408, 429, 409 `idempotency_in_progress` and 5xx count as failures
  * and are repeated. Any other answer is a result and shows the breaker that trading is up.
  *

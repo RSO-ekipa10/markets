@@ -3,7 +3,7 @@ import type { DomainErrorCode } from "./errors.js";
 import { parseSharing } from "./sharing.js";
 import type { SharingInput, SharingPolicy } from "./sharing.js";
 
-// A tenant's market (SVC-MKT) as plain data plus the rules that change it. Nothing here reads a clock, makes an id or
+// A tenant's market as plain data plus the rules that change it. Nothing here reads a clock, makes an id or
 // does I/O: the use cases hand in whatever is needed.
 
 export const MARKET_STATUSES = ["draft", "opening", "open", "closed", "resolved"] as const;

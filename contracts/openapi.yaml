@@ -95,6 +95,57 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MarketPage"
+              example:
+                items:
+                  - id: 019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
+                    tenantId: 019ac011-5a3c-7e90-a1d4-3b8f6c2e7d55
+                    question: Will the new bridge open before 2027?
+                    description: Counts the first day the bridge is open to traffic.
+                    closeTime: '2026-12-31T12:00:00.000Z'
+                    startingPrice: 0.35
+                    fundingAmount: 1000
+                    status: open
+                    outcome: null
+                    version: 3
+                    createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
+                    createdAt: '2026-12-01T09:00:00.000Z'
+                    updatedAt: '2026-12-01T09:10:00.412Z'
+                    openedAt: '2026-12-01T09:10:00.412Z'
+                    closedAt: null
+                    closedBy: null
+                    resolvedAt: null
+                    resolvedBy: null
+                    sharing:
+                      whoMayShare: members
+                      linkTypes:
+                        - members
+                        - profiles
+                        - everyone
+                  - id: 019ad1b9-4f20-7a8d-9c31-6e4b2a0f8d57
+                    tenantId: 019ac011-5a3c-7e90-a1d4-3b8f6c2e7d55
+                    question: Will it snow in Ljubljana on 1 December 2026?
+                    description: ''
+                    closeTime: '2026-12-01T00:00:00.000Z'
+                    startingPrice: 0.35
+                    fundingAmount: 1000
+                    status: resolved
+                    outcome: 'NO'
+                    version: 5
+                    createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
+                    createdAt: '2026-11-27T14:05:00.000Z'
+                    updatedAt: '2026-12-01T07:30:00.000Z'
+                    openedAt: '2026-11-27T14:06:00.000Z'
+                    closedAt: '2026-12-01T00:00:00.524Z'
+                    closedBy: system:auto-close
+                    resolvedAt: '2026-12-01T07:30:00.000Z'
+                    resolvedBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
+                    sharing:
+                      whoMayShare: members
+                      linkTypes:
+                        - members
+                        - profiles
+                        - everyone
+                nextCursor: null
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -119,6 +170,18 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/CreateMarketRequest"
+            example:
+              question: Will the new bridge open before 2027?
+              description: Counts the first day the bridge is open to traffic.
+              closeTime: '2026-12-31T12:00:00Z'
+              startingPrice: 0.35
+              fundingAmount: 1000
+              sharing:
+                whoMayShare: members
+                linkTypes:
+                  - members
+                  - profiles
+                  - everyone
       responses:
         "201":
           description: The market was created
@@ -133,12 +196,41 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Market"
+              example:
+                id: 019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
+                tenantId: 019ac011-5a3c-7e90-a1d4-3b8f6c2e7d55
+                question: Will the new bridge open before 2027?
+                description: Counts the first day the bridge is open to traffic.
+                closeTime: '2026-12-31T12:00:00.000Z'
+                startingPrice: 0.35
+                fundingAmount: 1000
+                status: draft
+                outcome: null
+                version: 1
+                createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
+                createdAt: '2026-12-01T09:00:00.000Z'
+                updatedAt: '2026-12-01T09:00:00.000Z'
+                openedAt: null
+                closedAt: null
+                closedBy: null
+                resolvedAt: null
+                resolvedBy: null
+                sharing:
+                  whoMayShare: members
+                  linkTypes:
+                    - members
+                    - profiles
+                    - everyone
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/ForbiddenOrSuspended"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/markets/{id}:
@@ -160,6 +252,31 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Market"
+              example:
+                id: 019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
+                tenantId: 019ac011-5a3c-7e90-a1d4-3b8f6c2e7d55
+                question: Will the new bridge open before 2027?
+                description: Counts the first day the bridge is open to traffic.
+                closeTime: '2026-12-31T12:00:00.000Z'
+                startingPrice: 0.35
+                fundingAmount: 1000
+                status: open
+                outcome: null
+                version: 3
+                createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
+                createdAt: '2026-12-01T09:00:00.000Z'
+                updatedAt: '2026-12-01T09:10:00.412Z'
+                openedAt: '2026-12-01T09:10:00.412Z'
+                closedAt: null
+                closedBy: null
+                resolvedAt: null
+                resolvedBy: null
+                sharing:
+                  whoMayShare: members
+                  linkTypes:
+                    - members
+                    - profiles
+                    - everyone
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -168,6 +285,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "414":
+          $ref: "#/components/responses/UriTooLong"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/markets/{id}/open:
@@ -204,6 +323,31 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Market"
+              example:
+                id: 019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
+                tenantId: 019ac011-5a3c-7e90-a1d4-3b8f6c2e7d55
+                question: Will the new bridge open before 2027?
+                description: Counts the first day the bridge is open to traffic.
+                closeTime: '2026-12-31T12:00:00.000Z'
+                startingPrice: 0.35
+                fundingAmount: 1000
+                status: open
+                outcome: null
+                version: 3
+                createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
+                createdAt: '2026-12-01T09:00:00.000Z'
+                updatedAt: '2026-12-01T09:10:00.412Z'
+                openedAt: '2026-12-01T09:10:00.412Z'
+                closedAt: null
+                closedBy: null
+                resolvedAt: null
+                resolvedBy: null
+                sharing:
+                  whoMayShare: members
+                  linkTypes:
+                    - members
+                    - profiles
+                    - everyone
         "202":
           description: The funding outcome is not known yet. The market stays opening and is retried in the background.
           headers:
@@ -213,6 +357,31 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Market"
+              example:
+                id: 019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
+                tenantId: 019ac011-5a3c-7e90-a1d4-3b8f6c2e7d55
+                question: Will the new bridge open before 2027?
+                description: Counts the first day the bridge is open to traffic.
+                closeTime: '2026-12-31T12:00:00.000Z'
+                startingPrice: 0.35
+                fundingAmount: 1000
+                status: opening
+                outcome: null
+                version: 2
+                createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
+                createdAt: '2026-12-01T09:00:00.000Z'
+                updatedAt: '2026-12-01T09:10:00.000Z'
+                openedAt: null
+                closedAt: null
+                closedBy: null
+                resolvedAt: null
+                resolvedBy: null
+                sharing:
+                  whoMayShare: members
+                  linkTypes:
+                    - members
+                    - profiles
+                    - everyone
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -225,6 +394,23 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+              examples:
+                forbidden:
+                  value:
+                    type: urn:chance:problem:forbidden
+                    title: Forbidden
+                    status: 403
+                    detail: 'Only the creator of a market can open it: their credits fund it'
+                    instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/open
+                    code: forbidden
+                tenant_suspended:
+                  value:
+                    type: urn:chance:problem:tenant-suspended
+                    title: Forbidden
+                    status: 403
+                    detail: This organization is suspended; its markets cannot be changed until it is reactivated
+                    instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/open
+                    code: tenant_suspended
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
@@ -236,6 +422,29 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+              examples:
+                invalid_state:
+                  value:
+                    type: urn:chance:problem:invalid-state
+                    title: Conflict
+                    status: 409
+                    detail: A closed market cannot become opening
+                    instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/open
+                    code: invalid_state
+                insufficient_credits:
+                  value:
+                    type: urn:chance:problem:insufficient-credits
+                    title: Conflict
+                    status: 409
+                    detail: The creator has too few credits to fund this market, so it went back to draft
+                    instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/open
+                    code: insufficient_credits
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "414":
+          $ref: "#/components/responses/UriTooLong"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "502":
           description: |
             Trading rejected the funding request (code `funding_rejected`, type
@@ -244,6 +453,13 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+              example:
+                type: urn:chance:problem:funding-rejected
+                title: Bad Gateway
+                status: 502
+                detail: Trading refused the funding request, so the market went back to draft
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/open
+                code: funding_rejected
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/markets/{id}/close:
@@ -269,6 +485,31 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Market"
+              example:
+                id: 019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
+                tenantId: 019ac011-5a3c-7e90-a1d4-3b8f6c2e7d55
+                question: Will the new bridge open before 2027?
+                description: Counts the first day the bridge is open to traffic.
+                closeTime: '2026-12-31T12:00:00.000Z'
+                startingPrice: 0.35
+                fundingAmount: 1000
+                status: closed
+                outcome: null
+                version: 4
+                createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
+                createdAt: '2026-12-01T09:00:00.000Z'
+                updatedAt: '2026-12-31T12:00:00.731Z'
+                openedAt: '2026-12-01T09:10:00.412Z'
+                closedAt: '2026-12-31T12:00:00.731Z'
+                closedBy: system:auto-close
+                resolvedAt: null
+                resolvedBy: null
+                sharing:
+                  whoMayShare: members
+                  linkTypes:
+                    - members
+                    - profiles
+                    - everyone
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -279,6 +520,12 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/InvalidState"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "414":
+          $ref: "#/components/responses/UriTooLong"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/markets/{id}/resolve:
@@ -299,6 +546,8 @@ paths:
           application/json:
             schema:
               $ref: "#/components/schemas/ResolveMarketRequest"
+            example:
+              outcome: 'YES'
       responses:
         "200":
           description: The market is now resolved
@@ -309,6 +558,31 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Market"
+              example:
+                id: 019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
+                tenantId: 019ac011-5a3c-7e90-a1d4-3b8f6c2e7d55
+                question: Will the new bridge open before 2027?
+                description: Counts the first day the bridge is open to traffic.
+                closeTime: '2026-12-31T12:00:00.000Z'
+                startingPrice: 0.35
+                fundingAmount: 1000
+                status: resolved
+                outcome: 'YES'
+                version: 5
+                createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
+                createdAt: '2026-12-01T09:00:00.000Z'
+                updatedAt: '2027-01-02T08:15:00.000Z'
+                openedAt: '2026-12-01T09:10:00.412Z'
+                closedAt: '2026-12-31T12:00:00.731Z'
+                closedBy: system:auto-close
+                resolvedAt: '2027-01-02T08:15:00.000Z'
+                resolvedBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
+                sharing:
+                  whoMayShare: members
+                  linkTypes:
+                    - members
+                    - profiles
+                    - everyone
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -319,6 +593,12 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/InvalidState"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "414":
+          $ref: "#/components/responses/UriTooLong"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/markets/{id}/share-links:
@@ -343,7 +623,7 @@ paths:
               emails:
                 - ana.novak@example.org
                 - marko.kralj@example.org
-              expiresAt: "2026-12-31T23:00:00Z"
+              expiresAt: '2026-12-31T23:00:00Z'
       responses:
         "201":
           description: The link was made. This is the only answer that ever contains its token.
@@ -367,8 +647,8 @@ paths:
                   - ana.novak@example.org
                   - marko.kralj@example.org
                 createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
-                createdAt: "2026-12-01T09:30:00.000Z"
-                expiresAt: "2026-12-31T23:00:00.000Z"
+                createdAt: '2026-12-01T09:30:00.000Z'
+                expiresAt: '2026-12-31T23:00:00.000Z'
                 revokedAt: null
                 token: EXAMPLE-share-token-of-43-characters-000000
                 urlPath: /share#EXAMPLE-share-token-of-43-characters-000000
@@ -385,10 +665,41 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+              examples:
+                notAllowedToShare:
+                  value:
+                    type: urn:chance:problem:forbidden
+                    title: Forbidden
+                    status: 403
+                    detail: The sharing policy of this market does not let you share it
+                    instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/share-links
+                    code: forbidden
+                linkTypeNotAllowed:
+                  value:
+                    type: urn:chance:problem:forbidden
+                    title: Forbidden
+                    status: 403
+                    detail: The sharing policy of this market has no links of type everyone
+                    instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/share-links
+                    code: forbidden
+                suspended:
+                  value:
+                    type: urn:chance:problem:tenant-suspended
+                    title: Forbidden
+                    status: 403
+                    detail: This organization is suspended; its markets cannot be changed until it is reactivated
+                    instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/share-links
+                    code: tenant_suspended
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/InvalidState"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "414":
+          $ref: "#/components/responses/UriTooLong"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
     get:
@@ -426,8 +737,8 @@ paths:
                       - ana.novak@example.org
                       - marko.kralj@example.org
                     createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
-                    createdAt: "2026-12-01T09:30:00.000Z"
-                    expiresAt: "2026-12-31T23:00:00.000Z"
+                    createdAt: '2026-12-01T09:30:00.000Z'
+                    expiresAt: '2026-12-31T23:00:00.000Z'
                     revokedAt: null
                   - id: 019ad2ea-90b2-7d15-b7c3-52e6a8d4f093
                     marketId: 019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
@@ -435,9 +746,9 @@ paths:
                     status: revoked
                     emails: []
                     createdBy: 5b0c1a5e-2f5d-4c0e-9a41-6f0f3c7d2b18
-                    createdAt: "2026-12-01T09:20:00.000Z"
+                    createdAt: '2026-12-01T09:20:00.000Z'
                     expiresAt: null
-                    revokedAt: "2026-12-01T09:25:00.000Z"
+                    revokedAt: '2026-12-01T09:25:00.000Z'
                 nextCursor: null
         "400":
           $ref: "#/components/responses/BadRequest"
@@ -447,6 +758,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "414":
+          $ref: "#/components/responses/UriTooLong"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/markets/{id}/share-links/{linkId}:
@@ -481,6 +794,19 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+              example:
+                type: urn:chance:problem:not-found
+                title: Not Found
+                status: 404
+                detail: There is no such share link
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/share-links/019ad2f4-6c10-7b3e-9d52-4f1a7c0e8b21
+                code: not_found
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "414":
+          $ref: "#/components/responses/UriTooLong"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/shared-markets/lookup:
@@ -540,7 +866,7 @@ paths:
                   id: 019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
                   question: Will the new bridge open before 2027?
                   status: open
-                  closeTime: "2026-12-31T12:00:00.000Z"
+                  closeTime: '2026-12-31T12:00:00.000Z'
                 organization:
                   alias: 019ac011-5a3c-7e90-a1d4-3b8f6c2e7d55
                   name: Acme
@@ -559,8 +885,48 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+              examples:
+                visitor:
+                  value:
+                    type: urn:chance:problem:share-link-not-permitted
+                    title: Forbidden
+                    status: 403
+                    detail: This share link is not meant for you
+                    instance: /v1/shared-markets/lookup
+                    code: share_link_not_permitted
+                    organization:
+                      name: null
+                    next:
+                      - sign_in
+                otherOrganization:
+                  value:
+                    type: urn:chance:problem:share-link-not-permitted
+                    title: Forbidden
+                    status: 403
+                    detail: This share link is not meant for you
+                    instance: /v1/shared-markets/lookup
+                    code: share_link_not_permitted
+                    organization:
+                      name: Acme
+                    next:
+                      - switch_organization
+                addressNotListed:
+                  value:
+                    type: urn:chance:problem:share-link-not-permitted
+                    title: Forbidden
+                    status: 403
+                    detail: This share link is not meant for you
+                    instance: /v1/shared-markets/lookup
+                    code: share_link_not_permitted
+                    organization:
+                      name: null
+                    next: []
         "404":
           $ref: "#/components/responses/ShareLinkNotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/internal/share-links/admission:
@@ -610,8 +976,19 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+              example:
+                type: urn:chance:problem:forbidden
+                title: Forbidden
+                status: 403
+                detail: This endpoint is for another service
+                instance: /v1/internal/share-links/admission
+                code: forbidden
         "404":
           $ref: "#/components/responses/ShareLinkNotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /health/startup:
@@ -629,12 +1006,21 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Health"
+              example:
+                status: up
         "503":
           description: The migrations are still running (`starting`)
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+              example:
+                type: urn:chance:problem:starting
+                title: Service Unavailable
+                status: 503
+                detail: The service is still applying migrations
+                instance: /health/startup
+                code: starting
   /health/ready:
     get:
       tags:
@@ -653,12 +1039,39 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Health"
+              example:
+                status: up
         "503":
           description: The migrations are still running (`starting`), the store does not respond (`not_ready`) or the service is shutting down (`shutting_down`)
           content:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+              examples:
+                starting:
+                  value:
+                    type: urn:chance:problem:starting
+                    title: Service Unavailable
+                    status: 503
+                    detail: The service is still applying migrations
+                    instance: /health/ready
+                    code: starting
+                not_ready:
+                  value:
+                    type: urn:chance:problem:not-ready
+                    title: Service Unavailable
+                    status: 503
+                    detail: The store does not answer
+                    instance: /health/ready
+                    code: not_ready
+                shutting_down:
+                  value:
+                    type: urn:chance:problem:shutting-down
+                    title: Service Unavailable
+                    status: 503
+                    detail: The service is shutting down
+                    instance: /health/ready
+                    code: shutting_down
   /health/live:
     get:
       tags:
@@ -674,6 +1087,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Health"
+              example:
+                status: up
 
 components:
   securitySchemes:
@@ -753,6 +1168,37 @@ components:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/Problem"
+          examples:
+            schema:
+              value:
+                type: urn:chance:problem:validation-failed
+                title: Bad Request
+                status: 400
+                detail: 'The request is invalid: fundingAmount must be integer'
+                instance: /v1/markets
+                code: validation_failed
+                errors:
+                  - field: fundingAmount
+                    message: must be integer
+            rule:
+              value:
+                type: urn:chance:problem:validation-failed
+                title: Bad Request
+                status: 400
+                detail: Some fields of the request are not acceptable
+                instance: /v1/markets
+                code: validation_failed
+                errors:
+                  - field: closeTime
+                    message: closeTime has to lie more than 5 minutes ahead
+            malformed:
+              value:
+                type: urn:chance:problem:bad-request
+                title: Bad Request
+                status: 400
+                detail: Body is not valid JSON but content-type is set to 'application/json'
+                instance: /v1/markets
+                code: bad_request
     Unauthorized:
       description: The bearer token is missing or not valid
       headers:
@@ -764,6 +1210,23 @@ components:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/Problem"
+          examples:
+            missing:
+              value:
+                type: urn:chance:problem:unauthorized
+                title: Unauthorized
+                status: 401
+                detail: A bearer token is required
+                instance: /v1/markets
+                code: unauthorized
+            invalid:
+              value:
+                type: urn:chance:problem:unauthorized
+                title: Unauthorized
+                status: 401
+                detail: The token is not valid
+                instance: /v1/markets
+                code: unauthorized
     Forbidden:
       description: |
         The caller may not do this (code `forbidden`). Reasons: the token lacks the required role, it belongs to a
@@ -772,6 +1235,31 @@ components:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/Problem"
+          examples:
+            role:
+              value:
+                type: urn:chance:problem:forbidden
+                title: Forbidden
+                status: 403
+                detail: The trader or tenant-admin role is required
+                instance: /v1/markets
+                code: forbidden
+            noTenant:
+              value:
+                type: urn:chance:problem:forbidden
+                title: Forbidden
+                status: 403
+                detail: The token does not belong to a tenant
+                instance: /v1/markets
+                code: forbidden
+            hiddenStatus:
+              value:
+                type: urn:chance:problem:forbidden
+                title: Forbidden
+                status: 403
+                detail: Traders cannot list draft markets
+                instance: /v1/markets
+                code: forbidden
     ForbiddenOrSuspended:
       description: |
         The caller may not do this (code `forbidden`: the token lacks the role, belongs to a platform admin or has no
@@ -781,6 +1269,23 @@ components:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/Problem"
+          examples:
+            forbidden:
+              value:
+                type: urn:chance:problem:forbidden
+                title: Forbidden
+                status: 403
+                detail: The tenant-admin role is required
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/close
+                code: forbidden
+            tenant_suspended:
+              value:
+                type: urn:chance:problem:tenant-suspended
+                title: Forbidden
+                status: 403
+                detail: This organization is suspended; its markets cannot be changed until it is reactivated
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/close
+                code: tenant_suspended
     NotFound:
       description: |
         The tenant has no such market (code `not_found`). A trader gets this for a draft or opening market too.
@@ -788,6 +1293,13 @@ components:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:chance:problem:not-found
+            title: Not Found
+            status: 404
+            detail: There is no such market
+            instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
+            code: not_found
     ShareLinkNotFound:
       description: |
         No valid link has this token (code `not_found`). The answer is the same for a token that never existed and for
@@ -796,12 +1308,83 @@ components:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:chance:problem:not-found
+            title: Not Found
+            status: 404
+            detail: No valid share link has this token
+            instance: /v1/shared-markets/lookup
+            code: not_found
     InvalidState:
       description: The market's status does not allow this action (code `invalid_state`)
       content:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/Problem"
+          examples:
+            alreadyClosed:
+              value:
+                type: urn:chance:problem:invalid-state
+                title: Conflict
+                status: 409
+                detail: A closed market cannot become closed
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/close
+                code: invalid_state
+            changedMeanwhile:
+              value:
+                type: urn:chance:problem:invalid-state
+                title: Conflict
+                status: 409
+                detail: The market was changed by another request and is now resolved
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/resolve
+                code: invalid_state
+            notShareable:
+              value:
+                type: urn:chance:problem:invalid-state
+                title: Conflict
+                status: 409
+                detail: A market that is draft cannot be shared yet
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/share-links
+                code: invalid_state
+    PayloadTooLarge:
+      description: The request body is larger than 16 KiB (code `bad_request`)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:chance:problem:bad-request
+            title: Payload Too Large
+            status: 413
+            detail: Request body is too large
+            instance: /v1/markets
+            code: bad_request
+    UriTooLong:
+      description: A path parameter is longer than 512 characters (code `uri_too_long`)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:chance:problem:uri-too-long
+            title: URI Too Long
+            status: 414
+            detail: A path parameter is too long
+            instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10-019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10
+            code: uri_too_long
+    UnsupportedMediaType:
+      description: The body is of a media type the service does not read (code `bad_request`)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          example:
+            type: urn:chance:problem:bad-request
+            title: Unsupported Media Type
+            status: 415
+            detail: Unsupported Media Type
+            instance: /v1/markets
+            code: bad_request
     ServiceUnavailable:
       description: |
         The service cannot answer now. Retry after the number of seconds in `Retry-After`. The `code` tells the cause:
@@ -820,6 +1403,31 @@ components:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/Problem"
+          examples:
+            identity_provider_unavailable:
+              value:
+                type: urn:chance:problem:identity-provider-unavailable
+                title: Service Unavailable
+                status: 503
+                detail: The signing keys of the identity provider cannot be fetched; try again shortly
+                instance: /v1/markets
+                code: identity_provider_unavailable
+            tenant_not_ready:
+              value:
+                type: urn:chance:problem:tenant-not-ready
+                title: Service Unavailable
+                status: 503
+                detail: This tenant is still being set up here; please try again in a moment
+                instance: /v1/markets
+                code: tenant_not_ready
+            trading_unavailable:
+              value:
+                type: urn:chance:problem:trading-unavailable
+                title: Service Unavailable
+                status: 503
+                detail: Trading cannot be reached and the funding was not sent, so the market went back to draft
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/open
+                code: trading_unavailable
 
   schemas:
     MarketStatus:

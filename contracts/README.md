@@ -4,7 +4,7 @@ The contracts are written first and the code follows them. Tests fail when the t
 
 | File | What it says |
 |---|---|
-| `openapi.yaml` | OpenAPI 3.1: every HTTP endpoint, the bearer JWT schemes for users and for services, `application/problem+json` errors and their codes, cursor pagination, the answers of opening a market (200, 202, 409, 502, 503), share links with an example of every body |
+| `openapi.yaml` | OpenAPI 3.1: every HTTP endpoint, the bearer JWT schemes for users and for services, `application/problem+json` errors and their codes, cursor pagination, the answers of opening a market (200, 202, 409, 502, 503), share links, and an example of every body |
 | `asyncapi.yaml` | AsyncAPI 3.0: the five events the service publishes (MarketOpened, MarketClosed, MarketResolved, ShareLinkCreated, ShareLinkRevoked) and the three it consumes (TenantCreated, TenantSuspended and TenantReactivated of the tenants service) |
 | `outgoing/trading-market-funding.openapi.yaml` | OpenAPI 3.1: the funding endpoint of trading that markets calls to open a market, with its idempotency rules and what markets does with each answer |
 | `external/tenants-markets-admission.openapi.yaml` | OpenAPI 3.1: what the tenants service expects of `POST /v1/internal/share-links/admission`, which it calls |

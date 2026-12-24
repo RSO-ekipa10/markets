@@ -132,7 +132,7 @@ Settings are read once at startup, except the six marked **runtime**, which can 
 | `METRICS_PORT` | `9464` | Port of the listener that serves `GET /metrics`, 1 to 65535; never the same as `PORT` (see "Metrics"). |
 | `RUNTIME_CONFIG_FILE` | none | The file with the runtime settings. Without it nothing is watched. The chart sets it to `/etc/markets/runtime/runtime.env` and refuses it in `env`. |
 | `RUNTIME_CONFIG_POLL_MS` | `10000` | How often that file is read again, 1000 to 3600000. |
-| `LOG_LEVEL` | `info` | **runtime.** One of `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent`. |
+| `LOG_LEVEL` | `info` | **runtime.** One of `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent`. The log is JSON lines in which credentials are replaced; at `trace`, a request that cannot be parsed is logged without its bytes. |
 | `AUTH_JWKS_URL` | required (local default) | Where the token signing keys are published. |
 | `AUTH_ISSUER` | required (local default) | Expected `iss` of the tokens. |
 | `AUTH_AUDIENCE` | required (local default) | Expected `aud` of the tokens. |

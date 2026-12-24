@@ -37,6 +37,35 @@ function violations(ajv: ValidatorFactory, spec: Spec, schema: object, value: un
 
 const schemaRef = (name: string) => ({ $ref: `#/components/schemas/${name}` });
 
+/** A JSON body of contracts/openapi.yaml: its schema and the examples beside it. */
+export interface DescribedBody {
+  where: string;
+  /** Null for a request body. */
+  status: number | null;
+  schema: object;
+  examples: unknown[];
+}
+
+/** Every JSON body of every operation, shared responses filled in. */
+export function describedBodies(): DescribedBody[] {
+  const bodies = (where: string, status: number | null, holder: Spec | undefined): DescribedBody[] =>
+    Object.entries((holder?.["content"] ?? {}) as Record<string, Spec>)
+      .filter(([type]) => type.endsWith("json"))
+      .map(([, { schema, example, examples }]) => {
+        const named = Object.values((examples ?? {}) as Record<string, { value: unknown }>).map(({ value }) => value);
+        return { where, status, schema, examples: example === undefined ? named : [example, ...named] };
+      });
+  const answerOf = (declared: Spec): Spec => (declared.$ref ? openapi["components"].responses[String(declared.$ref).split("/").pop()!] : declared);
+  const operations = Object.values(openapi["paths"] as Record<string, Record<string, Spec>>).flatMap((item) => Object.values(item));
+  return operations.flatMap(({ operationId, requestBody, responses }) => [
+    ...bodies(`${operationId} request`, null, requestBody),
+    ...Object.entries(responses as Record<string, Spec>).flatMap(([status, declared]) => bodies(`${operationId} ${status}`, Number(status), answerOf(declared))),
+  ]);
+}
+
+/** Errors of a value against a schema found in contracts/openapi.yaml; empty = valid. */
+export const schemaErrors = (schema: object, value: unknown): string[] => violations(openapiAjv, openapi, schema, value);
+
 /** Errors of a body against the schema of an operation's response in an OpenAPI file; empty = valid. */
 export function responseErrorsIn(spec: Spec, path: string, method: string, status: number, body: unknown): string[] {
   const declared = spec["paths"][path]?.[method.toLowerCase()]?.responses?.[String(status)];

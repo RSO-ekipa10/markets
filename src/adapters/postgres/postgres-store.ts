@@ -5,6 +5,7 @@ import type { ShareLink } from "../../domain/share-link.js";
 import { parseSharing } from "../../domain/sharing.js";
 import type { LinkType } from "../../domain/sharing.js";
 import { isTenantId, tenantSchemaIdentifier } from "../../domain/tenant.js";
+import { TenantNotReady } from "../../usecases/errors.js";
 import type {
   InboxRepository,
   Logger,
@@ -22,7 +23,7 @@ import type {
   TenantStore,
 } from "../../usecases/ports.js";
 import { withClient } from "./connection.js";
-import { MIGRATIONS_DIRS, migrateTenantSchema, provisionTenantSchema } from "./migrate.js";
+import { MIGRATIONS_DIRS, MigrationLockTimeout, migrateTenantSchema, provisionTenantSchema } from "./migrate.js";
 import type { MigrationFolders } from "./migrate.js";
 
 /** A pool, or a connection that belongs to one open transaction. */
@@ -494,7 +495,9 @@ export class PostgresStore implements Store {
         (error: unknown) => {
           // A failed check is repeated by the next call.
           this.checked.delete(id);
-          throw error;
+          if (!(error instanceof MigrationLockTimeout)) throw error;
+          this.logger.warn({ err: error, tenantId: id }, "A tenant's schema could not be brought up to date yet");
+          throw new TenantNotReady();
         },
       );
       this.checked.set(id, check);

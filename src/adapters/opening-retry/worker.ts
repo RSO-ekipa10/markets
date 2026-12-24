@@ -27,7 +27,7 @@ export interface RunResult {
 }
 
 /**
- * The background loop of the opening saga (DM-19). A poll claims the due pending openings, which leases them, and
+ * The background loop of the opening saga. A poll claims the due pending openings, which leases them, and
  * runs the same retry a request would run, under the same idempotency key. The use case settles the market or
  * reschedules the row, so the worker never gives up on one. A row that throws is logged and the others go on; its
  * lease runs out and it is claimed again. Because another instance may claim a row once its lease is over, a row is

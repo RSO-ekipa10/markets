@@ -15,7 +15,7 @@ export const streamMaxAgeMs = (days: number): number => days * DAY_MS;
 export const INBOX_MARGIN_MS = DAY_MS;
 
 /**
- * How long an inbox entry stays (DM-06): the broker's max age plus the margin. All Chance services share one
+ * How long an inbox entry stays: the broker's max age plus the margin. All Chance services share one
  * STREAM_MAX_AGE_DAYS, so no redelivery can arrive after that, and an older entry can never match again.
  */
 export const inboxRetentionFor = (maxAgeMs: number): number => maxAgeMs + INBOX_MARGIN_MS;

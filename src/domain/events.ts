@@ -3,7 +3,7 @@ import type { ShareLink } from "./share-link.js";
 import type { LinkType } from "./sharing.js";
 
 // The integration events of the service travel as structured-JSON CloudEvents 1.0; contracts/asyncapi.yaml describes
-// them. They name things by id only, never by person (DM-14).
+// them. They name things by id only, never by person.
 export const EVENT_SOURCE = "/chance/markets";
 export const SUBJECT_PREFIX = "chance.markets";
 

@@ -69,7 +69,7 @@ function toUnavailable(error: unknown, timedOut: boolean): TokenUnavailable {
 }
 
 /**
- * The OAuth 2.0 client-credentials grant of the client `markets` (DM-19). A token is kept until shortly before it
+ * The OAuth 2.0 client-credentials grant of the client `markets`. A token is kept until shortly before it
  * expires, and callers that arrive while a request is running share it, so a burst of openings costs one request.
  * Every failure is a TokenUnavailable and is never cached. Its message names the status or the kind of failure, never
  * the secret or the token.

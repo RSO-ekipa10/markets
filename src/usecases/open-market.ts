@@ -30,7 +30,7 @@ function answerFor(outcome: FinishOpeningOutcome): OpenMarketResult {
 }
 
 /**
- * The front half of the opening saga (DM-19). It checks who is asking, moves the draft to "opening" together with its
+ * The front half of the opening saga. It checks who is asking, moves the draft to "opening" together with its
  * pending row in one transaction, and then hands over to FinishOpening for the funding call. Only the creator may
  * open a market, since the creator's credits pay for it. A market that is already opening gets the "opening" answer
  * without another call: the request in flight or the retry worker will settle it.

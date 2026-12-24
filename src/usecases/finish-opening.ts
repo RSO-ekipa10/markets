@@ -29,7 +29,7 @@ function decide(reply: FundingResult, firstCall: boolean): Decision {
 }
 
 /**
- * The back half of the opening saga (DM-19): a single funding call made outside any transaction, then the transaction
+ * The back half of the opening saga: a single funding call made outside any transaction, then the transaction
  * that settles the market. OpenMarket runs it for a request and RetryOpening for each row the worker claims, with one
  * idempotency key for both, so repeating after an unknown outcome cannot fund the market twice.
  *

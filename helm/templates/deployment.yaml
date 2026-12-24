@@ -13,6 +13,9 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ quote .Values.metrics.port }}
+        prometheus.io/path: /metrics
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -41,6 +44,9 @@ spec:
           ports:
             - containerPort: {{ .Values.service.port }}
               name: http
+              protocol: TCP
+            - containerPort: {{ .Values.metrics.port }}
+              name: metrics
               protocol: TCP
           envFrom:
             - configMapRef:

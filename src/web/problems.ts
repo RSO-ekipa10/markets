@@ -134,6 +134,8 @@ export function frameworkErrorHandler(error: FastifyError, request: FastifyReque
   else if (status >= 400 && status < 500) problem = describe(request, status, "bad_request", "The request URL is invalid");
   else problem = describe(request, 500, "internal_error", INTERNAL_ERROR_DETAIL);
   respond(reply, { problem });
+  // No hook runs for this answer, so the metrics are told here.
+  request.server.recordFrameworkError?.(request, reply);
 }
 
 export function registerProblemHandlers(app: FastifyInstance): void {

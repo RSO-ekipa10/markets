@@ -205,7 +205,7 @@ A change made by hand in the cluster does not last: Argo CD puts back what Git s
 | `db_pool_waiting_clients` | gauge | none |
 | `process_*`, `nodejs_*` | prom-client's default process metrics | |
 
-- `route` is the route's template (`/v1/markets/:id`), or `unmatched` when no route matched, so an id or a raw URL never becomes a label value.
+- `route` is the route's template (`/v1/markets/:id`), or `unmatched` when no route matched, so an id or a raw URL never becomes a label value. A URL that Fastify cannot route (400 for a broken percent-encoding, 414 for a parameter over 512 characters) is answered before any hook and counts as `unmatched` too.
 - `tenant` is the organization of the token the service verified, or `none`: no token, a rejected one, one without an organization, or a service's own token. It is never read from a header or the body.
 - The duration histogram has no `tenant` label. A histogram is 14 series for each combination of labels, and anybody can create a tenant.
 - `outcome` is `closed` or `market_failed`, counting markets the automatic close closed or could not close, or `tenant_failed`, counting runs of a tenant that ended in an error. Markets closed before such an error in the same run are not counted.

@@ -2,8 +2,10 @@ import type { OutgoingHttpHeaders } from "node:http";
 import { Writable } from "node:stream";
 import type { JWTVerifyGetKey } from "jose";
 import { expect } from "vitest";
+import { createMetrics } from "../../src/adapters/metrics/metrics.js";
 import { createLogger } from "../../src/logger.js";
 import { buildApp } from "../../src/web/app.js";
+import { tenantOfRequest } from "../../src/web/auth.js";
 import { responseErrors } from "./contracts.js";
 import { createCore, provisionTenants } from "./core.js";
 import type { CoreOptions } from "./core.js";
@@ -54,11 +56,13 @@ export async function createHarness(options: CoreOptions & { provision?: boolean
   const keys = await (keysOfThisFile ??= createTestKeys());
   const resolver = breakableKeyResolver(keys);
   const log = collectingSink();
+  const metrics = createMetrics({ tenantOf: tenantOfRequest });
   let draining = false;
   let started = true;
 
   const app = buildApp({
     logger: createLogger("info", log.sink),
+    metrics,
     useCases: core.useCases,
     auth: { issuer: ISSUER, audience: AUDIENCE, getKey: resolver.getKey, rolesClaim: "realm_access.roles", tenantClaim: "organization" },
     internal: { audience: INTERNAL_AUDIENCE, clientClaim: "azp", tenantsClientId: TENANTS_CLIENT },
@@ -72,6 +76,7 @@ export async function createHarness(options: CoreOptions & { provision?: boolean
     core,
     keys,
     sign,
+    registry: metrics.registry,
     /** The Authorization header for a token with the given claims. */
     bearer: async (claims?: TokenOptions) => ({ authorization: `Bearer ${await sign(claims)}` }),
     logLines: log.lines,

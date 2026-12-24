@@ -7,7 +7,12 @@ import { DEFAULT_RUNTIME_SETTINGS, RUNTIME_KEYS, loadConfig, parseRuntimeFile } 
 
 const chartFile = (path: string): string => readFileSync(new URL(`../helm/${path}`, import.meta.url), "utf8");
 
-const values = parse(chartFile("values.yaml")) as { env: Record<string, string>; networkPolicy: { internal: { allowedApps: string[] } } };
+const values = parse(chartFile("values.yaml")) as {
+  service: { port: number };
+  metrics: { port: number };
+  env: Record<string, string>;
+  networkPolicy: { internal: { allowedApps: string[] }; metrics: { namespace: string } };
+};
 
 describe("the way of tenants to the internal API", () => {
   it("is open in the network policy, for the Pods named in allowedApps and on the port of the service", () => {
@@ -26,6 +31,35 @@ describe("the way of tenants to the internal API", () => {
 
   it("is open to the same client in the chart and in the service's default", () => {
     expect(values.env.INTERNAL_AUTH_TENANTS_CLIENT_ID).toBe(loadConfig({ APP_ENV: "local" }).auth.tenantsClientId);
+  });
+});
+
+// Without any one of these the chart still renders, and Prometheus silently scrapes nothing.
+describe("the metrics port", () => {
+  const deployment = chartFile("templates/deployment.yaml");
+  const configmap = chartFile("templates/configmap.yaml");
+  const schema = JSON.parse(chartFile("values.schema.json")) as Record<string, any>;
+
+  it("is 9464, apart from the API port, and one value for the container, the annotations and the service", () => {
+    expect(values.metrics.port).toBe(9464);
+    expect(values.service.port).not.toBe(9464);
+    expect(deployment).toMatch(/- containerPort: \{\{ \.Values\.metrics\.port \}\}\s+name: metrics\s/);
+    expect(deployment).toMatch(/prometheus\.io\/scrape: "true"\s+prometheus\.io\/port: \{\{ quote \.Values\.metrics\.port \}\}\s+prometheus\.io\/path: \/metrics\s/);
+    expect(configmap).toMatch(/METRICS_PORT: \{\{ quote \.Values\.metrics\.port \}\}/);
+  });
+
+  it("cannot be set twice or to the API port", () => {
+    expect(configmap).toMatch(/if eq \(int \.Values\.metrics\.port\) \(int \.Values\.service\.port\) \}\}\s+\{\{- fail /);
+    expect(schema.properties.env.propertyNames.not.enum).toContain("METRICS_PORT");
+    expect(new RegExp(schema.properties.podAnnotations.propertyNames.not.pattern).test("prometheus.io/port")).toBe(true);
+  });
+
+  it("is open in the network policy to the namespace monitoring only, and stays out of the Service", () => {
+    expect(values.networkPolicy.metrics.namespace).toBe("monitoring");
+    expect(chartFile("templates/networkpolicy.yaml")).toMatch(
+      /- from:\s+- namespaceSelector:\s+matchLabels:\s+kubernetes\.io\/metadata\.name: \{\{ quote \$policy\.metrics\.namespace \}\}\s+ports:\s+- port: metrics\s/,
+    );
+    expect(chartFile("templates/service.yaml")).not.toContain("metrics");
   });
 });
 

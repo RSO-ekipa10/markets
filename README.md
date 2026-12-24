@@ -129,6 +129,7 @@ Settings are read once at startup, except the six marked **runtime**, which can 
 |---|---|---|
 | `APP_ENV` | `production` | `local` allows the local defaults. Any other value is a deployed environment. |
 | `PORT` | `8080` | HTTP port, 1 to 65535. |
+| `METRICS_PORT` | `9464` | Port of the listener that serves `GET /metrics`, 1 to 65535; never the same as `PORT` (see "Metrics"). |
 | `RUNTIME_CONFIG_FILE` | none | The file with the runtime settings. Without it nothing is watched. The chart sets it to `/etc/markets/runtime/runtime.env` and refuses it in `env`. |
 | `RUNTIME_CONFIG_POLL_MS` | `10000` | How often that file is read again, 1000 to 3600000. |
 | `LOG_LEVEL` | `info` | **runtime.** One of `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent`. |
@@ -191,12 +192,33 @@ The quotes around each value stay, because the chart takes text only. After the 
 
 A change made by hand in the cluster does not last: Argo CD puts back what Git says.
 
+## Metrics
+
+`GET /metrics` answers in the Prometheus text format on `METRICS_PORT` (9464), a listener of its own that answers 404 to every other path. The API port never serves it, so the gateway has nothing to route there. [`src/adapters/metrics/metrics.ts`](src/adapters/metrics/metrics.ts) is the same module in every Node service of the platform (prom-client 15).
+
+| Series | Type | Labels |
+|---|---|---|
+| `http_requests_total` | counter | `method`, `route`, `status_code`, `tenant` |
+| `http_request_duration_seconds` | histogram, prom-client's default buckets | `method`, `route`, `status_code` |
+| `markets_auto_close_total` | counter | `outcome` |
+| `db_pool_connections` | gauge | `state`: `total` (all the pool holds, at most `DATABASE_POOL_MAX`) or `idle` |
+| `db_pool_waiting_clients` | gauge | none |
+| `process_*`, `nodejs_*` | prom-client's default process metrics | |
+
+- `route` is the route's template (`/v1/markets/:id`), or `unmatched` when no route matched, so an id or a raw URL never becomes a label value.
+- `tenant` is the organization of the token the service verified, or `none`: no token, a rejected one, one without an organization, or a service's own token. It is never read from a header or the body.
+- The duration histogram has no `tenant` label. A histogram is 14 series for each combination of labels, and anybody can create a tenant.
+- `outcome` is `closed` or `market_failed`, counting markets the automatic close closed or could not close, or `tenant_failed`, counting runs of a tenant that ended in an error. Markets closed before such an error in the same run are not counted.
+- The two pool series are read at every scrape and exist only with a database.
+
+In the chart the port is `metrics.port`: it becomes `METRICS_PORT`, the container port `metrics` and the Pod annotations `prometheus.io/scrape`, `prometheus.io/port` and `prometheus.io/path`. The Service does not expose it, and rendering fails when it equals `service.port`.
+
 ## Shutdown
 
 On SIGTERM (Kubernetes) or SIGINT (a terminal):
 
 - readiness answers 503 at once, and the process keeps serving for `SHUTDOWN_DELAY_MS` so the load balancer can stop sending requests;
-- the HTTP server then closes, so requests in flight finish;
+- the HTTP server then closes, so requests in flight finish, and then the metrics listener;
 - the tenant events consumer finishes the message in hand and closes its connection;
 - the opening-retry worker, the automatic close and the outbox relay stop after the row, market or batch in progress;
 - the runtime file is no longer read;
@@ -241,7 +263,7 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 |---|---|
 | `src/domain` | The market and its rules, the sharing policy, the share links, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
-| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry and automatic-close workers, the system clock and id generator, the holder of the settings that may change and the runtime-file watcher |
+| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the metrics module and the counter of the automatic close, the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry and automatic-close workers, the system clock and id generator, the holder of the settings that may change and the runtime-file watcher |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
@@ -257,7 +279,7 @@ A pull request runs the shared pipeline: lint, type check, tests and the chart. 
 
 The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap and a smoke test, and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`).
 
-With `networkPolicy.enabled` it also installs a NetworkPolicy, which is off by default. The HTTP port then admits only the API gateway, the smoke test of this release and the services in `networkPolicy.internal.allowedApps` (tenants), and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port and DNS.
+With `networkPolicy.enabled` it also installs a NetworkPolicy, which is off by default. The HTTP port then admits only the API gateway, the smoke test of this release and the services in `networkPolicy.internal.allowedApps` (tenants), the metrics port admits only the namespace `networkPolicy.metrics.namespace` (`monitoring`), and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port and DNS.
 
 ## What it needs
 

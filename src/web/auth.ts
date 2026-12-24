@@ -252,6 +252,11 @@ export function authenticateService(options: ServiceAuthOptions): RequestHook {
 // ---------------------------------------------------------------------------------------------------------------
 // Role checks
 
+/** The tenant of the token this service verified; null for a visitor, a service or a token that was turned down. */
+export function tenantOfRequest(request: FastifyRequest): string | null {
+  return request.auth?.tenantId ?? null;
+}
+
 export interface Member {
   userId: string;
   /** The tenant of the token, a UUID in lower case. */

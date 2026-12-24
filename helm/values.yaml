@@ -2,6 +2,7 @@
 # image.repository, image.tag and image.digest. No secret is ever written into these files.
 
 replicaCount: 1
+# The prometheus.io/* annotations are the chart's own, from metrics.port, and are refused here.
 podAnnotations: {}
 
 image:
@@ -12,6 +13,11 @@ image:
 
 service:
   port: 8080
+
+# GET /metrics, on a port that is never service.port and that the Service does not expose: Prometheus finds it on the
+# Pod by the scrape annotations.
+metrics:
+  port: 9464
 
 # Trading's internal service. This is the port of /v1/internal/market-funding, not the public one behind the gateway.
 trading:
@@ -49,8 +55,8 @@ smokeTest:
 # identity provider's client `markets`).
 existingSecret: markets-env
 
-# Everything else goes through a ConfigMap. The chart adds PORT (from service.port), TRADING_URL (from trading) and
-# RUNTIME_CONFIG_FILE (the file made of runtime below). The keys of runtime are refused here: the environment would win.
+# Everything else goes through a ConfigMap. The chart adds PORT (from service.port), METRICS_PORT (from metrics.port),
+# TRADING_URL (from trading) and RUNTIME_CONFIG_FILE (the file made of runtime below). The keys of runtime are refused here: the environment would win.
 env:
   APP_ENV: production
   # Shutdown: readiness answers 503 this long after SIGTERM before the process closes, inside the 30 second grace period.
@@ -117,6 +123,9 @@ networkPolicy:
   internal:
     allowedApps:
       - tenants
+  # Where Prometheus runs: every Pod of this namespace may reach the metrics port.
+  metrics:
+    namespace: monitoring
   egress:
     postgres:
       podLabels:

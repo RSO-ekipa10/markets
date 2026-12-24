@@ -1,4 +1,7 @@
-{{- /* PORT, TRADING_URL and RUNTIME_CONFIG_FILE follow the rest of the chart; the schema keeps them out of env. */ -}}
+{{- /* PORT, METRICS_PORT, TRADING_URL and RUNTIME_CONFIG_FILE follow the rest of the chart; the schema keeps them out of env. */ -}}
+{{- if eq (int .Values.metrics.port) (int .Values.service.port) }}
+{{- fail "metrics.port must differ from service.port" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -7,6 +10,7 @@ metadata:
     {{- include "markets.labels" . | nindent 4 }}
 data:
   PORT: {{ quote .Values.service.port }}
+  METRICS_PORT: {{ quote .Values.metrics.port }}
   TRADING_URL: {{ include "markets.tradingEndpoint" . | quote }}
   RUNTIME_CONFIG_FILE: {{ include "markets.runtimeDir" . }}/runtime.env
   {{- range $name, $setting := .Values.env }}

@@ -3,7 +3,7 @@
   "title": "Values of the markets chart",
   "type": "object",
   "additionalProperties": false,
-  "required": ["replicaCount", "image", "service", "trading", "env", "runtime", "networkPolicy", "existingSecret", "resources", "probes", "smokeTest"],
+  "required": ["replicaCount", "image", "service", "metrics", "trading", "env", "runtime", "networkPolicy", "existingSecret", "resources", "probes", "smokeTest"],
   "definitions": {
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "labels": {
@@ -41,7 +41,12 @@
   },
   "properties": {
     "replicaCount": { "type": "integer", "minimum": 1, "maximum": 5 },
-    "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
+    "podAnnotations": {
+      "type": "object",
+      "description": "Extra Pod annotations. The prometheus.io/* ones come from metrics.port; a second copy here would be a duplicate key.",
+      "propertyNames": { "not": { "pattern": "^prometheus\\.io/" } },
+      "additionalProperties": { "type": "string" }
+    },
     "existingSecret": { "type": "string", "minLength": 1 },
     "resources": { "type": "object" },
     "image": {
@@ -61,6 +66,13 @@
       "required": ["port"],
       "properties": { "port": { "$ref": "#/definitions/port" } }
     },
+    "metrics": {
+      "type": "object",
+      "description": "The port of GET /metrics; the templates refuse the value of service.port.",
+      "additionalProperties": false,
+      "required": ["port"],
+      "properties": { "port": { "$ref": "#/definitions/port" } }
+    },
     "trading": {
       "type": "object",
       "description": "The internal funding endpoint of trading, called when a market opens.",
@@ -73,10 +85,10 @@
     },
     "env": {
       "type": "object",
-      "description": "Startup settings that are not secret. The chart renders PORT from service.port, TRADING_URL from trading and RUNTIME_CONFIG_FILE from the mount; the keys of runtime belong there, because the environment wins over the file; DATABASE_URL and MARKETS_CLIENT_SECRET belong in the Secret; FAKE_FUNDING_MODE is for APP_ENV=local only and never goes into a cluster.",
+      "description": "Startup settings that are not secret. The chart renders PORT from service.port, METRICS_PORT from metrics.port, TRADING_URL from trading and RUNTIME_CONFIG_FILE from the mount; the keys of runtime belong there, because the environment wins over the file; DATABASE_URL and MARKETS_CLIENT_SECRET belong in the Secret; FAKE_FUNDING_MODE is for APP_ENV=local only and never goes into a cluster.",
       "propertyNames": {
         "pattern": "^[A-Z][A-Z0-9_]*$",
-        "not": { "enum": ["PORT", "TRADING_URL", "DATABASE_URL", "MARKETS_CLIENT_SECRET", "FAKE_FUNDING_MODE", "RUNTIME_CONFIG_FILE", "LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS", "AUTO_CLOSE_ENABLED", "AUTO_CLOSE_INTERVAL_MS"] }
+        "not": { "enum": ["PORT", "METRICS_PORT", "TRADING_URL", "DATABASE_URL", "MARKETS_CLIENT_SECRET", "FAKE_FUNDING_MODE", "RUNTIME_CONFIG_FILE", "LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS", "AUTO_CLOSE_ENABLED", "AUTO_CLOSE_INTERVAL_MS"] }
       },
       "additionalProperties": { "type": "string" },
       "properties": {
@@ -103,7 +115,7 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "gatewayNamespaceLabels", "gatewayPodLabels", "internal", "egress"],
+      "required": ["enabled", "gatewayNamespaceLabels", "gatewayPodLabels", "internal", "metrics", "egress"],
       "properties": {
         "enabled": { "type": "boolean" },
         "gatewayNamespaceLabels": { "$ref": "#/definitions/labels" },
@@ -121,6 +133,12 @@
               "items": { "type": "string", "pattern": "^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" }
             }
           }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["namespace"],
+          "properties": { "namespace": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" } }
         },
         "egress": {
           "type": "object",

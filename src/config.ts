@@ -106,6 +106,8 @@ export interface Config {
   appEnv: string;
   isLocal: boolean;
   port: number;
+  /** Where GET /metrics listens; never the API port. */
+  metricsPort: number;
   logLevel: string;
   marketRules: MarketRules;
   autoClose: AutoCloseSettings;
@@ -337,10 +339,16 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
   const fakeFundingMode = env.choice("FAKE_FUNDING_MODE", FAKE_FUNDING_MODES, "funded");
   if (!isLocal && env.text("FAKE_FUNDING_MODE") !== undefined) env.problems.push("FAKE_FUNDING_MODE is only allowed with APP_ENV=local");
 
+  const port = env.integer("PORT", between(8080, 1, 65535));
+  const metricsPort = env.integer("METRICS_PORT", between(9464, 1, 65535));
+  // Two listeners cannot share a port, and the gateway routes to the API port.
+  if (metricsPort === port) env.problems.push("METRICS_PORT must differ from PORT");
+
   const config: Config = {
     appEnv,
     isLocal,
-    port: env.integer("PORT", between(8080, 1, 65535)),
+    port,
+    metricsPort,
     logLevel,
     marketRules,
     autoClose,

@@ -1,8 +1,9 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $policy := .Values.networkPolicy }}
 {{- $trading := dict "podLabels" $policy.egress.trading.podLabels "port" .Values.trading.port }}
-# In: the API gateway, the smoke test Pod of this release, and the services that call /v1/internal. A policy cannot tell
-# one path from another, so the gateway does not route the internal ones and the service checks the client in the token.
+# In: on the HTTP port the API gateway, the smoke test Pod of this release, and the services that call /v1/internal. A
+# policy cannot tell one path from another, so the gateway does not route the internal ones and the service checks the
+# client in the token. On the metrics port the namespace of Prometheus.
 # Out: only what the service calls, and DNS.
 # The smoke test Pod has the same selector labels but must reach the Service, so the policy does not select it.
 apiVersion: networking.k8s.io/v1
@@ -41,6 +42,14 @@ spec:
                   {{- toYaml $policy.internal.allowedApps | nindent 18 }}
       ports:
         - port: http
+          protocol: TCP
+    # Any Pod of that namespace: the scraper's labels differ from one Prometheus chart to the next.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ quote $policy.metrics.namespace }}
+      ports:
+        - port: metrics
           protocol: TCP
   egress:
     {{- range list $policy.egress.postgres $policy.egress.nats $policy.egress.keycloak $trading }}

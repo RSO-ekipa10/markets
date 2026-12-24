@@ -21,6 +21,9 @@ export const MIGRATION_LOCK_TIMEOUT_MS = 2000;
 /** PostgreSQL's lock_not_available, which a lock_timeout raises. */
 const LOCK_NOT_AVAILABLE = "55P03";
 
+/** A script gave up waiting for a table; the same run can succeed a moment later. */
+export class MigrationLockTimeout extends Error {}
+
 const SCRIPT_NAME = /^\d{3,}_[a-z0-9_]+\.sql$/;
 
 export type MigrationFolders = {
@@ -121,7 +124,7 @@ async function migrateSchema(db: Db, schema: string, scripts: readonly Script[],
       else await run();
     } catch (error) {
       if ((error as { code?: unknown }).code !== LOCK_NOT_AVAILABLE) throw error;
-      throw new Error(
+      throw new MigrationLockTimeout(
         `Migration ${script.version} of schema ${schema} did not get a lock within ${MIGRATION_LOCK_TIMEOUT_MS} ms, because another transaction holds it; nothing of it was kept`,
         { cause: error },
       );
@@ -131,6 +134,13 @@ async function migrateSchema(db: Db, schema: string, scripts: readonly Script[],
     applied.push(script.version);
   }
   return applied;
+}
+
+/** Whether the ledger of a registered tenant's schema already lists every script unchanged. Takes no lock. */
+async function isUpToDate(db: Db, schema: string, scripts: readonly Script[]): Promise<boolean> {
+  const { rows } = await db.query<{ version: string; checksum: string }>(`SELECT version, checksum FROM ${quoted(schema)}.schema_migrations`);
+  const recorded = new Map(rows.map(({ version, checksum }) => [version, checksum]));
+  return scripts.every(({ version, checksum }) => recorded.get(version) === checksum);
 }
 
 /** One schema's migration as a transaction of its own. A connection whose rollback fails is handed to `discard`. */
@@ -191,6 +201,9 @@ export async function runMigrations(pool: pg.Pool, logger: Logger, folders: Migr
 export async function migrateTenantSchema(pool: pg.Pool, tenantId: string, logger: Logger, folders: MigrationFolders = MIGRATIONS_DIRS): Promise<string[]> {
   const schema = tenantSchemaName(tenantId);
   const scripts = await readMigrationFiles(folders.tenant);
+  // A waiter for the migration lock keeps a connection, so first uses of many tenants could take the whole pool while
+  // another Pod migrates. Only a schema that is behind waits.
+  if (await isUpToDate(pool, schema, scripts)) return [];
   return withClient(pool, (connection, discard) =>
     inOwnTransaction(connection, discard, async () => {
       await connection.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_KEY]);

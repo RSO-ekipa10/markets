@@ -64,6 +64,9 @@ const STATUS_OF_KIND: Readonly<Record<UseCaseErrorKind, number>> = {
   unavailable: 503,
 };
 
+/** Long enough for a pool or a restarting server to recover a little. */
+const DATABASE_RETRY_AFTER_SECONDS = 5;
+
 const INTERNAL_ERROR_DETAIL = "The service failed to handle the request";
 
 /** Errors from plugins and libraries may carry a statusCode that is not a number; those count as 500. */
@@ -110,7 +113,7 @@ function outcomeOfUseCaseError(request: FastifyRequest, error: UseCaseError): Ou
   return error instanceof Unavailable ? { problem, headers: { "retry-after": String(error.retryAfterSeconds) } } : { problem };
 }
 
-function outcomeOfOtherError(request: FastifyRequest, error: FastifyError): Outcome {
+function outcomeOfOtherError(request: FastifyRequest, error: FastifyError, isUnavailable: (error: unknown) => boolean): Outcome {
   if (error.validation) {
     const fields = fieldErrorsOf(error);
     const summary = fields.map(({ field, message }) => `${field} ${message}`).join("; ");
@@ -118,6 +121,11 @@ function outcomeOfOtherError(request: FastifyRequest, error: FastifyError): Outc
   }
   const status = statusOf(error);
   if (status >= 400 && status < 500) return { problem: describe(request, status, "bad_request", error.message) };
+  if (isUnavailable(error)) {
+    request.log.warn({ err: error }, "The database cannot be used right now");
+    const problem = describe(request, 503, "database_unavailable", "The service's database is out of reach or too busy; try again shortly");
+    return { problem, headers: { "retry-after": String(DATABASE_RETRY_AFTER_SECONDS) } };
+  }
   request.log.error({ err: error }, "Unhandled error");
   return { problem: describe(request, 500, "internal_error", INTERNAL_ERROR_DETAIL) };
 }
@@ -138,7 +146,8 @@ export function frameworkErrorHandler(error: FastifyError, request: FastifyReque
   request.server.recordFrameworkError?.(request, reply);
 }
 
-export function registerProblemHandlers(app: FastifyInstance): void {
+/** `isUnavailable` tells the errors of a store that is out of reach or too busy from those of the service itself. */
+export function registerProblemHandlers(app: FastifyInstance, isUnavailable: (error: unknown) => boolean): void {
   app.setNotFoundHandler((request, reply) => respond(reply, { problem: describe(request, 404, "not_found", "No such resource") }));
 
   app.setErrorHandler((error: FastifyError | HttpError | UseCaseError, request, reply) => {
@@ -146,7 +155,7 @@ export function registerProblemHandlers(app: FastifyInstance): void {
       const { status, code, message, headers } = error;
       return respond(reply, { problem: describe(request, status, code, message), headers });
     }
-    const outcome = error instanceof UseCaseError ? outcomeOfUseCaseError(request, error) : outcomeOfOtherError(request, error);
+    const outcome = error instanceof UseCaseError ? outcomeOfUseCaseError(request, error) : outcomeOfOtherError(request, error, isUnavailable);
     return respond(reply, outcome);
   });
 }

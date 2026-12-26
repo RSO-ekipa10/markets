@@ -10,8 +10,10 @@ import { NatsEventPublisher } from "./adapters/nats/nats-event-publisher.js";
 import { TenantCreatedConsumer } from "./adapters/nats/tenant-created-consumer.js";
 import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
 import { OutboxRelay } from "./adapters/outbox/relay.js";
-import { runMigrations } from "./adapters/postgres/migrate.js";
-import { PostgresStore, createPool } from "./adapters/postgres/postgres-store.js";
+import { MIGRATIONS_DIRS, runMigrations } from "./adapters/postgres/migrate.js";
+import { PostgresStore, createMigrationPool, createPool } from "./adapters/postgres/postgres-store.js";
+import { SchemaRecheck } from "./adapters/postgres/schema-recheck.js";
+import { databaseUnavailable } from "./adapters/postgres/unavailable.js";
 import { RuntimeConfigWatcher, RuntimeSettingsHolder, applySettings } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
 import { randomIds, randomShareTokens, systemClock } from "./adapters/system.js";
@@ -57,16 +59,21 @@ function readConfig(): Config {
 }
 
 /** The database may still be starting, or a table be in use, so a failed migration is repeated for a while. */
-async function migrateWhenReachable(pool: pg.Pool, logger: Logger): Promise<void> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      await runMigrations(pool, logger);
-      return;
-    } catch (error) {
-      if (attempt >= MIGRATION_ATTEMPTS) throw error;
-      logger.warn({ attempt, err: error }, "The migrations did not run; trying again");
-      await pause(MIGRATION_PAUSE_MS);
+async function migrateWhenReachable(databaseUrl: string, logger: Logger): Promise<void> {
+  const pool = createMigrationPool(databaseUrl, logger);
+  try {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await runMigrations(pool, logger);
+        return;
+      } catch (error) {
+        if (attempt >= MIGRATION_ATTEMPTS) throw error;
+        logger.warn({ attempt, err: error }, "The migrations did not run; trying again");
+        await pause(MIGRATION_PAUSE_MS);
+      }
     }
+  } finally {
+    await pool.end();
   }
 }
 
@@ -180,6 +187,7 @@ async function main(): Promise<void> {
     },
     internal: { audience: auth.internalAudience, clientClaim: auth.internalClientClaim, tenantsClientId: auth.tenantsClientId },
     health: { ping: () => store.ping(), isDraining: () => draining, isStarted: () => started },
+    isUnavailable: databaseUnavailable,
   });
 
   // Background work: publishing the outbox, settling openings whose funding call went unanswered, and closing markets
@@ -217,14 +225,18 @@ async function main(): Promise<void> {
   logger.info({ port: metricsServer.port }, "Serving GET /metrics");
   await app.listen({ port: config.port, host: "0.0.0.0" });
   logger.info({ port: config.port }, "Listening");
-  if (pool !== null) await migrateWhenReachable(pool, logger);
+  if (config.databaseUrl !== null) await migrateWhenReachable(config.databaseUrl, logger);
   started = true;
+  // On the ordinary pool: its limits end a look that hangs, and the login has no connection to spare during a rollout.
+  const recheck = pool === null ? null : new SchemaRecheck((signal) => runMigrations(pool, logger, MIGRATIONS_DIRS, signal), logger);
+  recheck?.start();
   for (const worker of [relay, openingRetry, autoClose, tenantEvents]) worker?.start();
 
   const shutdown = createShutdown(
     {
       drain: () => {
         draining = true;
+        recheck?.cancel();
       },
       // The metrics go last, so that the requests being finished can still be scraped.
       closeServer: async () => {
@@ -242,6 +254,7 @@ async function main(): Promise<void> {
       },
       closeEvents,
       closeDatabase: async () => {
+        await recheck?.stop();
         await pool?.end();
       },
     },

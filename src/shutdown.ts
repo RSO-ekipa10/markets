@@ -4,7 +4,7 @@ import type { Logger } from "./usecases/ports.js";
 export const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 export interface ShutdownSteps {
-  /** Readiness answers 503 from here. The process still serves requests. */
+  /** Readiness answers 503 from here, and no further look through the schemas begins. The process still serves requests. */
   readonly drain: () => void;
   /** Stops accepting connections and finishes the requests already in flight. */
   readonly closeServer: () => Promise<void>;
@@ -20,7 +20,7 @@ export interface ShutdownSteps {
   readonly stopRuntimeConfig: () => Promise<void>;
   /** Sends what the broker connections still hold and closes them. */
   readonly closeEvents: () => Promise<void>;
-  /** Closes the database connections. Last, because everything before it may still use them. */
+  /** Ends the last work on the schemas and closes the database connections. Last, because everything before it may still use them. */
   readonly closeDatabase: () => Promise<void>;
 }
 

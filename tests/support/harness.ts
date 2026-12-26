@@ -3,6 +3,7 @@ import { Writable } from "node:stream";
 import type { JWTVerifyGetKey } from "jose";
 import { expect } from "vitest";
 import { createMetrics } from "../../src/adapters/metrics/metrics.js";
+import { databaseUnavailable } from "../../src/adapters/postgres/unavailable.js";
 import { createLogger } from "../../src/logger.js";
 import { buildApp } from "../../src/web/app.js";
 import { tenantOfRequest } from "../../src/web/auth.js";
@@ -67,6 +68,7 @@ export async function createHarness(options: CoreOptions & { provision?: boolean
     auth: { issuer: ISSUER, audience: AUDIENCE, getKey: resolver.getKey, rolesClaim: "realm_access.roles", tenantClaim: "organization" },
     internal: { audience: INTERNAL_AUDIENCE, clientClaim: "azp", tenantsClientId: TENANTS_CLIENT },
     health: { ping: () => core.store.ping(), isDraining: () => draining, isStarted: () => started },
+    isUnavailable: databaseUnavailable,
   });
   await app.ready();
 

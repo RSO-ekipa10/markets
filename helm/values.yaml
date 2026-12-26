@@ -42,7 +42,7 @@ probes:
 
 resources:
   requests:
-    cpu: 50m
+    cpu: 25m # the reservations, not the use, decide how many nodes there are
     memory: 96Mi
   limits:
     memory: 256Mi

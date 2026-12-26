@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   ConfigError,
   DEFAULT_RUNTIME_SETTINGS,
@@ -309,6 +312,57 @@ describe("loadConfig", () => {
     expect(problemsOf({ ...production, MARKET_FUNDING_MIN: "5000", MARKET_FUNDING_MAX: "1000" })).toEqual([
       "MARKET_FUNDING_MIN must not be greater than MARKET_FUNDING_MAX",
     ]);
+  });
+});
+
+describe("SECRETS_DIR", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "markets-secrets-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("gives the secrets of its files; the other settings come from the environment", () => {
+    const { DATABASE_URL: url, MARKETS_CLIENT_SECRET: secret, ...others } = production;
+    writeFileSync(join(dir, "DATABASE_URL"), `${url}\n`);
+    writeFileSync(join(dir, "MARKETS_CLIENT_SECRET"), secret);
+
+    expect(loadConfig({ ...others, SECRETS_DIR: dir })).toEqual(loadConfig(production));
+  });
+
+  it("a file in SECRETS_DIR wins over the environment", () => {
+    writeFileSync(join(dir, "MARKETS_CLIENT_SECRET"), "rotated");
+
+    expect(loadConfig({ ...production, SECRETS_DIR: dir }).keycloak?.clientSecret).toBe("rotated");
+  });
+
+  it("without SECRETS_DIR the environment is read as before", () => {
+    writeFileSync(join(dir, "MARKETS_CLIENT_SECRET"), "rotated");
+
+    expect(loadConfig(production).keycloak?.clientSecret).toBe(CLIENT_SECRET);
+  });
+
+  it("is one more problem when it is not there, beside all the others", () => {
+    const missing = join(dir, "missing");
+    expect(problemsOf({ ...production, SECRETS_DIR: missing, PORT: "0" })).toEqual([
+      `SECRETS_DIR: the directory ${missing} cannot be read (ENOENT)`,
+      "PORT must be an integer from 1 to 65535",
+    ]);
+  });
+
+  it("does not show the value of a file that is no valid setting", () => {
+    writeFileSync(join(dir, "DATABASE_URL"), `mysql://markets:${DB_LOGIN_PART}@db/markets`);
+
+    const problems = problemsOf({ ...production, SECRETS_DIR: dir });
+    expect(problems).toEqual([expect.stringContaining("DATABASE_URL must be a URL")]);
+    expect(problems.join()).not.toContain(DB_LOGIN_PART);
+  });
+
+  it("names what is missing when the directory is empty", () => {
+    const { DATABASE_URL: _url, ...withoutDatabase } = production;
+    expect(problemsOf({ ...withoutDatabase, SECRETS_DIR: dir })).toEqual([expect.stringContaining("DATABASE_URL is required")]);
   });
 });
 

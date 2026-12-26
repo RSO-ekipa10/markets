@@ -1,9 +1,10 @@
 import { DEFAULT_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AGE_DAYS } from "./adapters/retention.js";
 import type { MarketRules } from "./domain/market.js";
+import { SecretFilesError, withSecretFiles } from "./secret-files.js";
 import { OPENING_LEASE_MS } from "./usecases/support.js";
 
-// The environment is read once, at startup. A bad value stops the process with one message that lists
-// every problem; the value itself is never part of it, because it may be a password.
+// The environment is read once, at startup, with the files of SECRETS_DIR, the secrets, over it. A bad value stops the
+// process with one message that lists every problem; the value itself is never part of it, because it may be a password.
 //
 // The keys in RUNTIME_KEYS can also change later (ADR-037): defaults, then the watched runtime file, then the
 // environment, which always wins. A bad value in the file stops nothing; the one in force stays.
@@ -320,8 +321,20 @@ function readFunding(env: Env): FundingPolicyConfig {
   return policy;
 }
 
+/** The environment with the files of SECRETS_DIR over it. A directory that cannot be read is one problem beside the others. */
+function readSettings(vars: NodeJS.ProcessEnv): Env {
+  try {
+    return new Env(withSecretFiles(vars));
+  } catch (error) {
+    if (!(error instanceof SecretFilesError)) throw error;
+    const env = new Env(vars);
+    env.problems.push(error.message);
+    return env;
+  }
+}
+
 export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
-  const env = new Env(vars);
+  const env = readSettings(vars);
 
   const appEnv = env.text("APP_ENV") ?? "production";
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(appEnv)) env.problems.push("APP_ENV must be lowercase letters, digits and dashes");

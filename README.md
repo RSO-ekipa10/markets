@@ -125,8 +125,11 @@ When the outcome of the call is unknown (a timeout, a network error, a server er
 
 Settings are read once at startup, except the six marked **runtime**, which can also change later (see "Runtime configuration"). A bad value stops the process and names every problem; the value itself is never printed. `APP_ENV=local` is the only mode that may leave out the settings marked required.
 
+The secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`) can come from files instead (ADR-064). With `SECRETS_DIR` set, every file in that directory is a setting: its name is the variable, its content the value, without a line break at the end. The files are read at startup only, and a directory or a file that cannot be read stops the process. [`src/secret-files.ts`](src/secret-files.ts) is the same in every Node service of the platform.
+
 | Name | Default | Meaning |
 |---|---|---|
+| `SECRETS_DIR` | none | The directory with the secret settings as files. A file there wins over the environment. Without it every setting comes from the environment, as in a local run. |
 | `APP_ENV` | `production` | `local` allows the local defaults. Any other value is a deployed environment. |
 | `PORT` | `8080` | HTTP port, 1 to 65535. |
 | `METRICS_PORT` | `9464` | Port of the listener that serves `GET /metrics`, 1 to 65535; never the same as `PORT` (see "Metrics"). |
@@ -174,6 +177,7 @@ Six keys change without a restart: `LOG_LEVEL`, `MARKET_FUNDING_MIN`, `MARKET_FU
 - A bad or empty value is logged as a warning and the value in force stays. The same goes for both funding bounds when the minimum would be above the maximum.
 - The kill switch is the exception: a value that is neither `true` nor `false`, an empty one included, switches the automatic close off and is logged as an error. A misspelled key is only an unknown line, so check the log after changing the switch.
 - A key that the environment sets keeps that value, and the file's is logged and ignored.
+- A key that comes from a file in `SECRETS_DIR` is only the startup value: the runtime file wins over it. Do not put one into the Secret.
 - Any other line is logged and ignored.
 - A file that cannot be read changes nothing and is logged once.
 
@@ -266,7 +270,7 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 | `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the metrics module and the counter of the automatic close, the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry and automatic-close workers, the system clock and id generator, the holder of the settings that may change and the runtime-file watcher |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
-| `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
+| `src/config.ts`, `src/secret-files.ts`, `src/shutdown.ts` | Startup settings, the secret ones from files, and the shutdown order |
 | `migrations/shared`, `migrations/tenant` | The SQL files: the schema `shared` once, and the tables of a tenant schema |
 | `contracts` | The OpenAPI and AsyncAPI contracts, what markets expects of trading, and what tenants expects of markets |
 | `helm` | Chart: Deployment, Service, ConfigMap, a watched runtime ConfigMap, disruption budget, smoke test |

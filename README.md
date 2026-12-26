@@ -221,7 +221,9 @@ In the chart the port is `metrics.port`: it becomes `METRICS_PORT`, the containe
 
 ## Shutdown
 
-On SIGTERM (Kubernetes) or SIGINT (a terminal):
+Until the migrations are done there is nothing to finish, and a signal ends the process at once. A migration that it cuts off is rolled back.
+
+After that, on SIGTERM (Kubernetes) or SIGINT (a terminal):
 
 - readiness answers 503 at once, and the process keeps serving for `SHUTDOWN_DELAY_MS` so the load balancer can stop sending requests;
 - the HTTP server then closes, so requests in flight finish, and then the metrics listener;

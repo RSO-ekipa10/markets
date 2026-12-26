@@ -22,7 +22,7 @@ import { TradingFundingClient } from "./adapters/trading/trading-funding-client.
 import type { Config } from "./config.js";
 import { ConfigError, keycloakTokenUrl, loadConfig, runtimeKeysInEnv, runtimeSettingsOf, worstFundingCallMs } from "./config.js";
 import { createLogger } from "./logger.js";
-import { createShutdown, registerShutdownSignals } from "./shutdown.js";
+import { createShutdown, exitWhileStarting, registerShutdownSignals } from "./shutdown.js";
 import { AdmitShareLink } from "./usecases/admit-share-link.js";
 import { CloseDueMarkets } from "./usecases/close-due-markets.js";
 import { CloseMarket } from "./usecases/close-market.js";
@@ -129,6 +129,7 @@ async function main(): Promise<void> {
   const config = readConfig();
   const { auth } = config;
   const logger = createLogger(config.logLevel);
+  const handOverSignals = exitWhileStarting(process, logger, (code) => process.exit(code));
   logger.info({ appEnv: config.appEnv }, "Starting markets");
 
   const { store, pool } = openStore(config, logger);
@@ -261,6 +262,7 @@ async function main(): Promise<void> {
     { logger, delayMs: config.shutdownDelayMs, exit: (code) => process.exit(code) },
   );
   registerShutdownSignals(shutdown);
+  handOverSignals();
 }
 
 main().catch((error: unknown) => {

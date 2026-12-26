@@ -1,4 +1,4 @@
-import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { AckPolicy, DeliverPolicy, JetStreamApiCodes, JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import type { ConsumerMessages } from "@nats-io/jetstream";
 import { connect, nanos } from "@nats-io/transport-node";
 import type { NatsConnection } from "@nats-io/transport-node";
@@ -15,6 +15,9 @@ export const TENANT_EVENT_FILTERS = [
   "chance.tenants.TenantReactivated.*",
 ] as const;
 
+// The client itself waits 20 s for a broker that says nothing, and the service is not ready before the first attempt has ended.
+const CONNECTION_WAIT_MS = 3000;
+
 export type TenantCreatedConsumerOptions = TenantEventUseCases & {
   url: string;
   logger: Logger;
@@ -27,6 +30,11 @@ export type TenantCreatedConsumerOptions = TenantEventUseCases & {
   /** Pause before the consumer tries again after a failure, or while the stream TENANTS does not exist. Default 5 s. */
   retryDelayMs?: number;
 };
+
+const streamMissing = (error: unknown): boolean => error instanceof JetStreamApiError && error.apiError().err_code === JetStreamApiCodes.StreamNotFound;
+
+/** The broker is there and does not take what this version asks for. With a 5xx it is only busy or still starting. */
+const isRefusal = (error: unknown): boolean => error instanceof JetStreamApiError && !streamMissing(error) && error.apiError().code < 500;
 
 /**
  * Reads TenantCreated, TenantSuspended and TenantReactivated from the stream TENANTS through the durable pull consumer
@@ -44,6 +52,8 @@ export class TenantCreatedConsumer {
   private stopping = false;
   private reading: ConsumerMessages | null = null;
   private cutPauseShort: (() => void) | null = null;
+  /** Of the attempts so far; null until the first has ended. */
+  private outcome: "read" | "refused" | "failed" | null = null;
   private readonly timing: Required<Pick<TenantCreatedConsumerOptions, "ackWaitMs" | "maxAckPending" | "redeliverDelayMs" | "retryDelayMs">>;
 
   constructor(private readonly options: TenantCreatedConsumerOptions) {
@@ -53,6 +63,19 @@ export class TenantCreatedConsumer {
       redeliverDelayMs: options.redeliverDelayMs ?? 5000,
       retryDelayMs: options.retryDelayMs ?? 5000,
     };
+  }
+
+  /** Whether the first attempt to read has ended, in whatever way. Until then nobody knows that the broker does not refuse. */
+  tried(): boolean {
+    return this.outcome !== null;
+  }
+
+  /**
+   * The durable, once the broker has refused it since the start and it has not read once: a fault of this version, which
+   * must not take the place of one that reads. After it has read it stays out of this, whatever comes later.
+   */
+  refused(): string[] {
+    return this.outcome === "refused" ? [CONSUMER_NAME] : [];
   }
 
   /** Starts reading in the background and returns at once. Does nothing when it already runs. */
@@ -79,6 +102,8 @@ export class TenantCreatedConsumer {
       try {
         await this.readUntilInterrupted();
       } catch (error) {
+        if (isRefusal(error) && this.outcome !== "read") this.outcome = "refused";
+        this.outcome ??= "failed";
         this.options.logger.warn({ stream: TENANTS_STREAM, durable: CONSUMER_NAME, err: error }, "The tenant events consumer failed; trying again");
       }
       if (!this.stopping) await this.pause(this.timing.retryDelayMs);
@@ -87,7 +112,7 @@ export class TenantCreatedConsumer {
 
   private async connected(): Promise<NatsConnection> {
     if (this.connection === null || this.connection.isClosed()) {
-      this.connection = await connect({ servers: this.options.url, name: "markets-consumer", maxReconnectAttempts: -1 });
+      this.connection = await connect({ servers: this.options.url, name: "markets-consumer", maxReconnectAttempts: -1, timeout: CONNECTION_WAIT_MS });
     }
     return this.connection;
   }
@@ -116,6 +141,7 @@ export class TenantCreatedConsumer {
     this.reading = messages;
     // stop() may have run while the consumer was being set up, when there was nothing to stop yet.
     if (this.stopping) messages.stop();
+    this.outcome = "read";
     logger.info({ stream: TENANTS_STREAM, durable: CONSUMER_NAME, filters: TENANT_EVENT_FILTERS }, "Reading tenant events");
 
     try {

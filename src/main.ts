@@ -163,6 +163,13 @@ async function main(): Promise<void> {
   let draining = false;
   // The server listens before the migrations run, so the probes can answer 503 meanwhile.
   let started = false;
+  // Tenants and their suspensions come in as events. Without a broker only the memory store is left (a database needs
+  // NATS_URL), and it registers a tenant on its first request.
+  const tenantEvents =
+    config.natsUrl === null
+      ? null
+      : new TenantCreatedConsumer({ url: config.natsUrl, provision: new ProvisionTenant(deps), changeStatus: new ChangeTenantStatus(deps), logger });
+
   const app = buildApp({
     logger,
     metrics,
@@ -187,7 +194,13 @@ async function main(): Promise<void> {
       tenantClaim: auth.tenantClaim,
     },
     internal: { audience: auth.internalAudience, clientClaim: auth.internalClientClaim, tenantsClientId: auth.tenantsClientId },
-    health: { ping: () => store.ping(), isDraining: () => draining, isStarted: () => started },
+    health: {
+      ping: () => store.ping(),
+      isDraining: () => draining,
+      isStarted: () => started,
+      consumersTried: () => tenantEvents?.tried() ?? true,
+      refusedConsumers: () => tenantEvents?.refused() ?? [],
+    },
     isUnavailable: databaseUnavailable,
   });
 
@@ -215,12 +228,6 @@ async function main(): Promise<void> {
     logger,
     settings: () => rules.autoClose(),
   });
-  // Tenants and their suspensions come in as events. Without a broker only the memory store is left (a database needs
-  // NATS_URL), and it registers a tenant on its first request.
-  const tenantEvents =
-    config.natsUrl === null
-      ? null
-      : new TenantCreatedConsumer({ url: config.natsUrl, provision: new ProvisionTenant(deps), changeStatus: new ChangeTenantStatus(deps), logger });
 
   const metricsServer = await startMetricsServer(metrics.registry, { port: config.metricsPort });
   logger.info({ port: metricsServer.port }, "Serving GET /metrics");

@@ -22,9 +22,10 @@ import type {
   TenantRepositories,
   TenantStore,
 } from "../../usecases/ports.js";
-import { withClient } from "./connection.js";
+import { whileLocked, withClient } from "./connection.js";
 import { MIGRATIONS_DIRS, MigrationLockTimeout, migrateTenantSchema, provisionTenantSchema } from "./migrate.js";
 import type { MigrationFolders } from "./migrate.js";
+import { connectionSilent } from "./unavailable.js";
 
 /** A pool, or a connection that belongs to one open transaction. */
 type Db = Pick<pg.Pool, "query">;
@@ -509,12 +510,11 @@ export class PostgresStore implements Store {
     return withClient(this.pool, async (client, discard) => {
       const lock = await client.query<{ got: boolean }>("SELECT pg_try_advisory_lock($1) AS got", [OUTBOX_RELAY_LOCK_KEY]);
       if (lock.rows[0]?.got !== true) return null;
-      try {
-        return await work(outboxOver(client));
-      } finally {
-        // A session lock outlives the work; a connection that cannot drop it is destroyed, which drops it.
-        await client.query("SELECT pg_advisory_unlock($1)", [OUTBOX_RELAY_LOCK_KEY]).catch(discard);
-      }
+      return whileLocked(
+        () => work(outboxOver(client)),
+        () => client.query("SELECT pg_advisory_unlock($1)", [OUTBOX_RELAY_LOCK_KEY]),
+        discard,
+      );
     });
   }
 
@@ -531,8 +531,9 @@ export class PostgresStore implements Store {
         await connection.query("COMMIT");
         return result;
       } catch (error) {
-        // If the rollback fails too, the connection is gone or in an unknown state.
-        await connection.query("ROLLBACK").catch(discard);
+        // If the rollback fails too, the connection is gone or in an unknown state. A silent server would let it wait as
+        // long again; closing the connection rolls back as well.
+        if (!connectionSilent(error)) await connection.query("ROLLBACK").catch(discard);
         throw error;
       }
     });
@@ -542,9 +543,33 @@ export class PostgresStore implements Store {
 /**
  * The connection pool. A server that drops an idle connection makes the pool emit "error", which would end the
  * process if nobody listened; here it is logged and the pool connects again when it is next needed.
+ *
+ * A connection that cannot be had within 3 s fails the request instead of queueing it forever, and so does a statement
+ * after `statementTimeoutMs`, waits for a lock included. The server ends it, and pg itself a second later when the server
+ * says nothing at all (it hangs, or the network to it is gone). A transaction nobody goes on with ends too. So nothing
+ * holds one of the few connections for good.
  */
-export function createPool(connectionString: string, max: number, logger: Logger = quiet): pg.Pool {
-  const pool = new pg.Pool({ connectionString, max, connectionTimeoutMillis: 3000, idleTimeoutMillis: 30_000 });
+export function createPool(connectionString: string, max: number, logger: Logger = quiet, statementTimeoutMs = 5000): pg.Pool {
+  return logging(
+    new pg.Pool({
+      connectionString,
+      max,
+      connectionTimeoutMillis: 3000,
+      idleTimeoutMillis: 30_000,
+      statement_timeout: statementTimeoutMs,
+      query_timeout: statementTimeoutMs + 1000,
+      idle_in_transaction_session_timeout: Math.max(10_000, 2 * statementTimeoutMs),
+    }),
+    logger,
+  );
+}
+
+/** One connection without those limits, for the start: a migration, or the wait for another instance's, may take longer. */
+export function createMigrationPool(connectionString: string, logger: Logger = quiet): pg.Pool {
+  return logging(new pg.Pool({ connectionString, max: 1, connectionTimeoutMillis: 3000 }), logger);
+}
+
+function logging(pool: pg.Pool, logger: Logger): pg.Pool {
   pool.on("error", (error) => logger.warn({ err: error }, "An idle database connection failed"));
   return pool;
 }

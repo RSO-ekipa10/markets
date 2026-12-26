@@ -5,9 +5,12 @@ const CODES: ReadonlySet<string> = new Set([
   "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH",
 ]);
 
-// pg gives these no code: its own time limit, a full pool, and a connection that ended in the middle of a query.
+/** pg's own limit ran out: the server said nothing, not even that the statement took too long. */
+const SILENT = "Query read timeout";
+
+// pg gives these no code: a full pool, and a connection that ended in the middle of a query.
 const MESSAGES: ReadonlySet<string> = new Set([
-  "Query read timeout",
+  SILENT,
   "timeout exceeded when trying to connect",
   "Connection terminated due to connection timeout",
   "Connection terminated unexpectedly",
@@ -22,3 +25,6 @@ export function databaseUnavailable(error: unknown): boolean {
   if (typeof code === "string") return CODES.has(code) || /^08[0-9A-Z]{3}$/.test(code);
   return MESSAGES.has(error.message);
 }
+
+/** The connection still waits for an answer nobody expects any more, so nothing else can be asked on it. */
+export const connectionSilent = (error: unknown): error is Error => error instanceof Error && error.message === SILENT;

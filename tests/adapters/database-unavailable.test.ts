@@ -1,7 +1,7 @@
 import { createServer } from "node:net";
 import type { AddressInfo, Socket } from "node:net";
 import { describe, expect, it } from "vitest";
-import { createPool } from "../../src/adapters/postgres/postgres-store.js";
+import { createMigrationPool, createPool } from "../../src/adapters/postgres/postgres-store.js";
 import { databaseUnavailable } from "../../src/adapters/postgres/unavailable.js";
 
 const failing = (message: string, code?: unknown) => Object.assign(new Error(message), code === undefined ? {} : { code });
@@ -48,5 +48,17 @@ describe("databaseUnavailable", () => {
 
     for (const answer of answers) expect(databaseUnavailable((answer as PromiseRejectedResult).reason), String((answer as PromiseRejectedResult).reason)).toBe(true);
     expect(databaseUnavailable(refused), String(refused)).toBe(true);
+  });
+
+  it("gives the pool a limit for statements, pg a second more, and an idle transaction at least 10 seconds", () => {
+    expect(createPool("postgres://user@db/markets", 3).options).toMatchObject({ max: 3, statement_timeout: 5000, query_timeout: 6000, idle_in_transaction_session_timeout: 10_000 });
+    expect(createPool("postgres://user@db/markets", 3, undefined, 20_000).options).toMatchObject({ statement_timeout: 20_000, idle_in_transaction_session_timeout: 40_000 });
+  });
+
+  it("puts no limit on the migrations at the start but the one for their connection", () => {
+    const { options } = createMigrationPool("postgres://user@db/markets");
+    expect(options).toMatchObject({ max: 1, connectionTimeoutMillis: 3000 });
+    expect(options).not.toHaveProperty("statement_timeout");
+    expect(options).not.toHaveProperty("query_timeout");
   });
 });

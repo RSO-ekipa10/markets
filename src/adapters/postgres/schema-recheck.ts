@@ -19,7 +19,10 @@ export class SchemaRecheck {
   private done = 0;
   private failed = 0;
 
-  /** `migrate` ends early once its signal is aborted. */
+  /**
+   * `migrate` ends early once its signal is aborted, and works on a connection that has time limits: they also end the
+   * wait for the migration lock of another instance, so that a stop does not wait for it.
+   */
   constructor(
     private readonly migrate: (signal: AbortSignal) => Promise<unknown>,
     private readonly logger: Logger,

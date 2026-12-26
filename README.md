@@ -125,11 +125,11 @@ When the outcome of the call is unknown (a timeout, a network error, a server er
 
 Settings are read once at startup, except the six marked **runtime**, which can also change later (see "Runtime configuration"). A bad value stops the process and names every problem; the value itself is never printed. `APP_ENV=local` is the only mode that may leave out the settings marked required.
 
-The secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`) can come from files instead (ADR-064). With `SECRETS_DIR` set, every file in that directory is a setting: its name is the variable, its content the value, without a line break at the end. The files are read at startup only, and a directory or a file that cannot be read stops the process. [`src/secret-files.ts`](src/secret-files.ts) is the same in every Node service of the platform.
+The secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`) come from files in the cluster (ADR-064, see "Delivery"). With `SECRETS_DIR` set, every file in that directory is a setting: its name is the variable, its content the value, without a line break at the end. The files are read at startup only, and a directory or a file that cannot be read stops the process. [`src/secret-files.ts`](src/secret-files.ts) is the same in every Node service of the platform.
 
 | Name | Default | Meaning |
 |---|---|---|
-| `SECRETS_DIR` | none | The directory with the secret settings as files. A file there wins over the environment. Without it every setting comes from the environment, as in a local run. |
+| `SECRETS_DIR` | none | The directory with the secret settings as files. A file there wins over the environment. Without it every setting comes from the environment, as in a local run. The chart sets it to where it mounts the Secret and refuses it in `env`. |
 | `APP_ENV` | `production` | `local` allows the local defaults. Any other value is a deployed environment. |
 | `PORT` | `8080` | HTTP port, 1 to 65535. |
 | `METRICS_PORT` | `9464` | Port of the listener that serves `GET /metrics`, 1 to 65535; never the same as `PORT` (see "Metrics"). |
@@ -282,6 +282,8 @@ The linter keeps dependencies pointing inward.
 A pull request runs the shared pipeline: lint, type check, tests and the chart. A merge to `main` also releases the version: the pipeline writes the commit and the image digest into the repository [`deployments`](https://github.com/RSO-ekipa10/deployments), from where Argo CD brings it into the namespace `prod` and runs the smoke test of the chart. A version that fails is taken back. To go back by hand, revert the release commit there, or run the pipeline here with the older commit; neither undoes a migration. The image holds `dist/`, the production dependencies and the whole `migrations` tree.
 
 The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap and a smoke test, and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`), which `deployments` makes from the organization secret `MARKETS_ENV`.
+
+The Secret is mounted read-only at `/run/secrets/app`, one file per key, open to root and the service's group only. So no secret is in the environment of the process, where child processes and anything that prints the environment would get it, and `kubectl describe` shows none. `kubectl exec -n prod deploy/markets -- ls /run/secrets/app` shows which keys are there; it lists names, and nobody needs `cat`. Kubernetes brings a changed value into the files of a running Pod, but the service reads them only at start: `deployments` restarts the Pods when a value has changed, and whoever changes the Secret by hand restarts them with `kubectl rollout restart deployment/markets -n prod`.
 
 Two Pods run in prod (ADR-063), so the API stays up when one is lost, and a PodDisruptionBudget keeps one through a node drain. A rollout takes one Pod down before it starts the new one (`maxSurge: 0`), because each Pod may open 5 connections (`DATABASE_POOL_MAX`) and the database role is allowed 10. For the same reason the chart refuses a third replica. For a few seconds the Pod that is going still holds its connections while the new one starts: a new Pod that is refused one tries again, as it does for a database that is not ready yet.
 

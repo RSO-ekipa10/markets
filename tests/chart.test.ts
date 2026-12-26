@@ -86,6 +86,30 @@ describe("two replicas", () => {
   });
 });
 
+describe("the Secret as files", () => {
+  const deployment = chartFile("templates/deployment.yaml");
+  const schema = JSON.parse(chartFile("values.schema.json")) as Record<string, any>;
+
+  it("is no part of the environment: only the ConfigMap is, and the place of the files", () => {
+    expect(deployment).not.toMatch(/secretRef|secretKeyRef/);
+    expect(deployment).toMatch(/^ {10}envFrom:\n {12}- configMapRef:\n {16}name: .*\n {10}env:\n {12}- name: SECRETS_DIR\n {14}value: \/run\/secrets\/app\n {10}\{\{- range/m);
+  });
+
+  it("is a volume of the Secret that existingSecret names, may be missing, and is closed to all but its owner and group", () => {
+    const [, volume = ""] = /^ {8}- name: app-secrets\n {10}secret:\n([^]*?)^ {6}containers:/m.exec(deployment) ?? [];
+    const lines = volume.split("\n").map((line) => line.trim()).filter((line) => line !== "" && !line.startsWith("#"));
+    expect(lines).toEqual(["secretName: {{ .Values.existingSecret }}", "optional: true", "defaultMode: 0400"]);
+    // The files are root's: the kubelet gives them to the group the service runs as.
+    expect(deployment).toMatch(/^ {8}fsGroup: 1000$/m);
+    expect(deployment).toMatch(/^ {8}runAsGroup: 1000$/m);
+  });
+
+  it("is mounted read-only where SECRETS_DIR says, which env cannot change", () => {
+    expect(deployment).toMatch(/^ {12}- mountPath: \/run\/secrets\/app\n {14}name: app-secrets\n {14}readOnly: true$/m);
+    expect(schema.properties.env.propertyNames.not.enum).toEqual(expect.arrayContaining(["SECRETS_DIR", "DATABASE_URL", "MARKETS_CLIENT_SECRET"]));
+  });
+});
+
 describe("the runtime file the chart writes", () => {
   const schema = JSON.parse(chartFile("values.schema.json")) as Record<string, any>;
 

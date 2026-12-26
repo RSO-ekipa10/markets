@@ -50,10 +50,10 @@ resources:
 smokeTest:
   image: docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
 
-# Environment variables that hold secrets come from this Secret, which the repository deployments
-# creates (the chart renders without it):
-# DATABASE_URL (the PostgreSQL connection string, login included) and MARKETS_CLIENT_SECRET (the secret of the
-# identity provider's client `markets`).
+# The Secret with the secret settings, mounted as one file per key at /run/secrets/app and never passed as environment
+# variables: DATABASE_URL (the PostgreSQL connection string, login included) and MARKETS_CLIENT_SECRET (the secret of
+# the identity provider's client `markets`). The repository deployments makes it. It is optional: without it the Pod
+# starts, and the service names what it lacks.
 existingSecret: markets-env
 
 # Everything else goes through a ConfigMap. The chart adds PORT (from service.port), METRICS_PORT (from metrics.port),

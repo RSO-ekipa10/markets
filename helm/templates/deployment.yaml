@@ -31,6 +31,8 @@ spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
       securityContext:
+        # Group of the mounted Secret's files, which belong to root.
+        fsGroup: 1000
         runAsGroup: 1000
         runAsNonRoot: true
         runAsUser: 1000
@@ -43,6 +45,14 @@ spec:
         - name: runtime
           configMap:
             name: {{ include "markets.runtimeName" . }}
+        # Files, not environment variables, which every child process inherits (ADR-064). The service reads them only at
+        # start, so a changed Secret has to restart the Pods.
+        - name: app-secrets
+          secret:
+            secretName: {{ .Values.existingSecret }}
+            # Without the Secret the directory is empty, and the service stops and names what it lacks.
+            optional: true
+            defaultMode: 0400
       containers:
         - name: markets
           image: {{ include "markets.image" . | quote }}
@@ -57,9 +67,9 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "markets.name" . }}
-            - secretRef:
-                name: {{ .Values.existingSecret }}
-                optional: true
+          env:
+            - name: SECRETS_DIR
+              value: /run/secrets/app
           {{- range $kind := list "startup" "readiness" "liveness" }}
           {{- $probe := index $.Values.probes $kind }}
           {{ $kind }}Probe:
@@ -79,4 +89,7 @@ spec:
             # The directory and not a subPath, which would never show an update.
             - mountPath: {{ include "markets.runtimeDir" . }}
               name: runtime
+              readOnly: true
+            - mountPath: /run/secrets/app
+              name: app-secrets
               readOnly: true

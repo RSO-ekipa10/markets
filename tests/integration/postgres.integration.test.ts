@@ -407,6 +407,33 @@ describe("tenant schemas", () => {
   });
 });
 
+describe("a look through the schemas after the start", () => {
+  it("brings a tenant up to date that an older version has provisioned meanwhile, and leaves the rest when it is told to end", async () => {
+    const database = await freshDatabase("recheck");
+    const newer = { ...MIGRATIONS_DIRS, tenant: await folderWith({ ...REAL_FILES, "900_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" }) };
+    await runMigrations(database, logger, newer);
+    await inTransaction((client) => provisionTenantSchema(client, T1, now, logger), database);
+
+    expect(await runMigrations(database, logger, newer, AbortSignal.abort())).toEqual({ shared: [], tenants: {} });
+    expect(await runMigrations(database, logger, newer)).toEqual({ shared: [], tenants: { [tenantSchemaName(T1)]: ["900_add_note.sql"] } });
+  });
+
+  it("migrates the other tenants when the table of one is in use, and fails only then", async () => {
+    const database = await freshDatabase("recheck_busy");
+    await runMigrations(database, logger);
+    for (const tenantId of [T1, T2]) await inTransaction((client) => provisionTenantSchema(client, tenantId, now, logger), database);
+    const newer = { ...MIGRATIONS_DIRS, tenant: await folderWith({ ...REAL_FILES, "900_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" }) };
+
+    await inTransaction(async (client) => {
+      await client.query(`LOCK TABLE "${tenantSchemaName(T1)}".markets IN ACCESS SHARE MODE`);
+      await expect(runMigrations(database, logger, newer)).rejects.toThrow("did not get a lock");
+    }, database);
+
+    expect(await ledgerOf(tenantSchemaName(T1), database)).toEqual(TENANT_FILES);
+    expect(await ledgerOf(tenantSchemaName(T2), database)).toEqual([...TENANT_FILES, "900_add_note.sql"]);
+  });
+});
+
 describe("the sharing policy of a market", () => {
   it("is members sharing with members for a market that is older than the policies, and for one the version before inserts", async () => {
     const database = await freshDatabase("before_sharing");

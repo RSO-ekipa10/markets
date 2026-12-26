@@ -10,8 +10,9 @@ import { NatsEventPublisher } from "./adapters/nats/nats-event-publisher.js";
 import { TenantCreatedConsumer } from "./adapters/nats/tenant-created-consumer.js";
 import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
 import { OutboxRelay } from "./adapters/outbox/relay.js";
-import { runMigrations } from "./adapters/postgres/migrate.js";
+import { MIGRATIONS_DIRS, runMigrations } from "./adapters/postgres/migrate.js";
 import { PostgresStore, createPool } from "./adapters/postgres/postgres-store.js";
+import { SchemaRecheck } from "./adapters/postgres/schema-recheck.js";
 import { databaseUnavailable } from "./adapters/postgres/unavailable.js";
 import { RuntimeConfigWatcher, RuntimeSettingsHolder, applySettings } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
@@ -221,12 +222,15 @@ async function main(): Promise<void> {
   logger.info({ port: config.port }, "Listening");
   if (pool !== null) await migrateWhenReachable(pool, logger);
   started = true;
+  const recheck = pool === null ? null : new SchemaRecheck((signal) => runMigrations(pool, logger, MIGRATIONS_DIRS, signal), logger);
+  recheck?.start();
   for (const worker of [relay, openingRetry, autoClose, tenantEvents]) worker?.start();
 
   const shutdown = createShutdown(
     {
       drain: () => {
         draining = true;
+        recheck?.cancel();
       },
       // The metrics go last, so that the requests being finished can still be scraped.
       closeServer: async () => {
@@ -244,6 +248,7 @@ async function main(): Promise<void> {
       },
       closeEvents,
       closeDatabase: async () => {
+        await recheck?.stop();
         await pool?.end();
       },
     },

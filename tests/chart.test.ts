@@ -63,6 +63,53 @@ describe("the metrics port", () => {
   });
 });
 
+describe("two replicas", () => {
+  const schema = JSON.parse(chartFile("values.schema.json")) as Record<string, any>;
+
+  it("run in prod, and one by default", () => {
+    expect(parse(chartFile("values-prod.yaml"))).toMatchObject({ replicaCount: 2 });
+    expect(parse(chartFile("values.yaml"))).toMatchObject({ replicaCount: 1 });
+  });
+
+  it("stay within the 10 connections of the database role, also during a rollout, which starts no third Pod", () => {
+    expect(schema.properties.replicaCount).toMatchObject({ minimum: 1, maximum: 2 });
+    expect(schema.properties.replicaCount.maximum * Number(values.env.DATABASE_POOL_MAX)).toBeLessThanOrEqual(10);
+    expect(chartFile("templates/deployment.yaml")).toMatch(/^ {2}strategy:\n {4}type: RollingUpdate\n {4}rollingUpdate:\n(?: +#.*\n)* {6}maxSurge: 0\n {6}maxUnavailable: 1\n/m);
+  });
+
+  it("keep one Pod through a node drain, with a budget that a single replica does not get", () => {
+    const budget = chartFile("templates/pdb.yaml");
+    expect(budget).toMatch(/\{\{- if gt \(int \.Values\.replicaCount\) 1 \}\}\napiVersion: policy\/v1\nkind: PodDisruptionBudget\n[^]*\{\{- end \}\}\n$/);
+    expect(budget).toMatch(/\n {2}minAvailable: 1\n {2}selector:\n {4}matchLabels:\n {6}\{\{- include "markets\.matchLabels" \. \| nindent 6 \}\}\n/);
+    // The Pod of the smoke test serves nothing, so it must not count as the one that stays.
+    expect(budget).toMatch(/\n {4}matchExpressions:\n {6}- key: app\.kubernetes\.io\/component\n {8}operator: NotIn\n {8}values: \[smoke-test\]\n/);
+  });
+});
+
+describe("the Secret as files", () => {
+  const deployment = chartFile("templates/deployment.yaml");
+  const schema = JSON.parse(chartFile("values.schema.json")) as Record<string, any>;
+
+  it("is no part of the environment: only the ConfigMap is, and the place of the files", () => {
+    expect(deployment).not.toMatch(/secretRef|secretKeyRef/);
+    expect(deployment).toMatch(/^ {10}envFrom:\n {12}- configMapRef:\n {16}name: .*\n {10}env:\n {12}- name: SECRETS_DIR\n {14}value: \/run\/secrets\/app\n {10}\{\{- range/m);
+  });
+
+  it("is a volume of the Secret that existingSecret names, may be missing, and is closed to all but its owner and group", () => {
+    const [, volume = ""] = /^ {8}- name: app-secrets\n {10}secret:\n([^]*?)^ {6}containers:/m.exec(deployment) ?? [];
+    const lines = volume.split("\n").map((line) => line.trim()).filter((line) => line !== "" && !line.startsWith("#"));
+    expect(lines).toEqual(["secretName: {{ .Values.existingSecret }}", "optional: true", "defaultMode: 0400"]);
+    // The files are root's: the kubelet gives them to the group the service runs as.
+    expect(deployment).toMatch(/^ {8}fsGroup: 1000$/m);
+    expect(deployment).toMatch(/^ {8}runAsGroup: 1000$/m);
+  });
+
+  it("is mounted read-only where SECRETS_DIR says, which env cannot change", () => {
+    expect(deployment).toMatch(/^ {12}- mountPath: \/run\/secrets\/app\n {14}name: app-secrets\n {14}readOnly: true$/m);
+    expect(schema.properties.env.propertyNames.not.enum).toEqual(expect.arrayContaining(["SECRETS_DIR", "DATABASE_URL", "MARKETS_CLIENT_SECRET"]));
+  });
+});
+
 describe("the runtime file the chart writes", () => {
   const schema = JSON.parse(chartFile("values.schema.json")) as Record<string, any>;
 

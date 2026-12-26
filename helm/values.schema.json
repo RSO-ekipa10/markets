@@ -40,14 +40,19 @@
     }
   },
   "properties": {
-    "replicaCount": { "type": "integer", "minimum": 1, "maximum": 5 },
+    "replicaCount": {
+      "type": "integer",
+      "description": "At most two: a Pod's pool holds 5 connections (DATABASE_POOL_MAX) and the database role is allowed 10. More replicas need a higher limit of the role first.",
+      "minimum": 1,
+      "maximum": 2
+    },
     "podAnnotations": {
       "type": "object",
       "description": "Extra Pod annotations. The prometheus.io/* ones come from metrics.port; a second copy here would be a duplicate key.",
       "propertyNames": { "not": { "pattern": "^prometheus\\.io/" } },
       "additionalProperties": { "type": "string" }
     },
-    "existingSecret": { "type": "string", "minLength": 1 },
+    "existingSecret": { "type": "string", "description": "The Secret with the secret settings, mounted as files.", "minLength": 1 },
     "resources": { "type": "object" },
     "image": {
       "type": "object",
@@ -85,10 +90,10 @@
     },
     "env": {
       "type": "object",
-      "description": "Startup settings that are not secret. The chart renders PORT from service.port, METRICS_PORT from metrics.port, TRADING_URL from trading and RUNTIME_CONFIG_FILE from the mount; the keys of runtime belong there, because the environment wins over the file; DATABASE_URL and MARKETS_CLIENT_SECRET belong in the Secret; FAKE_FUNDING_MODE is for APP_ENV=local only and never goes into a cluster.",
+      "description": "Startup settings that are not secret. The chart renders PORT from service.port, METRICS_PORT from metrics.port, TRADING_URL from trading and RUNTIME_CONFIG_FILE from the mount; the keys of runtime belong there, because the environment wins over the file; DATABASE_URL and MARKETS_CLIENT_SECRET belong in the Secret, and the Deployment itself says where it is mounted (SECRETS_DIR); FAKE_FUNDING_MODE is for APP_ENV=local only and never goes into a cluster.",
       "propertyNames": {
         "pattern": "^[A-Z][A-Z0-9_]*$",
-        "not": { "enum": ["PORT", "METRICS_PORT", "TRADING_URL", "DATABASE_URL", "MARKETS_CLIENT_SECRET", "FAKE_FUNDING_MODE", "RUNTIME_CONFIG_FILE", "LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS", "AUTO_CLOSE_ENABLED", "AUTO_CLOSE_INTERVAL_MS"] }
+        "not": { "enum": ["PORT", "METRICS_PORT", "TRADING_URL", "DATABASE_URL", "MARKETS_CLIENT_SECRET", "SECRETS_DIR", "FAKE_FUNDING_MODE", "RUNTIME_CONFIG_FILE", "LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS", "AUTO_CLOSE_ENABLED", "AUTO_CLOSE_INTERVAL_MS"] }
       },
       "additionalProperties": { "type": "string" },
       "properties": {

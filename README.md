@@ -125,8 +125,11 @@ When the outcome of the call is unknown (a timeout, a network error, a server er
 
 Settings are read once at startup, except the six marked **runtime**, which can also change later (see "Runtime configuration"). A bad value stops the process and names every problem; the value itself is never printed. `APP_ENV=local` is the only mode that may leave out the settings marked required.
 
+The secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`) come from files in the cluster (ADR-064, see "Delivery"). With `SECRETS_DIR` set, every file in that directory is a setting: its name is the variable, its content the value, without a line break at the end. The files are read at startup only, and a directory or a file that cannot be read stops the process. [`src/secret-files.ts`](src/secret-files.ts) is the same in every Node service of the platform.
+
 | Name | Default | Meaning |
 |---|---|---|
+| `SECRETS_DIR` | none | The directory with the secret settings as files. A file there wins over the environment. Without it every setting comes from the environment, as in a local run. The chart sets it to where it mounts the Secret and refuses it in `env`. |
 | `APP_ENV` | `production` | `local` allows the local defaults. Any other value is a deployed environment. |
 | `PORT` | `8080` | HTTP port, 1 to 65535. |
 | `METRICS_PORT` | `9464` | Port of the listener that serves `GET /metrics`, 1 to 65535; never the same as `PORT` (see "Metrics"). |
@@ -174,6 +177,7 @@ Six keys change without a restart: `LOG_LEVEL`, `MARKET_FUNDING_MIN`, `MARKET_FU
 - A bad or empty value is logged as a warning and the value in force stays. The same goes for both funding bounds when the minimum would be above the maximum.
 - The kill switch is the exception: a value that is neither `true` nor `false`, an empty one included, switches the automatic close off and is logged as an error. A misspelled key is only an unknown line, so check the log after changing the switch.
 - A key that the environment sets keeps that value, and the file's is logged and ignored.
+- A key that comes from a file in `SECRETS_DIR` is only the startup value: the runtime file wins over it. Do not put one into the Secret.
 - Any other line is logged and ignored.
 - A file that cannot be read changes nothing and is logged once.
 
@@ -253,7 +257,7 @@ npm run test:integration
 
 The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too, and the funding request is checked against `contracts/outgoing/trading-market-funding.openapi.yaml`, and the admission endpoint against the contract tenants wrote for it (`contracts/external`). Two organizations with an admin and a trader each try every endpoint on the other's markets and links; an endpoint that is new in the contract fails that test until it is covered. The trading client and its token provider are tested without a network: `fetch` is replaced and the waits run on fake timers. `npm test -- --coverage` writes the coverage report and enforces 80 %.
 
-`npm run test:integration` needs a running Docker daemon; on GitHub its own workflow, [`integration.yml`](.github/workflows/integration.yml), runs it for every pull request and push to `main`. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings and of due markets under concurrency, the share links of two organizations in one table, the row-level security of that table and the database constraints. They run as a plain role that owns the database, as in the cluster. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
+`npm run test:integration` needs a running Docker daemon; on GitHub its own workflow, [`integration.yml`](.github/workflows/integration.yml), runs it for every pull request and push to `main`. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings and of due markets under concurrency, two relays and two retry workers side by side, the share links of two organizations in one table, the row-level security of that table and the database constraints. They run as a plain role that owns the database, as in the cluster. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, two instances that share the events, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
 
 The chart is checked with `helm lint` and `kubeconform` on the dev values and on the prod values (the image repository and tag set, as the pipeline does).
 
@@ -266,10 +270,10 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 | `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the metrics module and the counter of the automatic close, the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry and automatic-close workers, the system clock and id generator, the holder of the settings that may change and the runtime-file watcher |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
-| `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
+| `src/config.ts`, `src/secret-files.ts`, `src/shutdown.ts` | Startup settings, the secret ones from files, and the shutdown order |
 | `migrations/shared`, `migrations/tenant` | The SQL files: the schema `shared` once, and the tables of a tenant schema |
 | `contracts` | The OpenAPI and AsyncAPI contracts, what markets expects of trading, and what tenants expects of markets |
-| `helm` | Chart: Deployment, Service, ConfigMap, a watched runtime ConfigMap, smoke test |
+| `helm` | Chart: Deployment, Service, ConfigMap, a watched runtime ConfigMap, disruption budget, smoke test |
 
 The linter keeps dependencies pointing inward.
 
@@ -278,6 +282,19 @@ The linter keeps dependencies pointing inward.
 A pull request runs the shared pipeline: lint, type check, tests and the chart. A merge to `main` also releases the version: the pipeline writes the commit and the image digest into the repository [`deployments`](https://github.com/RSO-ekipa10/deployments), from where Argo CD brings it into the namespace `prod` and runs the smoke test of the chart. A version that fails is taken back. To go back by hand, revert the release commit there, or run the pipeline here with the older commit; neither undoes a migration. The image holds `dist/`, the production dependencies and the whole `migrations` tree.
 
 The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap and a smoke test, and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`), which `deployments` makes from the organization secret `MARKETS_ENV`.
+
+The Secret is mounted read-only at `/run/secrets/app`, one file per key, open to root and the service's group only. So no secret is in the environment of the process, where child processes and anything that prints the environment would get it, and `kubectl describe` shows none. `kubectl exec -n prod deploy/markets -- ls /run/secrets/app` shows which keys are there; it lists names, and nobody needs `cat`. Kubernetes brings a changed value into the files of a running Pod, but the service reads them only at start: `deployments` restarts the Pods when a value has changed, and whoever changes the Secret by hand restarts them with `kubectl rollout restart deployment/markets -n prod`.
+
+Two Pods run in prod (ADR-063), so the API stays up when one is lost, and a PodDisruptionBudget keeps one through a node drain. A rollout takes one Pod down before it starts the new one (`maxSurge: 0`), because each Pod may open 5 connections (`DATABASE_POOL_MAX`) and the database role is allowed 10. For the same reason the chart refuses a third replica. For a few seconds the Pod that is going still holds its connections while the new one starts: a new Pod that is refused one tries again, as it does for a database that is not ready yet.
+
+Both Pods run every background job, and each job is safe with two:
+
+- The automatic close claims one due market at a time with `FOR UPDATE SKIP LOCKED`, so a Pod passes over the market the other one is closing.
+- The opening retry claims its rows the same way and leases them, so one Pod calls trading for an opening at a time, and always with the same idempotency key.
+- The outbox relay holds an advisory lock while it publishes, so one Pod publishes at a time and the events keep their order.
+- The tenant events consumer is one durable consumer on the broker, which gives an event to one of the Pods. The inbox drops an event that comes a second time, and the status version one that comes late.
+- The migrations, at start and at the first use of a tenant, take turns under an advisory lock.
+- Each Pod reads its own copy of the runtime file, so for up to a minute after a change the two may run with different settings, `AUTO_CLOSE_ENABLED` included.
 
 `AUTH_ISSUER` is empty in `helm/values-prod.yaml` on purpose. The shared pipeline sets it to `https://<public host>/realms/chance` from the organization variable `PUBLIC_HOST`, for the production chart checks and for a release, and a release without the variable stops. A pull request that gets no organization variables, as from Dependabot or a fork, checks the chart with a stand-in host.
 

@@ -17,6 +17,27 @@ async function freePorts(count: number): Promise<number[]> {
   return ports;
 }
 
+/** Starts the service, waits until it listens, and returns its address and the mock that stands in for the end of the process. */
+async function startService() {
+  const exit = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
+  const [port, metricsPort, nobody] = await freePorts(3);
+  const settings = {
+    APP_ENV: "local",
+    LOG_LEVEL: "silent",
+    PORT: String(port),
+    METRICS_PORT: String(metricsPort),
+    DATABASE_URL: `postgres://markets@127.0.0.1:${nobody}/markets`,
+    NATS_URL: `nats://127.0.0.1:${nobody}`,
+  };
+  for (const [name, value] of Object.entries(settings)) vi.stubEnv(name, value);
+  const url = `http://127.0.0.1:${port}`;
+
+  vi.resetModules();
+  await import("../src/main.js");
+  await vi.waitFor(async () => expect((await fetch(`${url}/health/live`)).status).toBe(200), 10_000);
+  return { url, exit };
+}
+
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
@@ -24,21 +45,8 @@ afterEach(() => {
 
 describe("the service without its database", () => {
   it("answers the lookup of a share link with 503 and Retry-After, not with 500", async () => {
-    vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
-    const [port, metricsPort, nobody] = await freePorts(3);
-    const settings = {
-      APP_ENV: "local",
-      LOG_LEVEL: "silent",
-      PORT: String(port),
-      METRICS_PORT: String(metricsPort),
-      DATABASE_URL: `postgres://markets@127.0.0.1:${nobody}/markets`,
-      NATS_URL: `nats://127.0.0.1:${nobody}`,
-    };
-    for (const [name, value] of Object.entries(settings)) vi.stubEnv(name, value);
-    const url = `http://127.0.0.1:${port}`;
+    const { url } = await startService();
 
-    await import("../src/main.js");
-    await vi.waitFor(async () => expect((await fetch(`${url}/health/live`)).status).toBe(200), 10_000);
     const answer = await fetch(`${url}/v1/shared-markets/lookup`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -48,5 +56,16 @@ describe("the service without its database", () => {
     expect(answer.status).toBe(503);
     expect(answer.headers.get("retry-after")).toBe("5");
     expect(await answer.json()).toMatchObject({ code: "database_unavailable" });
+  });
+
+  it("ends at once on a SIGTERM while it still waits for the database", async () => {
+    const before = process.listeners("SIGTERM");
+    const { exit } = await startService();
+    const added = process.listeners("SIGTERM").filter((listener) => !before.includes(listener));
+
+    // Only the service's own: the test runner may listen too.
+    for (const listener of added) listener("SIGTERM");
+
+    expect(exit.mock.calls).toEqual([[0]]);
   });
 });

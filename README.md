@@ -19,7 +19,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 | `DELETE /v1/markets/{id}/share-links/{linkId}` | tenant admin, the trader who made it | Revoke a link (`204`, also when it is revoked already) |
 | `POST /v1/shared-markets/lookup` | anyone with a link, signed in or not | The market behind a link's token and what the caller can do next |
 | `POST /v1/internal/share-links/admission` | the tenants service | Whether a link lets a person join its organization. Not routed by the gateway |
-| `GET /health/startup`, `/health/ready`, `/health/live` | Kubernetes | Probes; the server listens first and the migrations run after, and startup and readiness answer `503` (`starting`) until they are done. Readiness also answers `503` while the database does not answer and as soon as the process gets SIGTERM, liveness only checks the process |
+| `GET /health/startup`, `/health/ready`, `/health/live` | Kubernetes | Probes; the server listens first and the migrations run after, and startup and readiness answer `503` (`starting`) until they are done. Readiness also answers `503` until the first attempt to read the tenant events has ended, while the database does not answer, while the broker refuses the consumer of tenant events of a version that has not read yet, and as soon as the process gets SIGTERM, liveness only checks the process |
 
 Token contract v2: the token names exactly one organization (the tenant). The tenant role is that organization's group, `/tenant-admin` or `/trader`, in `organization.<alias>.groups`. A token with both groups, another group or none has no tenant role, and a realm role `trader` or `tenant-admin` counts for nothing. `platform-admin` stays a realm role. A platform admin sees no tenant's data and gets `403` on every markets endpoint, as does a token without a tenant or without a tenant role. A market of another tenant answers `404`, exactly like one that does not exist. A trader who asks for `status=draft` or `status=opening` gets `403`.
 
@@ -85,7 +85,7 @@ The service also consumes `TenantCreated`, `TenantSuspended` and `TenantReactiva
 
 ## Consuming tenant events
 
-A durable pull consumer `markets` reads the stream `TENANTS` (subject filters `chance.tenants.TenantCreated.*`, `chance.tenants.TenantSuspended.*` and `chance.tenants.TenantReactivated.*`, explicit acknowledgements, every message from the first one on). It is declared again at each connect. The service starts and serves without it: a broker that is down or a stream that does not exist yet is logged and tried again every five seconds, and when `TENANTS` is deleted and created again while the service runs, the consumer is declared on the new stream.
+A durable pull consumer `markets` reads the stream `TENANTS` (subject filters `chance.tenants.TenantCreated.*`, `chance.tenants.TenantSuspended.*` and `chance.tenants.TenantReactivated.*`, explicit acknowledgements, every message from the first one on). It is declared again at each connect. The service starts and serves without it: a broker that is down or a stream that does not exist yet is logged and tried again every five seconds, and when `TENANTS` is deleted and created again while the service runs, the consumer is declared on the new stream. A broker that answers and refuses the consumer is different: such a version would serve and never learn of a tenant, so it does not get ready, and a rollout stops at it. For the same reason a service gets ready only after its first attempt has ended, which takes 3 seconds at most when the broker does not answer a connection. Once the consumer has read, a later refusal is only logged.
 
 Messages are handled one at a time. The inbox entry (the event id), the tenant's schema with every tenant migration and the registration of the tenant are written in one transaction, and the message is acknowledged after the commit. A redelivered event finds its id in the inbox and changes nothing, except that a `TenantCreated` still names a tenant that has no name. A message that is not JSON, not a CloudEvent 1.0, of another type or without a valid id or `tenantid`, or whose `data.tenantId` names another tenant, is logged and acknowledged, so it cannot block the ones behind it. When the transaction fails, nothing is written and the broker delivers the event again after a pause. The tenant comes from the `tenantid` attribute, in lower case. `data.name` is kept as the organization's display name, which a share link shows; an event without a usable name registers the tenant all the same, and its links then show no name.
 
@@ -221,7 +221,9 @@ In the chart the port is `metrics.port`: it becomes `METRICS_PORT`, the containe
 
 ## Shutdown
 
-On SIGTERM (Kubernetes) or SIGINT (a terminal):
+Until the migrations are done there is nothing to finish, and a signal ends the process at once. A migration that it cuts off is rolled back.
+
+After that, on SIGTERM (Kubernetes) or SIGINT (a terminal):
 
 - readiness answers 503 at once, and the process keeps serving for `SHUTDOWN_DELAY_MS` so the load balancer can stop sending requests;
 - the HTTP server then closes, so requests in flight finish, and then the metrics listener;

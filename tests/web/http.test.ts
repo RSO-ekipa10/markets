@@ -213,6 +213,32 @@ describe("probes", () => {
     });
   });
 
+  it("report not ready until the consumers were tried, because nobody knows yet whether the broker refuses them", async () => {
+    const early = await createHarness({ consumersTried: false });
+    try {
+      const ready = await call(early, "GET", "/health/ready", { token: null });
+      expect(ready.status).toBe(503);
+      expect(ready.body).toMatchObject({ code: "starting", detail: "The service has not tried to read the tenant events yet" });
+      expectContract("/health/ready", "GET", ready);
+      for (const url of ["/health/startup", "/health/live"]) expect((await call(early, "GET", url, { token: null })).status, url).toBe(200);
+    } finally {
+      await early.app.close();
+    }
+  });
+
+  it("report not ready, but alive, while the broker refuses a consumer, and name it", async () => {
+    const deaf = await createHarness({ refusedConsumers: ["markets"] });
+    try {
+      const ready = await call(deaf, "GET", "/health/ready", { token: null });
+      expect(ready.status).toBe(503);
+      expect(ready.body).toMatchObject({ code: "not_ready", detail: "The broker refuses the consumers markets" });
+      expectContract("/health/ready", "GET", ready);
+      for (const url of ["/health/startup", "/health/live"]) expect((await call(deaf, "GET", url, { token: null })).status, url).toBe(200);
+    } finally {
+      await deaf.app.close();
+    }
+  });
+
   it("report not ready, not a 500, when the store check throws before it returns a promise", async () => {
     await withOwnHarness(async (own) => {
       own.core.store.ping = () => {

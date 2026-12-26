@@ -49,8 +49,8 @@ function collectingSink() {
 }
 
 /** The whole web application over the in-memory core, with real JWT verification against a local key. */
-export async function createHarness(options: CoreOptions & { provision?: boolean; logLevel?: string } = {}) {
-  const { provision = true, logLevel = "info", ...coreOptions } = options;
+export async function createHarness(options: CoreOptions & { provision?: boolean; logLevel?: string; consumersTried?: boolean; refusedConsumers?: string[] } = {}) {
+  const { provision = true, logLevel = "info", consumersTried = true, refusedConsumers = [], ...coreOptions } = options;
   const core = createCore(coreOptions);
   if (provision) await provisionTenants(core);
 
@@ -67,7 +67,7 @@ export async function createHarness(options: CoreOptions & { provision?: boolean
     useCases: core.useCases,
     auth: { issuer: ISSUER, audience: AUDIENCE, getKey: resolver.getKey, rolesClaim: "realm_access.roles", tenantClaim: "organization" },
     internal: { audience: INTERNAL_AUDIENCE, clientClaim: "azp", tenantsClientId: TENANTS_CLIENT },
-    health: { ping: () => core.store.ping(), isDraining: () => draining, isStarted: () => started },
+    health: { ping: () => core.store.ping(), isDraining: () => draining, isStarted: () => started, consumersTried: () => consumersTried, refusedConsumers: () => refusedConsumers },
     isUnavailable: databaseUnavailable,
   });
   await app.ready();

@@ -1029,8 +1029,9 @@ paths:
       operationId: healthReady
       summary: Readiness probe
       description: |
-        Checks the service's own store and nothing else, so an identity provider outage does not make it fail. It
-        answers 503 while the migrations run, and from the moment the process receives SIGTERM until it exits. That gives the load balancer time to
+        Checks the service's own store. An outage of the identity provider or of the broker does not make it fail, but a
+        broker that refuses the consumer of tenant events does, until it has taken it once after the start. It also
+        answers 503 while the migrations run, until the service has first tried to read those events, and from the moment the process receives SIGTERM until it exits. That gives the load balancer time to
         stop routing requests before the server closes.
       security: []
       responses:
@@ -1043,7 +1044,7 @@ paths:
               example:
                 status: up
         "503":
-          description: The migrations are still running (`starting`), the store does not respond (`not_ready`) or the service is shutting down (`shutting_down`)
+          description: The migrations are still running or the tenant events were not tried yet (`starting`), the store does not respond or the broker refuses the consumer of tenant events (`not_ready`), or the service is shutting down (`shutting_down`)
           content:
             application/problem+json:
               schema:

@@ -51,8 +51,9 @@ info:
       `urn:chance:problem:<code with dashes>`, for example `urn:chance:problem:insufficient-credits`.
     - Every authenticated endpoint can answer `503` with `Retry-After`. The causes are: the identity provider's
       signing keys cannot be fetched (`identity_provider_unavailable`), the caller's tenant is not yet set up in this
-      service (`tenant_not_ready`), and, when opening, trading could not be called and nothing was sent
-      (`trading_unavailable`).
+      service (`tenant_not_ready`), the service's database is out of reach or too busy (`database_unavailable`), and,
+      when opening, trading could not be called and nothing was sent (`trading_unavailable`). So can the lookup of a
+      share link, with or without a token.
     - Every response has `Cache-Control: private, no-store` and `X-Correlation-Id`. The correlation id echoes the
       caller's when it sent a valid one.
 servers:
@@ -1394,6 +1395,8 @@ components:
         - `tenant_not_ready`: the caller's tenant is not yet set up in this service.
         - `trading_unavailable` (only when opening): trading could not be called and nothing was sent. The market is
           back in draft.
+        - `database_unavailable`: the service's database is out of reach or too busy. Only here may a change have been
+          made all the same: read before repeating it. Opening a market is safe to repeat, it is never funded twice.
       headers:
         Retry-After:
           description: Number of seconds to wait before trying again
@@ -1428,6 +1431,14 @@ components:
                 detail: Trading cannot be reached and the funding was not sent, so the market went back to draft
                 instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/open
                 code: trading_unavailable
+            database_unavailable:
+              value:
+                type: urn:chance:problem:database-unavailable
+                title: Service Unavailable
+                status: 503
+                detail: The service's database is out of reach or too busy; try again shortly
+                instance: /v1/shared-markets/lookup
+                code: database_unavailable
 
   schemas:
     MarketStatus:

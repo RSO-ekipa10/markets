@@ -33,6 +33,8 @@ export interface WebDeps {
   /** Tokens of other services: same provider and keys as the users' tokens, their own audience. */
   internal: Pick<ServiceAuthOptions, "audience" | "clientClaim"> & { tenantsClientId: string };
   health: HealthChecks;
+  /** Tells an error of a store that is out of reach (503) from a fault of the service (500). */
+  isUnavailable: (error: unknown) => boolean;
   /** Records the request metrics; without it none are recorded. */
   metrics?: { attach(app: FastifyInstance): void };
 }
@@ -113,7 +115,7 @@ export function buildApp(deps: WebDeps): FastifyInstance {
     done(null, payload);
   });
 
-  registerProblemHandlers(app);
+  registerProblemHandlers(app, deps.isUnavailable);
   registerHealthRoutes(app, deps.health);
   const { auth, internal, useCases } = deps;
   const authenticateUser = authenticate(auth);

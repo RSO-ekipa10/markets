@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-// No test starts src/main.ts, which listens on ports and ends the process, so what only it decides about the metrics
-// is read from its text.
+// tests/start.test.ts starts src/main.ts only without a database, so what main alone decides about the metrics is read
+// from its text.
 
 const main = readFileSync(new URL("../../src/main.ts", import.meta.url), "utf8").replace(/\s+/g, " ");
 

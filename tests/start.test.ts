@@ -1,0 +1,52 @@
+import { createServer } from "node:net";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+// src/main.ts itself, on local ports, with nobody listening where its database and its broker should be.
+
+async function freePorts(count: number): Promise<number[]> {
+  const servers = await Promise.all(
+    Array.from({ length: count }, async () => {
+      const server = createServer();
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      return server;
+    }),
+  );
+  const ports = servers.map((server) => (server.address() as AddressInfo).port);
+  await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+  return ports;
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+describe("the service without its database", () => {
+  it("answers the lookup of a share link with 503 and Retry-After, not with 500", async () => {
+    vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
+    const [port, metricsPort, nobody] = await freePorts(3);
+    const settings = {
+      APP_ENV: "local",
+      LOG_LEVEL: "silent",
+      PORT: String(port),
+      METRICS_PORT: String(metricsPort),
+      DATABASE_URL: `postgres://markets@127.0.0.1:${nobody}/markets`,
+      NATS_URL: `nats://127.0.0.1:${nobody}`,
+    };
+    for (const [name, value] of Object.entries(settings)) vi.stubEnv(name, value);
+    const url = `http://127.0.0.1:${port}`;
+
+    await import("../src/main.js");
+    await vi.waitFor(async () => expect((await fetch(`${url}/health/live`)).status).toBe(200), 10_000);
+    const answer = await fetch(`${url}/v1/shared-markets/lookup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: "A".repeat(43) }),
+    });
+
+    expect(answer.status).toBe(503);
+    expect(answer.headers.get("retry-after")).toBe("5");
+    expect(await answer.json()).toMatchObject({ code: "database_unavailable" });
+  });
+});

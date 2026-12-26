@@ -12,6 +12,7 @@ import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
 import { OutboxRelay } from "./adapters/outbox/relay.js";
 import { runMigrations } from "./adapters/postgres/migrate.js";
 import { PostgresStore, createPool } from "./adapters/postgres/postgres-store.js";
+import { databaseUnavailable } from "./adapters/postgres/unavailable.js";
 import { RuntimeConfigWatcher, RuntimeSettingsHolder, applySettings } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
 import { randomIds, randomShareTokens, systemClock } from "./adapters/system.js";
@@ -180,6 +181,7 @@ async function main(): Promise<void> {
     },
     internal: { audience: auth.internalAudience, clientClaim: auth.internalClientClaim, tenantsClientId: auth.tenantsClientId },
     health: { ping: () => store.ping(), isDraining: () => draining, isStarted: () => started },
+    isUnavailable: databaseUnavailable,
   });
 
   // Background work: publishing the outbox, settling openings whose funding call went unanswered, and closing markets

@@ -28,7 +28,8 @@ A market has a `question` (10 to 200 characters), a `description` (up to 2000), 
 Status codes worth knowing:
 
 - `401` means the token is wrong (expired, bad signature, wrong issuer or audience, unknown key id, malformed).
-- `503` with `Retry-After` means the request cannot be served right now and may be repeated: the identity provider's signing keys cannot be fetched (`identity_provider_unavailable`), the caller's tenant is not registered in this service yet (`tenant_not_ready`), or, when opening a market, trading cannot be called and nothing was sent (`trading_unavailable`).
+- `503` with `Retry-After` means the request cannot be served right now and may be repeated, except that creating a market or a share link needs a look first after `database_unavailable` (see the next point): the identity provider's signing keys cannot be fetched (`identity_provider_unavailable`), the caller's tenant is not registered in this service yet (`tenant_not_ready`), when opening a market, trading cannot be called and nothing was sent (`trading_unavailable`), or the database is down, starting or has no free connection (`database_unavailable`).
+- After `database_unavailable` a change may have been made all the same, when only the answer of the commit was lost. List the markets or the links before creating again: a market created twice is two drafts, and a share link created twice is two links. An opening is safe to repeat, because the retry worker finishes it and every funding call for a market carries the same idempotency key.
 - `409` with `insufficient_credits` and `502` with `funding_rejected` answer an opening that was refused; the market is back in `draft` in both cases.
 - `400` also for an unknown field in a body and for a `cursor` this service did not issue.
 

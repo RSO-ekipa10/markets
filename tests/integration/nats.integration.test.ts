@@ -361,6 +361,33 @@ describe("TenantCreatedConsumer", () => {
     expect((await manager.consumers.info(TENANTS_STREAM, CONSUMER_NAME)).num_ack_pending).toBe(0);
   });
 
+  it("shares the events with a second instance: each goes to one of the two, and both get some", async () => {
+    const tenants = Array.from({ length: 20 }, (_, index) => `018f3c1e-7a00-7000-8000-0000000001${String(index).padStart(2, "0")}`);
+    const eventIds = tenants.map((tenantId) => tenantId.replace("0000000001", "0000000002"));
+    for (const [index, tenantId] of tenants.entries()) await publish(event(eventIds[index]!, tenantId), tenantId);
+    // Neither finishes its first event before the other has one too.
+    let open: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const other = new Provisioning();
+    provisioning.gate = other.gate = gate;
+    const second = new TenantCreatedConsumer({ url, provision: other, changeStatus: statusChanges, logger, redeliverDelayMs: 50, retryDelayMs: 100 });
+
+    startConsumer();
+    second.start();
+    try {
+      await waitUntil(() => provisioning.notices.length === 1 && other.notices.length === 1);
+      open();
+      await waitUntil(async () => (await pendingAtBroker()) === 0);
+    } finally {
+      open();
+      await second.stop();
+    }
+
+    const handled = [...provisioning.notices, ...other.notices];
+    expect(handled.map(({ eventId }) => eventId).sort()).toEqual(eventIds);
+    expect(handled.map(({ tenantId }) => tenantId).sort()).toEqual(tenants);
+  });
+
   it("waits for a TENANTS stream that does not exist yet, and reads it once it does", async () => {
     await deleteStream(TENANTS_STREAM);
 

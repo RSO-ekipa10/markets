@@ -31,7 +31,7 @@ import { FinishOpening } from "../../src/usecases/finish-opening.js";
 import { ListShareLinks } from "../../src/usecases/list-share-links.js";
 import { LookupSharedMarket } from "../../src/usecases/lookup-shared-market.js";
 import { OpenMarket } from "../../src/usecases/open-market.js";
-import type { Store } from "../../src/usecases/ports.js";
+import type { EventPublisher, Store } from "../../src/usecases/ports.js";
 import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
 import { RetryOpening } from "../../src/usecases/retry-opening.js";
 import { RevokeShareLink } from "../../src/usecases/revoke-share-link.js";
@@ -844,6 +844,42 @@ describe("the store: outbox", () => {
     expect(await column("SELECT count(*)::text AS v FROM shared.outbox WHERE published_at IS NULL")).toEqual(["0"]);
     expect(await claim(10)).toEqual([]);
   });
+
+  it("is published once and in order by two relays that poll at the same time, also when one of them stops in the middle", async () => {
+    await reset();
+    const rows = Array.from({ length: 40 }, (_, index) => index + 1);
+    for (const n of rows) await store.repositories.outbox.add(message(n));
+    const sent: { by: string; id: string }[] = [];
+    // A store with connections of its own for each, as separate processes have.
+    const relays = new Map(
+      ["one", "two"].map((name) => {
+        const publisher: EventPublisher = {
+          publish: async (_subject, _event, id) => {
+            await new Promise((resolve) => setTimeout(resolve, 2));
+            sent.push({ by: name, id });
+          },
+        };
+        const own = new PostgresStore(namedPool(`relay-${name}`, 2), logger);
+        return [name, new OutboxRelay({ store: own, publisher, clock: new TestClock(now), logger, pollMs: 5, streamMaxAgeMs: 86_400_000, batchSize: 4 })];
+      }),
+    );
+    try {
+      for (const relay of relays.values()) relay.start();
+      await waitUntil(() => sent.length >= 10);
+      const stopped = sent[0]!.by;
+      await relays.get(stopped)!.stop();
+      const afterStop = sent.length;
+      await waitUntil(() => sent.length >= rows.length);
+
+      expect(afterStop).toBeLessThan(rows.length);
+      expect(new Set(sent.slice(afterStop).map(({ by }) => by))).toEqual(new Set([stopped === "one" ? "two" : "one"]));
+    } finally {
+      for (const relay of relays.values()) await relay.stop();
+    }
+
+    expect(sent.map(({ id }) => id)).toEqual(rows.map((n) => marketId(400 + n)));
+    expect(await column("SELECT count(*)::text AS v FROM shared.outbox WHERE published_at IS NULL")).toEqual(["0"]);
+  });
 });
 
 describe("the store: inbox", () => {
@@ -1029,6 +1065,26 @@ describe("the use cases over PostgreSQL", () => {
     expect(funding.calls.map((call) => call.idempotencyKey)).toEqual([created.id, created.id]);
     const [event] = (await pool.query<{ payload: { correlationid: string; causationid: string } }>("SELECT payload FROM shared.outbox")).rows;
     expect(event?.payload).toMatchObject({ correlationid: admin.correlationId, causationid: admin.causationId });
+    expect(await column("SELECT count(*)::text AS v FROM shared.pending_openings WHERE market_id = $1", [created.id])).toEqual(["0"]);
+  });
+
+  it("settles a due opening once when two workers run at the same time: one funding call, one event", async () => {
+    await pool.query("DELETE FROM shared.outbox");
+    await pool.query("DELETE FROM shared.pending_openings");
+    const funding = new FakeFundingClient("unknown");
+    const app = services(funding);
+    const created = await newDraft(app);
+    await app.open.execute({ actor: admin, marketId: created.id });
+    funding.calls.length = 0;
+    funding.mode = "funded";
+    app.clock.advanceMs(10 * 60_000);
+
+    const results = await Promise.all([app.worker().runOnce(), app.worker().runOnce()]);
+
+    expect(results.map(({ claimed }) => claimed).sort()).toEqual([0, 1]);
+    expect(funding.calls.map((call) => call.idempotencyKey)).toEqual([created.id]);
+    expect(await (await store.forTenant(T1))!.repositories.markets.findById(created.id)).toMatchObject({ status: "open", version: 3 });
+    expect(await column("SELECT type AS v FROM shared.outbox WHERE aggregate_id = $1", [created.id])).toEqual(["si.chance.markets.MarketOpened.v1"]);
     expect(await column("SELECT count(*)::text AS v FROM shared.pending_openings WHERE market_id = $1", [created.id])).toEqual(["0"]);
   });
 

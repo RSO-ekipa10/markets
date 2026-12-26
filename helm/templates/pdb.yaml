@@ -1,0 +1,19 @@
+{{- /* Only with more than one replica: with one, minAvailable 1 would block every node drain. */ -}}
+{{- if gt (int .Values.replicaCount) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  labels:
+    {{- include "markets.labels" . | nindent 4 }}
+  name: {{ include "markets.name" . }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "markets.matchLabels" . | nindent 6 }}
+    # The Pod of the smoke test has the same labels. Counted, it would let a drain take the last Pod that serves.
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: NotIn
+        values: [smoke-test]
+{{- end }}

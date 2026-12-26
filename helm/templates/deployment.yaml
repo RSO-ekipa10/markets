@@ -6,6 +6,12 @@ metadata:
   name: {{ include "markets.name" . }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Never a third Pod: each may hold 5 connections, and the database role is allowed 10.
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       {{- include "markets.matchLabels" . | nindent 6 }}

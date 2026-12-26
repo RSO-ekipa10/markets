@@ -40,7 +40,12 @@
     }
   },
   "properties": {
-    "replicaCount": { "type": "integer", "minimum": 1, "maximum": 5 },
+    "replicaCount": {
+      "type": "integer",
+      "description": "At most two: a Pod's pool holds 5 connections (DATABASE_POOL_MAX) and the database role is allowed 10. More replicas need a higher limit of the role first.",
+      "minimum": 1,
+      "maximum": 2
+    },
     "podAnnotations": {
       "type": "object",
       "description": "Extra Pod annotations. The prometheus.io/* ones come from metrics.port; a second copy here would be a duplicate key.",

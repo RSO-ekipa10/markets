@@ -63,6 +63,29 @@ describe("the metrics port", () => {
   });
 });
 
+describe("two replicas", () => {
+  const schema = JSON.parse(chartFile("values.schema.json")) as Record<string, any>;
+
+  it("run in prod, and one by default", () => {
+    expect(parse(chartFile("values-prod.yaml"))).toMatchObject({ replicaCount: 2 });
+    expect(parse(chartFile("values.yaml"))).toMatchObject({ replicaCount: 1 });
+  });
+
+  it("stay within the 10 connections of the database role, also during a rollout, which starts no third Pod", () => {
+    expect(schema.properties.replicaCount).toMatchObject({ minimum: 1, maximum: 2 });
+    expect(schema.properties.replicaCount.maximum * Number(values.env.DATABASE_POOL_MAX)).toBeLessThanOrEqual(10);
+    expect(chartFile("templates/deployment.yaml")).toMatch(/^ {2}strategy:\n {4}type: RollingUpdate\n {4}rollingUpdate:\n(?: +#.*\n)* {6}maxSurge: 0\n {6}maxUnavailable: 1\n/m);
+  });
+
+  it("keep one Pod through a node drain, with a budget that a single replica does not get", () => {
+    const budget = chartFile("templates/pdb.yaml");
+    expect(budget).toMatch(/\{\{- if gt \(int \.Values\.replicaCount\) 1 \}\}\napiVersion: policy\/v1\nkind: PodDisruptionBudget\n[^]*\{\{- end \}\}\n$/);
+    expect(budget).toMatch(/\n {2}minAvailable: 1\n {2}selector:\n {4}matchLabels:\n {6}\{\{- include "markets\.matchLabels" \. \| nindent 6 \}\}\n/);
+    // The Pod of the smoke test serves nothing, so it must not count as the one that stays.
+    expect(budget).toMatch(/\n {4}matchExpressions:\n {6}- key: app\.kubernetes\.io\/component\n {8}operator: NotIn\n {8}values: \[smoke-test\]\n/);
+  });
+});
+
 describe("the runtime file the chart writes", () => {
   const schema = JSON.parse(chartFile("values.schema.json")) as Record<string, any>;
 

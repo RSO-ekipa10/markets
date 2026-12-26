@@ -269,7 +269,7 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 | `src/config.ts`, `src/shutdown.ts` | Startup settings and the shutdown order |
 | `migrations/shared`, `migrations/tenant` | The SQL files: the schema `shared` once, and the tables of a tenant schema |
 | `contracts` | The OpenAPI and AsyncAPI contracts, what markets expects of trading, and what tenants expects of markets |
-| `helm` | Chart: Deployment, Service, ConfigMap, a watched runtime ConfigMap, smoke test |
+| `helm` | Chart: Deployment, Service, ConfigMap, a watched runtime ConfigMap, disruption budget, smoke test |
 
 The linter keeps dependencies pointing inward.
 
@@ -278,6 +278,8 @@ The linter keeps dependencies pointing inward.
 A pull request runs the shared pipeline: lint, type check, tests and the chart. A merge to `main` also releases the version: the pipeline writes the commit and the image digest into the repository [`deployments`](https://github.com/RSO-ekipa10/deployments), from where Argo CD brings it into the namespace `prod` and runs the smoke test of the chart. A version that fails is taken back. To go back by hand, revert the release commit there, or run the pipeline here with the older commit; neither undoes a migration. The image holds `dist/`, the production dependencies and the whole `migrations` tree.
 
 The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap and a smoke test, and expects the Secret `markets-env` for secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`), which `deployments` makes from the organization secret `MARKETS_ENV`.
+
+Two Pods run in prod (ADR-063), so the API stays up when one is lost, and a PodDisruptionBudget keeps one through a node drain. A rollout takes one Pod down before it starts the new one (`maxSurge: 0`), because each Pod may open 5 connections (`DATABASE_POOL_MAX`) and the database role is allowed 10. For the same reason the chart refuses a third replica. For a few seconds the Pod that is going still holds its connections while the new one starts: a new Pod that is refused one tries again, as it does for a database that is not ready yet.
 
 `AUTH_ISSUER` is empty in `helm/values-prod.yaml` on purpose. The shared pipeline sets it to `https://<public host>/realms/chance` from the organization variable `PUBLIC_HOST`, for the production chart checks and for a release, and a release without the variable stops. A pull request that gets no organization variables, as from Dependabot or a fork, checks the chart with a stand-in host.
 

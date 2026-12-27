@@ -4,6 +4,8 @@ import tseslint from "typescript-eslint";
 
 // Dependencies point inward: the domain knows no framework, use cases know no adapter, and adapters know no web layer.
 const FRAMEWORKS = ["fastify", "jose", "uuid", "pino", "cockatiel", "pg", "@nats-io/jetstream", "@nats-io/transport-node"];
+// Whole names only go into `paths`, so a family of packages is a pattern.
+const FRAMEWORK_FAMILIES = ["@opentelemetry/*"];
 const ENTRY_POINTS = ["**/config.js", "**/main.js"];
 
 /** Import patterns that reach into the given layers, however deep the importing file sits. */
@@ -17,7 +19,7 @@ const layer = (glob, { packages = [], packageMessage, groups, message }) => ({
       "error",
       {
         paths: packages.map((name) => ({ name, message: packageMessage })),
-        patterns: [{ group: groups, message }],
+        patterns: [{ group: groups, message }, ...(packages.length > 0 ? [{ group: FRAMEWORK_FAMILIES, message: packageMessage }] : [])],
       },
     ],
   },

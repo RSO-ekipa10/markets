@@ -1,5 +1,6 @@
 import { pino } from "pino";
 import type { DestinationStream, Logger } from "pino";
+import { traceMixin } from "./adapters/tracing/log.js";
 
 // Secrets can sit at the top of a log object or one level down (an error, a request, a nested option bag).
 const SECRET_FIELDS = ["authorization", "clientSecret", "accessToken", "token"];
@@ -22,12 +23,16 @@ function serializeError(error: unknown): unknown {
   return serialized;
 }
 
-/** JSON lines on stdout. Credentials are replaced by a marker before a line is written. */
+/**
+ * JSON lines on stdout; one written inside a trace names it (trace_id, span_id). Credentials are replaced by a marker
+ * before a line is written.
+ */
 export function createLogger(level: string, destination?: DestinationStream): Logger {
   const options = {
     level,
     base: { service: "markets" },
     timestamp: pino.stdTimeFunctions.isoTime,
+    mixin: traceMixin,
     serializers: { err: serializeError },
     redact: { paths: REDACTED_PATHS, censor: "[redacted]" },
   };

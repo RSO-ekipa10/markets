@@ -32,9 +32,9 @@ export interface Logger { info: LogCall; warn: LogCall; error: LogCall }
 /** The limits for new markets; asked again on each request so a changed setting applies at once. */
 export type MarketRulesSource = { current(): MarketRules };
 
-/** Hands one event to the broker on behalf of the outbox relay. */
+/** Hands one event to the broker on behalf of the outbox relay; `headers` go with the message, beside the event. */
 export type EventPublisher = {
-  publish(subject: string, event: CloudEvent<unknown>, messageId: string): Done;
+  publish(subject: string, event: CloudEvent<unknown>, messageId: string, headers?: Readonly<Record<string, string>>): Done;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -156,7 +156,11 @@ export type OutboxMessage = {
   createdAt: Date;
 };
 
-export type OutboxRow = OutboxMessage & { publishedAt: Date | null; attempts: number; lastError: string | null };
+export type OutboxRow = OutboxMessage & {
+  publishedAt: Date | null; attempts: number; lastError: string | null;
+  /** The trace the event was written in, as the W3C header of that name; null without one. The store adds it by itself. */
+  traceparent: string | null;
+};
 
 export type OutboxRepository = {
   add(message: OutboxMessage): Done;

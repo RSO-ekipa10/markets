@@ -30,6 +30,12 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- printf "http://%s:%v" .Values.trading.host .Values.trading.port -}}
 {{- end -}}
 
+{{/* The port in tracing.endpoint, or the usual one of its scheme: the NetworkPolicy opens the port the traces go to. */}}
+{{- define "markets.tracesPort" -}}
+{{- $url := urlParse .Values.tracing.endpoint -}}
+{{- regexFind ":[0-9]+$" $url.host | trimPrefix ":" | default (ternary "443" "80" (eq $url.scheme "https")) -}}
+{{- end -}}
+
 {{- define "markets.image" -}}
 {{ .Values.image.repository }}:{{ .Values.image.tag }}{{ if .Values.image.digest }}@{{ .Values.image.digest }}{{ end }}
 {{- end -}}

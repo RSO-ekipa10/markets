@@ -1,6 +1,6 @@
 import { createRemoteJWKSet } from "jose";
 import type pg from "pg";
-import { AutoCloseWorker } from "./adapters/auto-close/worker.js";
+import { AutoCloseWorker, traceClose } from "./adapters/auto-close/worker.js";
 import { FakeFundingClient } from "./adapters/memory/fake-funding-client.js";
 import { MemoryEventPublisher } from "./adapters/memory/memory-publisher.js";
 import { MemoryStore } from "./adapters/memory/memory-store.js";
@@ -17,6 +17,8 @@ import { databaseUnavailable } from "./adapters/postgres/unavailable.js";
 import { RuntimeConfigWatcher, RuntimeSettingsHolder, applySettings } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
 import { randomIds, randomShareTokens, systemClock } from "./adapters/system.js";
+import { traceDatabase } from "./adapters/tracing/database.js";
+import { startTracing } from "./adapters/tracing/tracing.js";
 import { ClientCredentialsTokenProvider } from "./adapters/trading/token-provider.js";
 import { TradingFundingClient } from "./adapters/trading/trading-funding-client.js";
 import type { Config } from "./config.js";
@@ -90,6 +92,7 @@ function openStore(config: Config, logger: Logger): StoreHandle {
     return { store: new MemoryStore({ autoProvision: true, logger }), pool: null };
   }
   const pool = createPool(config.databaseUrl, config.databasePoolMax, logger);
+  traceDatabase(pool);
   return { store: new PostgresStore(pool, logger), pool };
 }
 
@@ -131,6 +134,7 @@ async function main(): Promise<void> {
   const logger = createLogger(config.logLevel);
   const handOverSignals = exitWhileStarting(process, logger, (code) => process.exit(code));
   logger.info({ appEnv: config.appEnv }, "Starting markets");
+  const tracing = await startTracing({ service: "markets", version: config.version, endpoint: config.tracesEndpoint, tenantOf: tenantOfRequest, logger });
 
   const { store, pool } = openStore(config, logger);
   const deps = { store, clock: systemClock, ids: randomIds, logger };
@@ -173,6 +177,7 @@ async function main(): Promise<void> {
   const app = buildApp({
     logger,
     metrics,
+    tracing,
     useCases: {
       createMarket: new CreateMarket(deps, rules),
       listMarkets: new ListMarkets(store),
@@ -224,7 +229,7 @@ async function main(): Promise<void> {
   });
   const autoClose = new AutoCloseWorker({
     store,
-    close: countAutoCloses(new CloseDueMarkets(deps), metrics.registry),
+    close: countAutoCloses(new CloseDueMarkets(deps, traceClose), metrics.registry),
     logger,
     settings: () => rules.autoClose(),
   });
@@ -265,6 +270,7 @@ async function main(): Promise<void> {
         await recheck?.stop();
         await pool?.end();
       },
+      sendTraces: () => tracing.stop(),
     },
     { logger, delayMs: config.shutdownDelayMs, exit: (code) => process.exit(code) },
   );

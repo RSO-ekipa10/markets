@@ -4,7 +4,7 @@
 # In: on the HTTP port the API gateway, the smoke test Pod of this release, and the services that call /v1/internal. A
 # policy cannot tell one path from another, so the gateway does not route the internal ones and the service checks the
 # client in the token. On the metrics port the namespace of Prometheus.
-# Out: only what the service calls, and DNS.
+# Out: only what the service calls, the store of the traces when tracing.endpoint names one, and DNS.
 # The smoke test Pod has the same selector labels but must reach the Service, so the policy does not select it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -59,6 +59,16 @@ spec:
               {{- toYaml .podLabels | nindent 14 }}
       ports:
         - port: {{ .port }}
+          protocol: TCP
+    {{- end }}
+    {{- if .Values.tracing.endpoint }}
+    # Any Pod of that namespace. Without this rule the traces would be lost, with no more than a line in the log.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml $policy.egress.tracesNamespaceLabels | nindent 14 }}
+      ports:
+        - port: {{ include "markets.tracesPort" . }}
           protocol: TCP
     {{- end }}
     - to:

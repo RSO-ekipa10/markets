@@ -29,6 +29,16 @@ function setup(overrides: Partial<RelayOptions> = {}) {
 }
 
 describe("OutboxRelay", () => {
+  it("publishes an event that was written without a trace without the header of one", async () => {
+    const { publisher, store, relay, add } = setup();
+    await add("a");
+
+    await relay.runOnce();
+
+    expect(store.snapshot().outbox.map((row) => row.traceparent)).toEqual([null]);
+    expect(publisher.published.map(({ messageId, headers }) => [messageId, headers])).toEqual([["a", {}]]);
+  });
+
   it("publishes rows in order with the event id as message id, and marks them published", async () => {
     const { publisher, store, relay, add, clock } = setup();
     await add("b", 2);

@@ -20,8 +20,10 @@ export interface ShutdownSteps {
   readonly stopRuntimeConfig: () => Promise<void>;
   /** Sends what the broker connections still hold and closes them. */
   readonly closeEvents: () => Promise<void>;
-  /** Ends the last work on the schemas and closes the database connections. Last, because everything before it may still use them. */
+  /** Ends the last work on the schemas and closes the database connections, which everything before it may still use. */
   readonly closeDatabase: () => Promise<void>;
+  /** Sends the last traces. Last, because everything before it may still add to them. */
+  readonly sendTraces: () => Promise<void>;
 }
 
 export interface ShutdownOptions {
@@ -67,8 +69,8 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(
  * Handles the first SIGTERM or SIGINT; later ones are ignored. Readiness flips to 503 and the process keeps serving for
  * delayMs so the load balancer can stop sending traffic. Then it runs, in this order, the server close, the consumer
  * stop, the retry worker stop, the stop of the automatic close, the relay stop, the end of the runtime file's polling,
- * the close of the broker connections and the database close. A request in flight may still write what the workers read, the consumer writes to
- * the database while it handles a message, and the relay and the two workers use the database until they have stopped.
+ * the close of the broker connections, the database close and the sending of the last traces. A request in flight may
+ * still write what the workers read, the consumer writes to the database while it handles a message, and the relay and the two workers use the database until they have stopped.
  * A failing step, or one that hangs past the timeout, exits with 1 and the steps after it do not run.
  */
 export function createShutdown(steps: ShutdownSteps, settings: ShutdownOptions): (signal: string) => Promise<void> {
@@ -102,6 +104,7 @@ export function createShutdown(steps: ShutdownSteps, settings: ShutdownOptions):
       await steps.stopRuntimeConfig();
       await steps.closeEvents();
       await steps.closeDatabase();
+      await steps.sendTraces();
     } catch (error) {
       logger.error({ err: error }, "Shutdown failed");
       return end(1);

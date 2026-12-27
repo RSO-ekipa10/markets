@@ -1,11 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MemoryStore } from "../../src/adapters/memory/memory-store.js";
 import { handleTenantMessage } from "../../src/adapters/nats/tenant-created-handler.js";
+import { startTracing } from "../../src/adapters/tracing/tracing.js";
+import type { Tracing } from "../../src/adapters/tracing/tracing.js";
 import { TENANT_CREATED_TYPE, TENANT_REACTIVATED_TYPE, TENANT_SUSPENDED_TYPE } from "../../src/domain/tenant.js";
 import { ChangeTenantStatus } from "../../src/usecases/change-tenant-status.js";
 import { ProvisionTenant } from "../../src/usecases/provision-tenant.js";
 import type { ChangeTenantStatusUseCase, ProvisionTenantUseCase } from "../../src/usecases/use-cases.js";
 import { RecordingLogger, TENANT_A, TENANT_B, TestClock } from "../support/fakes.js";
+import { startTraceStore } from "../support/traces.js";
 
 const FIRST = "018f3c1e-7a00-7000-8000-000000000e01";
 const SECOND = "018f3c1e-7a00-7000-8000-000000000e02";
@@ -45,7 +48,9 @@ function statusEvent(reactivated: boolean, changes: Record<string, unknown> = {}
 
 const bytes = (body: unknown): Uint8Array => new TextEncoder().encode(typeof body === "string" ? body : JSON.stringify(body));
 
-function service() {
+const SUBJECT = `chance.tenants.TenantCreated.${TENANT_A}`;
+
+function service(traceparent: string | null = null) {
   const store = new MemoryStore();
   const logger = new RecordingLogger();
   const clock = new TestClock();
@@ -54,7 +59,7 @@ function service() {
   const deliver = (
     body: unknown,
     useCases: { provision?: ProvisionTenantUseCase; changeStatus?: ChangeTenantStatusUseCase } = {},
-  ) => handleTenantMessage(bytes(body), { provision, changeStatus, ...useCases }, logger);
+  ) => handleTenantMessage({ data: bytes(body), subject: SUBJECT, traceparent }, { provision, changeStatus, ...useCases }, logger);
   return { store, logger, provision, changeStatus, deliver };
 }
 
@@ -195,5 +200,54 @@ describe("handleTenantMessage", () => {
       expect(await deliver(statusEvent(false))).toBe("ack");
       expect(store.snapshot().tenantStatuses[TENANT_A]?.status).toBe("suspended");
     });
+  });
+});
+
+describe("the span of a tenant event", () => {
+  const TRACE = "0af7651916cd43dd8448eb211c80319c";
+  const PUBLISHER = "b7ad6b7169203331";
+  const inTrace = () => service(`00-${TRACE}-${PUBLISHER}-01`);
+
+  let traces: Awaited<ReturnType<typeof startTraceStore>>;
+  let tracing: Tracing;
+  beforeEach(async () => {
+    traces = await startTraceStore();
+    tracing = await startTracing({ service: "markets", version: "test", endpoint: traces.url, tenantOf: () => null, logger: new RecordingLogger() });
+  });
+  afterEach(async () => {
+    await tracing.stop();
+    await traces.close();
+  });
+
+  it("hangs on the publisher's and names the event", async () => {
+    await inTrace().deliver(tenantCreated());
+    await tracing.stop();
+
+    expect(traces.spans()).toEqual([
+      expect.objectContaining({
+        name: `process ${TENANT_CREATED_TYPE}`,
+        traceId: TRACE,
+        parentSpanId: PUBLISHER,
+        attributes: expect.objectContaining({ "messaging.destination.name": SUBJECT, "messaging.message.id": FIRST }),
+        failed: false,
+      }),
+    ]);
+  });
+
+  it("has failed when the event is given back, with the class of the error and not its text", async () => {
+    const down: ProvisionTenantUseCase = { execute: () => Promise.reject(new TypeError("no row for ana@example.test")) };
+    await inTrace().deliver(tenantCreated(), { provision: down });
+    await tracing.stop();
+
+    expect(traces.spans()).toEqual([expect.objectContaining({ failed: true, attributes: expect.objectContaining({ "error.type": "TypeError", "messaging.message.id": FIRST }) })]);
+    expect(traces.raw()).not.toContain("example.test");
+  });
+
+  it.each([["no JSON", "{ana@example.test"], ["no usable event", tenantCreated({ tenantid: "ana@example.test" })]])("has failed for a message that is skipped as %s, and repeats nothing of it", async (_what, body) => {
+    expect(await inTrace().deliver(body)).toBe("ack");
+    await tracing.stop();
+
+    expect(traces.spans()).toEqual([expect.objectContaining({ name: "process", failed: true, attributes: expect.objectContaining({ "error.type": "UnusableMessage" }) })]);
+    expect(traces.raw()).not.toContain("example.test");
   });
 });

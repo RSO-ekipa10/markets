@@ -3,7 +3,7 @@
   "title": "Values of the markets chart",
   "type": "object",
   "additionalProperties": false,
-  "required": ["replicaCount", "image", "service", "metrics", "trading", "env", "runtime", "networkPolicy", "existingSecret", "resources", "probes", "smokeTest"],
+  "required": ["replicaCount", "image", "service", "metrics", "tracing", "trading", "env", "runtime", "networkPolicy", "existingSecret", "resources", "probes", "smokeTest"],
   "definitions": {
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "labels": {
@@ -78,6 +78,13 @@
       "required": ["port"],
       "properties": { "port": { "$ref": "#/definitions/port" } }
     },
+    "tracing": {
+      "type": "object",
+      "description": "The base address the traces are sent to with OTLP over HTTP, without /v1/traces, a query or credentials (it ends up in the ConfigMap); empty sends none.",
+      "additionalProperties": false,
+      "required": ["endpoint"],
+      "properties": { "endpoint": { "type": "string", "pattern": "^(https?://[^\\s@?#]+)?$" } }
+    },
     "trading": {
       "type": "object",
       "description": "The internal funding endpoint of trading, called when a market opens.",
@@ -90,10 +97,10 @@
     },
     "env": {
       "type": "object",
-      "description": "Startup settings that are not secret. The chart renders PORT from service.port, METRICS_PORT from metrics.port, TRADING_URL from trading and RUNTIME_CONFIG_FILE from the mount; the keys of runtime belong there, because the environment wins over the file; DATABASE_URL and MARKETS_CLIENT_SECRET belong in the Secret, and the Deployment itself says where it is mounted (SECRETS_DIR); FAKE_FUNDING_MODE is for APP_ENV=local only and never goes into a cluster.",
+      "description": "Startup settings that are not secret. The chart renders PORT from service.port, METRICS_PORT from metrics.port, OTEL_EXPORTER_OTLP_ENDPOINT from tracing.endpoint, TRADING_URL from trading and RUNTIME_CONFIG_FILE from the mount; the keys of runtime belong there, because the environment wins over the file; DATABASE_URL and MARKETS_CLIENT_SECRET belong in the Secret, and the Deployment itself says where it is mounted (SECRETS_DIR); the image itself says which version it is (SERVICE_VERSION); FAKE_FUNDING_MODE is for APP_ENV=local only and never goes into a cluster.",
       "propertyNames": {
         "pattern": "^[A-Z][A-Z0-9_]*$",
-        "not": { "enum": ["PORT", "METRICS_PORT", "TRADING_URL", "DATABASE_URL", "MARKETS_CLIENT_SECRET", "SECRETS_DIR", "FAKE_FUNDING_MODE", "RUNTIME_CONFIG_FILE", "LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS", "AUTO_CLOSE_ENABLED", "AUTO_CLOSE_INTERVAL_MS"] }
+        "not": { "enum": ["PORT", "METRICS_PORT", "OTEL_EXPORTER_OTLP_ENDPOINT", "SERVICE_VERSION", "TRADING_URL", "DATABASE_URL", "MARKETS_CLIENT_SECRET", "SECRETS_DIR", "FAKE_FUNDING_MODE", "RUNTIME_CONFIG_FILE", "LOG_LEVEL", "MARKET_FUNDING_MIN", "MARKET_FUNDING_MAX", "MARKET_MIN_LEAD_MS", "AUTO_CLOSE_ENABLED", "AUTO_CLOSE_INTERVAL_MS"] }
       },
       "additionalProperties": { "type": "string" },
       "properties": {
@@ -148,12 +155,13 @@
         "egress": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["postgres", "nats", "keycloak", "trading", "dnsNamespaceLabels"],
+          "required": ["postgres", "nats", "keycloak", "trading", "tracesNamespaceLabels", "dnsNamespaceLabels"],
           "properties": {
             "postgres": { "$ref": "#/definitions/destinationWithPort" },
             "nats": { "$ref": "#/definitions/destinationWithPort" },
             "keycloak": { "$ref": "#/definitions/destinationWithPort" },
             "trading": { "$ref": "#/definitions/destination" },
+            "tracesNamespaceLabels": { "$ref": "#/definitions/labels" },
             "dnsNamespaceLabels": { "$ref": "#/definitions/labels" }
           }
         }

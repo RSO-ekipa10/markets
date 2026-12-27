@@ -109,6 +109,10 @@ export interface Config {
   port: number;
   /** Where GET /metrics listens; never the API port. */
   metricsPort: number;
+  /** SERVICE_VERSION, the commit of the image; it names the version in the traces. */
+  version: string;
+  /** Where the traces go (OTLP over HTTP); null sends none. */
+  tracesEndpoint: string | null;
   logLevel: string;
   marketRules: MarketRules;
   autoClose: AutoCloseSettings;
@@ -362,6 +366,8 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
     isLocal,
     port,
     metricsPort,
+    version: env.text("SERVICE_VERSION") ?? "unknown",
+    tracesEndpoint: env.address("OTEL_EXPORTER_OTLP_ENDPOINT", ["http:", "https:"], env.text("OTEL_EXPORTER_OTLP_ENDPOINT")),
     logLevel,
     marketRules,
     autoClose,

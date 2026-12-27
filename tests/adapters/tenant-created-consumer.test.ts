@@ -1,7 +1,8 @@
+import { headers } from "@nats-io/transport-node";
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { TENANTS_STREAM, TenantCreatedConsumer } from "../../src/adapters/nats/tenant-created-consumer.js";
+import { TENANTS_STREAM, TenantCreatedConsumer, traceparentOf } from "../../src/adapters/nats/tenant-created-consumer.js";
 import type { TenantCreatedConsumerOptions } from "../../src/adapters/nats/tenant-created-consumer.js";
 import { FakeNats } from "../support/fake-nats.js";
 import { RecordingLogger } from "../support/fakes.js";
@@ -120,5 +121,36 @@ describe("a consumer the broker refuses", () => {
     await askedAgain();
 
     expect(consumer.refused()).toEqual([]);
+  });
+});
+
+describe("the trace of a message", () => {
+  const FIRST = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+  const OTHER = "00-11111111111111111111111111111111-2222222222222222-01";
+  const withValues = (...values: string[]) => {
+    const all = headers();
+    for (const value of values) all.append("traceparent", value);
+    return { headers: all };
+  };
+
+  it("is the one of its header", () => {
+    expect(traceparentOf(withValues(FIRST))).toBe(FIRST);
+  });
+
+  it.each([
+    ["it has no headers", { headers: undefined }],
+    ["none of them names one", withValues()],
+    ["two of them name one", withValues(FIRST, OTHER)],
+  ])("is none when %s", (_case, message) => {
+    expect(traceparentOf(message)).toBeNull();
+  });
+
+  it("is none when the client cannot read the headers, which it does only when they are asked for", () => {
+    const unreadable = {
+      get headers(): never {
+        throw new TypeError("'a b' is not a valid header");
+      },
+    };
+    expect(traceparentOf(unreadable)).toBeNull();
   });
 });

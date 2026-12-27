@@ -4,6 +4,7 @@ import type { JWTVerifyGetKey } from "jose";
 import { expect } from "vitest";
 import { createMetrics } from "../../src/adapters/metrics/metrics.js";
 import { databaseUnavailable } from "../../src/adapters/postgres/unavailable.js";
+import type { Tracing } from "../../src/adapters/tracing/tracing.js";
 import { createLogger } from "../../src/logger.js";
 import { buildApp } from "../../src/web/app.js";
 import { tenantOfRequest } from "../../src/web/auth.js";
@@ -49,8 +50,8 @@ function collectingSink() {
 }
 
 /** The whole web application over the in-memory core, with real JWT verification against a local key. */
-export async function createHarness(options: CoreOptions & { provision?: boolean; logLevel?: string; consumersTried?: boolean; refusedConsumers?: string[] } = {}) {
-  const { provision = true, logLevel = "info", consumersTried = true, refusedConsumers = [], ...coreOptions } = options;
+export async function createHarness(options: CoreOptions & { provision?: boolean; logLevel?: string; consumersTried?: boolean; refusedConsumers?: string[]; tracing?: Tracing } = {}) {
+  const { provision = true, logLevel = "info", consumersTried = true, refusedConsumers = [], tracing, ...coreOptions } = options;
   const core = createCore(coreOptions);
   if (provision) await provisionTenants(core);
 
@@ -64,6 +65,7 @@ export async function createHarness(options: CoreOptions & { provision?: boolean
   const app = buildApp({
     logger: createLogger(logLevel, log.sink),
     metrics,
+    ...(tracing === undefined ? {} : { tracing }),
     useCases: core.useCases,
     auth: { issuer: ISSUER, audience: AUDIENCE, getKey: resolver.getKey, rolesClaim: "realm_access.roles", tenantClaim: "organization" },
     internal: { audience: INTERNAL_AUDIENCE, clientClaim: "azp", tenantsClientId: TENANTS_CLIENT },

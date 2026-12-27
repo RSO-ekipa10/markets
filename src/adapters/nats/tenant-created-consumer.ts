@@ -1,5 +1,5 @@
 import { AckPolicy, DeliverPolicy, JetStreamApiCodes, JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstream";
-import type { ConsumerMessages } from "@nats-io/jetstream";
+import type { ConsumerMessages, JsMsg } from "@nats-io/jetstream";
 import { connect, nanos } from "@nats-io/transport-node";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { Logger } from "../../usecases/ports.js";
@@ -30,6 +30,20 @@ export type TenantCreatedConsumerOptions = TenantEventUseCases & {
   /** Pause before the consumer tries again after a failure, or while the stream TENANTS does not exist. Default 5 s. */
   retryDelayMs?: number;
 };
+
+/**
+ * The trace that a message names in its header: null without the header, with more than one, or when the client cannot
+ * read what somebody has put there. The event is as good as any other, and an error here would end the loop: the message
+ * would come again for ever and hold up those behind it.
+ */
+export function traceparentOf(message: Pick<JsMsg, "headers">): string | null {
+  try {
+    const [value, ...others] = message.headers?.values("traceparent") ?? [];
+    return value === undefined || others.length > 0 ? null : value;
+  } catch {
+    return null;
+  }
+}
 
 const streamMissing = (error: unknown): boolean => error instanceof JetStreamApiError && error.apiError().err_code === JetStreamApiCodes.StreamNotFound;
 
@@ -146,7 +160,7 @@ export class TenantCreatedConsumer {
 
     try {
       for await (const message of messages) {
-        const verdict = await handleTenantMessage(message.data, { provision, changeStatus }, logger);
+        const verdict = await handleTenantMessage({ data: message.data, subject: message.subject, traceparent: traceparentOf(message) }, { provision, changeStatus }, logger);
         if (verdict === "ack") message.ack();
         else message.nak(redeliverDelayMs);
       }

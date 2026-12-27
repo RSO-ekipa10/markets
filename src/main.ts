@@ -17,6 +17,7 @@ import { databaseUnavailable } from "./adapters/postgres/unavailable.js";
 import { RuntimeConfigWatcher, RuntimeSettingsHolder, applySettings } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
 import { randomIds, randomShareTokens, systemClock } from "./adapters/system.js";
+import { traceDatabase } from "./adapters/tracing/database.js";
 import { startTracing } from "./adapters/tracing/tracing.js";
 import { ClientCredentialsTokenProvider } from "./adapters/trading/token-provider.js";
 import { TradingFundingClient } from "./adapters/trading/trading-funding-client.js";
@@ -91,6 +92,7 @@ function openStore(config: Config, logger: Logger): StoreHandle {
     return { store: new MemoryStore({ autoProvision: true, logger }), pool: null };
   }
   const pool = createPool(config.databaseUrl, config.databasePoolMax, logger);
+  traceDatabase(pool);
   return { store: new PostgresStore(pool, logger), pool };
 }
 

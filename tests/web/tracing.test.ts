@@ -1,11 +1,13 @@
 import type { InjectOptions } from "fastify";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { MemoryEventPublisher } from "../../src/adapters/memory/memory-publisher.js";
+import { OutboxRelay } from "../../src/adapters/outbox/relay.js";
 import { startTracing } from "../../src/adapters/tracing/tracing.js";
 import type { Tracing } from "../../src/adapters/tracing/tracing.js";
 import { hashShareToken } from "../../src/domain/share-link.js";
 import { tenantOfRequest } from "../../src/web/auth.js";
 import { RecordingLogger, TENANT_A } from "../support/fakes.js";
-import { SHARED_WITH_ALL, asAdmin, asService, asTrader, call, createHarness, openedMarket, shareLink } from "../support/harness.js";
+import { SHARED_WITH_ALL, asAdmin, asService, asTrader, call, createHarness, openedMarket, shareLink, validMarket } from "../support/harness.js";
 import type { Harness } from "../support/harness.js";
 import { startTraceStore } from "../support/traces.js";
 
@@ -95,6 +97,27 @@ describe("the traces of the application", () => {
         expect(line.match(/"trace_id"/g)).toHaveLength(1);
       }
     });
+  });
+
+  it("go on in the relay, whenever it publishes the event, and in the header of the message", async () => {
+    const created = await call(h, "POST", "/v1/markets", { body: validMarket(h) });
+    await call(h, "POST", `/v1/markets/${String(created.body?.["id"])}/open`, { headers: { traceparent: TRACEPARENT } });
+    const publisher = new MemoryEventPublisher();
+    const relay = new OutboxRelay({ store: h.core.store, publisher, clock: h.core.clock, logger: new RecordingLogger(), pollMs: 10, streamMaxAgeMs: 1000 });
+    publisher.failNext = 1;
+    await relay.runOnce();
+    await relay.runOnce();
+    await tracing.stop();
+
+    const spans = store.spans();
+    const opening = spans.find(({ name }) => name === "POST /v1/markets/:id/open");
+    const attempts = spans.filter(({ kind }) => kind === "producer");
+    expect(attempts.map(({ name, traceId, parentSpanId, failed }) => [name, traceId, parentSpanId, failed])).toEqual([
+      ["publish si.chance.markets.MarketOpened.v1", TRACE, opening?.spanId, true],
+      ["publish si.chance.markets.MarketOpened.v1", TRACE, opening?.spanId, false],
+    ]);
+    expect(publisher.published.map(({ headers }) => headers)).toEqual([{ traceparent: `00-${TRACE}-${attempts[1]?.spanId}-01` }]);
+    expect(JSON.stringify(publisher.published[0]?.event)).not.toMatch(new RegExp(`traceparent|${TRACE}`));
   });
 
   // Fastify runs no hook for these.

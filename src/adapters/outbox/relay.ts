@@ -2,6 +2,7 @@ import { LINK_KEPT_AFTER_END_MS } from "../../domain/share-link.js";
 import type { Clock, EventPublisher, Logger, OutboxRepository, OutboxRow, Store } from "../../usecases/ports.js";
 import { Poller, growingDelay } from "../poller.js";
 import { inboxRetentionFor } from "../retention.js";
+import { publishInTrace } from "../tracing/events.js";
 
 export interface RelayOptions {
   readonly store: Store;
@@ -105,10 +106,10 @@ export class OutboxRelay {
     return this.poller.stop();
   }
 
-  /** Publishes one row and records the result on it. False when the broker refused it. */
+  /** Publishes one row, in the trace that wrote it, and records the result on it. False when the broker refused it. */
   private async deliver(outbox: OutboxRepository, row: OutboxRow): Promise<boolean> {
     try {
-      await this.options.publisher.publish(row.subject, row.payload, row.id);
+      await publishInTrace(row, (headers) => this.options.publisher.publish(row.subject, row.payload, row.id, headers));
     } catch (refusal) {
       await outbox.markFailed(row.id, refusal instanceof Error ? refusal.message : String(refusal));
       this.options.logger.warn({ eventId: row.id, subject: row.subject, attempts: row.attempts + 1, err: refusal }, "Publishing an event failed");

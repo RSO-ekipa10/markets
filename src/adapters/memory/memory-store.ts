@@ -21,6 +21,7 @@ import type {
   TenantRepositories,
   TenantStore,
 } from "../../usecases/ports.js";
+import { currentTraceparent } from "../tracing/events.js";
 
 /** Everything the store holds, of all tenants. */
 export interface MemorySnapshot {
@@ -69,10 +70,13 @@ const sameOpening = (tenantId: string, marketId: string) => (row: PendingOpening
 function outboxOn(lane: Lane): OutboxRepository {
   const byId = (data: MemorySnapshot, id: string) => data.outbox.find((row) => row.id === id);
   return {
-    add: (message) =>
-      lane.exec((data) => {
-        data.outbox.push({ ...message, publishedAt: null, attempts: 0, lastError: null });
-      }),
+    add: (message) => {
+      // Asked for now: the lane may run the change in another request's turn.
+      const traceparent = currentTraceparent();
+      return lane.exec((data) => {
+        data.outbox.push({ ...message, publishedAt: null, attempts: 0, lastError: null, traceparent });
+      });
+    },
     // The relay polls one batch at a time, so a claim needs no hold on the rows.
     claimBatch: (max) =>
       lane.exec((data) => {

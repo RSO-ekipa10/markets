@@ -129,7 +129,8 @@ describe("NatsEventPublisher", () => {
     const event = marketClosed("018f3c1e-7a00-7000-8000-000000000e02", TENANT_B);
     const subject = eventSubject("MarketClosed", TENANT_B);
 
-    await publisher.publish(subject, event, event.id);
+    const traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    await publisher.publish(subject, event, event.id, { traceparent });
     await publisher.publish(subject, event, event.id);
 
     const { state } = await manager.streams.info(STREAM_NAME);
@@ -138,6 +139,7 @@ describe("NatsEventPublisher", () => {
     expect(stored?.subject).toBe(`chance.markets.MarketClosed.${TENANT_B}`);
     expect(stored?.json()).toEqual(event);
     expect(stored?.header.get("Nats-Msg-Id")).toBe(event.id);
+    expect(stored?.header.get("traceparent")).toBe(traceparent);
   });
 
   it("keeps the events of two ids apart", async () => {

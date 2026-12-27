@@ -22,6 +22,7 @@ import type {
   TenantRepositories,
   TenantStore,
 } from "../../usecases/ports.js";
+import { currentTraceparent } from "../tracing/events.js";
 import { whileLocked, withClient } from "./connection.js";
 import { MIGRATIONS_DIRS, MigrationLockTimeout, migrateTenantSchema, provisionTenantSchema } from "./migrate.js";
 import type { MigrationFolders } from "./migrate.js";
@@ -52,21 +53,22 @@ const clip = (text: string): string => text.slice(0, ERROR_TEXT_LIMIT);
 
 type OutboxColumns = {
   id: string; aggregate_id: string; subject: string; type: string; payload: CloudEvent<unknown>;
-  created_at: Date; published_at: Date | null; attempts: number; last_error: string | null;
+  created_at: Date; published_at: Date | null; attempts: number; last_error: string | null; traceparent: string | null;
 };
 
 function outboxRowOf(row: OutboxColumns): OutboxRow {
   return {
     id: row.id, aggregateId: row.aggregate_id, subject: row.subject, type: row.type, payload: row.payload,
     createdAt: row.created_at, publishedAt: row.published_at, attempts: row.attempts, lastError: row.last_error,
+    traceparent: row.traceparent,
   };
 }
 
 function outboxOver(db: Db): OutboxRepository {
   return {
     async add(message) {
-      await db.query("INSERT INTO shared.outbox (id, aggregate_id, subject, type, payload, created_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6)", [
-        message.id, message.aggregateId, message.subject, message.type, JSON.stringify(message.payload), message.createdAt,
+      await db.query("INSERT INTO shared.outbox (id, aggregate_id, subject, type, payload, created_at, traceparent) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)", [
+        message.id, message.aggregateId, message.subject, message.type, JSON.stringify(message.payload), message.createdAt, currentTraceparent(),
       ]);
     },
     async claimBatch(max) {

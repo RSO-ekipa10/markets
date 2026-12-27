@@ -51,7 +51,7 @@ const T4 = "00000000-0000-7000-8000-000000000004";
 const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 
 /** The files of migrations/shared and migrations/tenant. */
-const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql", "005_share_link_policies.sql"];
+const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql", "005_share_link_policies.sql", "006_outbox_traceparent.sql"];
 const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql", "003_auto_close_index.sql", "004_invalid_outcome.sql"];
 /** The tenant files as they are, for folderWith. */
 const REAL_FILES = Object.fromEntries(TENANT_FILES.map((name) => [name, null]));
@@ -747,7 +747,7 @@ describe("the store: outbox", () => {
     const rows = await claim(5);
 
     expect(rows.map((row) => row.id)).toEqual([marketId(401), marketId(403)]);
-    expect(rows[0]).toMatchObject({ payload: message(1).payload, publishedAt: null, attempts: 0, lastError: null, createdAt: message(1).createdAt });
+    expect(rows[0]).toMatchObject({ payload: message(1).payload, publishedAt: null, attempts: 0, lastError: null, traceparent: null, createdAt: message(1).createdAt });
     expect((await claim(1)).map((row) => row.id)).toEqual([marketId(401)]);
   });
 

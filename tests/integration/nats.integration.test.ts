@@ -1,13 +1,15 @@
 import { AckPolicy, DeliverPolicy, JetStreamApiCodes, JetStreamApiError, RetentionPolicy, StorageType, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
-import { connect, nanos } from "@nats-io/transport-node";
+import { connect, headers, nanos } from "@nats-io/transport-node";
 import type { NatsConnection } from "@nats-io/transport-node";
+import { trace } from "@opentelemetry/api";
 import { GenericContainer, Wait } from "testcontainers";
 import type { StartedTestContainer } from "testcontainers";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { NatsEventPublisher, STREAM_NAME } from "../../src/adapters/nats/nats-event-publisher.js";
 import { CONSUMER_NAME, TENANTS_STREAM, TENANT_EVENT_FILTERS, TenantCreatedConsumer } from "../../src/adapters/nats/tenant-created-consumer.js";
 import { streamMaxAgeMs } from "../../src/adapters/retention.js";
+import { startTracing } from "../../src/adapters/tracing/tracing.js";
 import { EVENT_SOURCE, eventSubject, eventType, marketSubject } from "../../src/domain/events.js";
 import type { CloudEvent } from "../../src/domain/events.js";
 import { TENANT_CREATED_TYPE, TENANT_REACTIVATED_TYPE, TENANT_SUSPENDED_TYPE } from "../../src/domain/tenant.js";
@@ -177,10 +179,13 @@ describe("NatsEventPublisher", () => {
 /** Stands in for the use case: records what it is given, and can fail or wait on demand. */
 class Provisioning implements ProvisionTenantUseCase {
   readonly notices: TenantCreatedNotice[] = [];
+  /** The trace each of them was handled in. */
+  readonly traces: (string | undefined)[] = [];
   failures = 0;
   gate: Promise<void> | null = null;
   async execute(notice: TenantCreatedNotice): Promise<ProvisionTenantResult> {
     this.notices.push(notice);
+    this.traces.push(trace.getActiveSpan()?.spanContext().traceId);
     if (this.failures > 0) {
       this.failures -= 1;
       throw new Error("database is down");
@@ -328,6 +333,28 @@ describe("TenantCreatedConsumer", () => {
 
     expect(eventIdsSeen()).toEqual([E2]);
     expect(logger.messages("warn").filter((message) => message?.startsWith("A message of the TENANTS stream"))).toHaveLength(2);
+  });
+
+  it("handles an event in the trace that its header names, and one with two or an unreadable one all the same", async () => {
+    const tracing = await startTracing({ service: "markets", version: "test", endpoint: null, tenantOf: () => null, logger });
+    const named = (...ids: string[]) => {
+      const all = headers();
+      for (const id of ids) all.append("traceparent", id.length === 32 ? `00-${id}-b7ad6b7169203331-01` : id);
+      return { headers: all };
+    };
+    const [one, other] = ["0af7651916cd43dd8448eb211c80319c", "1".repeat(32)] as const;
+    const subject = `chance.tenants.TenantCreated.${TENANT_A}`;
+    await streams.publish(subject, bytes(event(E1, TENANT_A)), named(one));
+    await streams.publish(subject, bytes(event(E2, TENANT_A)), named(one, other));
+    await streams.publish(subject, bytes(event(E3, TENANT_A)), named("no trace"));
+
+    startConsumer();
+    await waitUntil(() => provisioning.notices.length === 3);
+    await waitUntil(async () => (await pendingAtBroker()) === 0);
+    await tracing.stop();
+
+    expect(eventIdsSeen()).toEqual([E1, E2, E3]);
+    expect(provisioning.traces).toEqual([one, undefined, undefined]);
   });
 
   it("is given a message again after the use case failed, and then acknowledges it", async () => {

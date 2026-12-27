@@ -320,7 +320,7 @@ The chart installs a Deployment, a Service, a ConfigMap, the runtime ConfigMap a
 
 The Secret is mounted read-only at `/run/secrets/app`, one file per key, open to root and the service's group only. So no secret is in the environment of the process, where child processes and anything that prints the environment would get it, and `kubectl describe` shows none. `kubectl exec -n prod deploy/markets -- ls /run/secrets/app` shows which keys are there; it lists names, and nobody needs `cat`. Kubernetes brings a changed value into the files of a running Pod, but the service reads them only at start: `deployments` restarts the Pods when a value has changed, and whoever changes the Secret by hand restarts them with `kubectl rollout restart deployment/markets -n prod`.
 
-Two Pods run in prod (ADR-063), so the API stays up when one is lost, and a PodDisruptionBudget keeps one through a node drain. A rollout takes one Pod down before it starts the new one (`maxSurge: 0`), because each Pod may open 5 connections (`DATABASE_POOL_MAX`) and the database role is allowed 10. For the same reason the chart refuses a third replica. For a few seconds the Pod that is going still holds its connections while the new one starts: a new Pod that is refused one tries again, as it does for a database that is not ready yet.
+Two Pods run in prod (ADR-063), so the API stays up when one is lost, and a PodDisruptionBudget keeps one through a node drain. The scheduler prefers different machines for the two (`topologySpreadConstraints`); on a single machine both still start. A rollout takes one Pod down before it starts the new one (`maxSurge: 0`), because each Pod may open 5 connections (`DATABASE_POOL_MAX`) and the database role is allowed 10. For the same reason the chart refuses a third replica. For a few seconds the Pod that is going still holds its connections while the new one starts: a new Pod that is refused one tries again, as it does for a database that is not ready yet.
 
 Both Pods run every background job, and each job is safe with two:
 
@@ -348,9 +348,6 @@ With `networkPolicy.enabled` it also installs a NetworkPolicy, off by default an
 
 Still to come:
 
-- Chart: the prod values install the NetworkPolicy, which only takes effect with a policy engine in the cluster. Before one is added, check the policy's labels against the Pods; a label that matches nothing blocks the service.
+- Chart: the prod values install the NetworkPolicy, which the cluster enforces. A label in it that matches no Pod blocks the service, so check the labels when a Pod it talks to is renamed.
 - Older `TenantCreated` events: the stream `TENANTS` keeps its events for 30 days by default, so a tenant created earlier has no schema here until its event is published again. A tenant that was registered before this service kept names, or by an older instance during a rollout, has none, and its share links show none. Publishing its `TenantCreated` again adds it, with the same event id or a new one; nothing does so on its own.
-- The route `/v1/shared-markets` at the API gateway, and the web app's pages that make and open share links.
-- The Keycloak client `markets` with its service account, and its secret in `markets-env`.
-- Trading's funding endpoint, which the outgoing contract describes; until it answers, an opening in a cluster stays `opening` or goes back to `draft`.
 - The bounds of a market's funding amount (`MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX`) are not final.

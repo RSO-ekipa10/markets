@@ -50,6 +50,8 @@ describe("loadConfig", () => {
       isLocal: false,
       port: 8080,
       metricsPort: 9464,
+      version: "unknown",
+      tracesEndpoint: null,
       logLevel: "info",
       marketRules: { fundingMin: 100, fundingMax: 100_000, minLeadMs: 300_000 },
       autoClose: { enabled: true, intervalMs: 15_000 },
@@ -134,6 +136,16 @@ describe("loadConfig", () => {
     expect(problemsOf({ ...production, PORT: "9464" })).toEqual(clash);
     expect(problemsOf({ ...production, METRICS_PORT: "0" })).toEqual(["METRICS_PORT must be an integer from 1 to 65535"]);
     expect(loadConfig({ ...production, PORT: "9464", METRICS_PORT: "8080" })).toMatchObject({ port: 9464, metricsPort: 8080 });
+  });
+
+  it("sends traces nowhere unless it is told where, takes an http or https URL without a login only, and knows its version", () => {
+    expect(loadConfig({ ...production, OTEL_EXPORTER_OTLP_ENDPOINT: "" }).tracesEndpoint).toBeNull();
+    expect(loadConfig({ ...production, OTEL_EXPORTER_OTLP_ENDPOINT: "http://tempo:4318", SERVICE_VERSION: "c0ffee" })).toMatchObject({ tracesEndpoint: "http://tempo:4318", version: "c0ffee" });
+    for (const bad of ["tempo:4318", "grpc://tempo:4317", "http://user:password@tempo:4318"]) {
+      expect(problemsOf({ ...production, OTEL_EXPORTER_OTLP_ENDPOINT: bad }), bad).toEqual([
+        "OTEL_EXPORTER_OTLP_ENDPOINT must be a URL starting with http:// or https://, without a user name or password",
+      ]);
+    }
   });
 
   it("takes the addresses of trading and the identity provider without a trailing slash, and builds the token endpoint of the realm", () => {

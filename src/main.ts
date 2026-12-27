@@ -17,6 +17,7 @@ import { databaseUnavailable } from "./adapters/postgres/unavailable.js";
 import { RuntimeConfigWatcher, RuntimeSettingsHolder, applySettings } from "./adapters/runtime-config.js";
 import { streamMaxAgeMs } from "./adapters/retention.js";
 import { randomIds, randomShareTokens, systemClock } from "./adapters/system.js";
+import { startTracing } from "./adapters/tracing/tracing.js";
 import { ClientCredentialsTokenProvider } from "./adapters/trading/token-provider.js";
 import { TradingFundingClient } from "./adapters/trading/trading-funding-client.js";
 import type { Config } from "./config.js";
@@ -131,6 +132,7 @@ async function main(): Promise<void> {
   const logger = createLogger(config.logLevel);
   const handOverSignals = exitWhileStarting(process, logger, (code) => process.exit(code));
   logger.info({ appEnv: config.appEnv }, "Starting markets");
+  const tracing = await startTracing({ service: "markets", version: config.version, endpoint: config.tracesEndpoint, tenantOf: tenantOfRequest, logger });
 
   const { store, pool } = openStore(config, logger);
   const deps = { store, clock: systemClock, ids: randomIds, logger };
@@ -173,6 +175,7 @@ async function main(): Promise<void> {
   const app = buildApp({
     logger,
     metrics,
+    tracing,
     useCases: {
       createMarket: new CreateMarket(deps, rules),
       listMarkets: new ListMarkets(store),
@@ -265,6 +268,7 @@ async function main(): Promise<void> {
         await recheck?.stop();
         await pool?.end();
       },
+      sendTraces: () => tracing.stop(),
     },
     { logger, delayMs: config.shutdownDelayMs, exit: (code) => process.exit(code) },
   );

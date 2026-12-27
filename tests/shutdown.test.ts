@@ -4,7 +4,7 @@ import { SHUTDOWN_TIMEOUT_MS, createShutdown, exitWhileStarting, registerShutdow
 import type { ShutdownSteps } from "../src/shutdown.js";
 import type { Logger } from "../src/usecases/ports.js";
 
-const ORDER = ["closeServer", "stopConsumer", "stopOpeningRetry", "stopAutoClose", "stopRelay", "stopRuntimeConfig", "closeEvents", "closeDatabase"] as const;
+const ORDER = ["closeServer", "stopConsumer", "stopOpeningRetry", "stopAutoClose", "stopRelay", "stopRuntimeConfig", "closeEvents", "closeDatabase", "sendTraces"] as const;
 
 const quiet: Logger = { info: () => undefined, warn: () => undefined, error: () => undefined };
 

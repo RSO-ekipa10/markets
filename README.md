@@ -135,6 +135,8 @@ The secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`) come from files
 | `APP_ENV` | `production` | `local` allows the local defaults. Any other value is a deployed environment. |
 | `PORT` | `8080` | HTTP port, 1 to 65535. |
 | `METRICS_PORT` | `9464` | Port of the listener that serves `GET /metrics`, 1 to 65535; never the same as `PORT` (see "Metrics"). |
+| `SERVICE_VERSION` | `unknown` | The running version, as the traces name it. The image sets it itself, from its build argument `VERSION` (the commit), and the chart refuses it in `env`. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | none | Where the traces go, e.g. `http://tempo:4318`: the base address of a receiver of OTLP over HTTP. Without it none are sent (see "Traces"). The chart sets it from `tracing.endpoint` and refuses it in `env`. |
 | `RUNTIME_CONFIG_FILE` | none | The file with the runtime settings. Without it nothing is watched. The chart sets it to `/etc/markets/runtime/runtime.env` and refuses it in `env`. |
 | `RUNTIME_CONFIG_POLL_MS` | `10000` | How often that file is read again, 1000 to 3600000. |
 | `LOG_LEVEL` | `info` | **runtime.** One of `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent`. The log is JSON lines in which credentials are replaced; at `trace`, a request that cannot be parsed is logged without its bytes. |
@@ -219,6 +221,25 @@ A change made by hand in the cluster does not last: Argo CD puts back what Git s
 
 In the chart the port is `metrics.port`: it becomes `METRICS_PORT`, the container port `metrics` and the Pod annotations `prometheus.io/scrape`, `prometheus.io/port` and `prometheus.io/path`. The Service does not expose it, and rendering fails when it equals `service.port`.
 
+## Traces
+
+A trace shows one request on its way through the services and where its time went. The service takes part with OpenTelemetry (ADR-072); the folder [`src/adapters/tracing`](src/adapters/tracing/tracing.ts) is the platform's own set of small hooks, shared by its Node services.
+
+| Span | Made for | Attributes besides the status |
+|---|---|---|
+| `POST /v1/markets/:id/open` | each request, from its arrival to the end of its answer; one that Fastify refuses before it looks for a route (a URL that does not decode, an id that is too long) is named `GET` or `POST` alone | `http.request.method`, `http.route`, `http.response.status_code`, `tenant.id` (of the checked token) |
+| `POST trading` | each attempt of an HTTP call: to trading, and to Keycloak for the token and the signing keys | `http.request.method`, `server.address`, `server.port`, `http.response.status_code` |
+
+- **Where they go.** To `OTEL_EXPORTER_OTLP_ENDPOINT` with OTLP over HTTP, in batches every 2 s and beside the requests. Without it nothing is sent and the SDK is not loaded, but the trace of a caller (the W3C header `traceparent`) still goes on to the next service, so markets leaves no hole between two others. A request whose header is missing, repeated or unreadable starts a new trace and does not fail for it.
+- **From the log to the trace.** Every log line of a request has `trace_id` and `span_id`; the logger adds them, not the code that logs.
+- **What counts as failed.** An answer of `5xx`, a call that got none or `4xx` and up, and a caller that hung up.
+- **All are kept**, unless the caller's `traceparent` says that its trace is not (the sampled flag).
+- **A store that is slow or gone** costs no request anything: at most 2048 spans wait, a batch is given up after 5 s and the shutdown waits 2 s for the last one. The log has one line when it starts and one when it is over, with the number of spans in the batches that were lost.
+- **What is left out.** The token of a share link is in no span, and neither is its hash. No span has a URL, a header, a body, a user, an e-mail address or an amount, and a failed one has the code or the class of the error (`error.type`), never its message. The ready-made instrumentations record some of these by themselves, which is why the few hooks here are the platform's own.
+- **No span** for the probes, for `/metrics` and for the polls of the background loops.
+
+In the chart the address is the value `tracing.endpoint`, empty by default and rendered as `OTEL_EXPORTER_OTLP_ENDPOINT` when it is not. The NetworkPolicy then also lets the Pods reach the namespace with the labels in `networkPolicy.egress.tracesNamespaceLabels` (`monitoring`) on the port of that address, and without an address it has no such rule. The store may need a rule of its own that lets this namespace in.
+
 ## Shutdown
 
 Until the migrations are done there is nothing to finish, and a signal ends the process at once. A migration that it cuts off is rolled back.
@@ -232,6 +253,7 @@ After that, on SIGTERM (Kubernetes) or SIGINT (a terminal):
 - the runtime file is no longer read;
 - the publisher's NATS connection drains and closes;
 - a look through the tenant schemas that is under way ends after the schema it is at, and the database connections close;
+- the last traces are sent, for at most 2 seconds;
 - the process exits.
 
 The close itself may take another 10 seconds. Together with the delay that fits the chart's 30 second grace period.
@@ -259,7 +281,7 @@ npm test
 npm run test:integration
 ```
 
-The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too, and the funding request is checked against `contracts/outgoing/trading-market-funding.openapi.yaml`, and the admission endpoint against the contract tenants wrote for it (`contracts/external`). Two organizations with an admin and a trader each try every endpoint on the other's markets and links; an endpoint that is new in the contract fails that test until it is covered. The trading client and its token provider are tested without a network: `fetch` is replaced and the waits run on fake timers. `npm test -- --coverage` writes the coverage report and enforces 80 %.
+The use cases run against in-memory adapters and the web tests send real signed JWTs. The contract tests fail when a route is missing from `contracts/openapi.yaml` (or the other way round) and when a response does not match its documented schema; the events the use cases write are checked against `contracts/asyncapi.yaml` too, and the funding request is checked against `contracts/outgoing/trading-market-funding.openapi.yaml`, and the admission endpoint against the contract tenants wrote for it (`contracts/external`). Two organizations with an admin and a trader each try every endpoint on the other's markets and links; an endpoint that is new in the contract fails that test until it is covered. The trading client and its token provider are tested without a network: `fetch` is replaced and the waits run on fake timers. The traces are tested over real connections: the store for them, Keycloak and trading are small servers on local ports. `npm test -- --coverage` writes the coverage report and enforces 80 %.
 
 `npm run test:integration` needs a running Docker daemon; on GitHub its own workflow, [`integration.yml`](.github/workflows/integration.yml), runs it for every pull request and push to `main`. It starts PostgreSQL 18 and NATS 2.15 through Testcontainers. The PostgreSQL tests cover the migrations per tenant schema, the store, the outbox, the inbox, the claiming of pending openings and of due markets under concurrency, two relays and two retry workers side by side, the share links of two organizations in one table, the row-level security of that table and the database constraints. They run as a plain role that owns the database, as in the cluster. The NATS tests cover the stream `MARKETS` (created, updated to a new max age, duplicates dropped by message id, publishing again after a lost connection) and the consumer (provisioning, two instances that share the events, redelivery after a failure, poison messages, and a `TENANTS` stream that is deleted and created again). The adapters of PostgreSQL and NATS are left out of the coverage figure for that reason.
 
@@ -271,7 +293,7 @@ The chart is checked with `helm lint` and `kubeconform` on the dev values and on
 |---|---|
 | `src/domain` | The market and its rules, the sharing policy, the share links, the tenant ids and schema names; no I/O |
 | `src/usecases` | One class per use case, and the ports (interfaces) they need |
-| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the metrics module and the counter of the automatic close, the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry and automatic-close workers, the system clock and id generator, the holder of the settings that may change and the runtime-file watcher |
+| `src/adapters` | In-memory versions for local runs and tests (store, event publisher, fake funding), the metrics module and the counter of the automatic close, the traces, the PostgreSQL store and migrator, the NATS publisher and the tenant events consumer, the trading client and its token provider, the outbox relay, the opening-retry and automatic-close workers, the system clock and id generator, the holder of the settings that may change and the runtime-file watcher |
 | `src/web` | Fastify routes, token checks, problem details |
 | `src/main.ts` | Process entry: configuration, adapters, use cases, server, shutdown |
 | `src/config.ts`, `src/secret-files.ts`, `src/shutdown.ts` | Startup settings, the secret ones from files, and the shutdown order |
@@ -302,7 +324,7 @@ Both Pods run every background job, and each job is safe with two:
 
 `AUTH_ISSUER` is empty in `helm/values-prod.yaml` on purpose. The shared pipeline sets it to `https://<public host>/realms/chance` from the organization variable `PUBLIC_HOST`, for the production chart checks and for a release, and a release without the variable stops. A pull request that gets no organization variables, as from Dependabot or a fork, checks the chart with a stand-in host.
 
-With `networkPolicy.enabled` it also installs a NetworkPolicy, off by default and on in the prod values. The HTTP port then admits only the API gateway, the smoke test of this release and the services in `networkPolicy.internal.allowedApps` (tenants), the metrics port admits only the namespace `networkPolicy.metrics.namespace` (`monitoring`), and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port and DNS.
+With `networkPolicy.enabled` it also installs a NetworkPolicy, off by default and on in the prod values. The HTTP port then admits only the API gateway, the smoke test of this release and the services in `networkPolicy.internal.allowedApps` (tenants), the metrics port admits only the namespace `networkPolicy.metrics.namespace` (`monitoring`), and the Pods reach only PostgreSQL, NATS, the identity provider, trading's internal port, DNS and, with `tracing.endpoint`, the store of the traces.
 
 ## What it needs
 

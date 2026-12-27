@@ -19,6 +19,11 @@ service:
 metrics:
   port: 9464
 
+# Where the traces go: the base address of a receiver of OTLP over HTTP, e.g. http://tempo.monitoring:4318. Rendered as
+# OTEL_EXPORTER_OTLP_ENDPOINT; empty, the service sends none.
+tracing:
+  endpoint: ""
+
 # Trading's internal service. This is the port of /v1/internal/market-funding, not the public one behind the gateway.
 trading:
   host: trading
@@ -57,7 +62,8 @@ smokeTest:
 existingSecret: markets-env
 
 # Everything else goes through a ConfigMap. The chart adds PORT (from service.port), METRICS_PORT (from metrics.port),
-# TRADING_URL (from trading) and RUNTIME_CONFIG_FILE (the file made of runtime below). The keys of runtime are refused here: the environment would win.
+# OTEL_EXPORTER_OTLP_ENDPOINT (from tracing.endpoint), TRADING_URL (from trading) and RUNTIME_CONFIG_FILE (the file made
+# of runtime below). The keys of runtime are refused here: the environment would win.
 env:
   APP_ENV: production
   # Shutdown: readiness answers 503 this long after SIGTERM before the process closes, inside the 30 second grace period.
@@ -145,5 +151,9 @@ networkPolicy:
     trading:
       podLabels:
         app.kubernetes.io/name: trading
+    # The store of the traces. The rule is there only with a tracing.endpoint, and its port is the one in that address: the
+    # store's Pods have to listen on the same port as their Service.
+    tracesNamespaceLabels:
+      kubernetes.io/metadata.name: monitoring
     dnsNamespaceLabels:
       kubernetes.io/metadata.name: kube-system

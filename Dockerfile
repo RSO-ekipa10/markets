@@ -22,6 +22,9 @@ RUN rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /us
 COPY --from=production-modules /app/node_modules ./node_modules
 COPY --from=compile /app/dist ./dist
 COPY migrations ./migrations
+# The commit, given by the pipeline: the version in the traces. Last, so that a new one rebuilds no other layer.
+ARG VERSION=""
+ENV SERVICE_VERSION=$VERSION
 USER node
 EXPOSE 8080
 CMD ["node", "dist/main.js"]

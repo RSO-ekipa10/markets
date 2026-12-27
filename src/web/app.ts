@@ -1,5 +1,5 @@
 import Fastify from "fastify";
-import type { FastifyBaseLogger, FastifyInstance } from "fastify";
+import type { FastifyBaseLogger, FastifyInstance, FastifyServerOptions } from "fastify";
 import { v7 as uuidv7 } from "uuid";
 import { Ajv } from "ajv";
 import type { Options as AjvOptions, SchemaObject } from "ajv";
@@ -37,6 +37,8 @@ export interface WebDeps {
   isUnavailable: (error: unknown) => boolean;
   /** Records the request metrics; without it none are recorded. */
   metrics?: { attach(app: FastifyInstance): void };
+  /** Traces the requests; optional like the metrics. */
+  tracing?: { fastifyOptions: Pick<FastifyServerOptions, "childLoggerFactory" | "logController">; attach(app: FastifyInstance): void };
 }
 
 /** Longer than any UUID, short enough that an absurd parameter is a 414 and not silently accepted. */
@@ -95,6 +97,7 @@ export function buildApp(deps: WebDeps): FastifyInstance {
   // Typed as Fastify's logger interface, or the generics of Fastify() infer pino's Logger and then reject the child loggers.
   const loggerInstance: FastifyBaseLogger = deps.logger;
   const app: FastifyInstance = Fastify({
+    ...deps.tracing?.fastifyOptions,
     loggerInstance,
     genReqId: () => uuidv7(),
     exposeHeadRoutes: false,
@@ -108,6 +111,8 @@ export function buildApp(deps: WebDeps): FastifyInstance {
   recordRoutes(app);
   app.decorateRequest("auth", null);
   app.decorateRequest("serviceClient", null);
+  // Before every other hook: what they do belongs to the trace too.
+  deps.tracing?.attach(app);
   correlateRequests(app);
   deps.metrics?.attach(app);
   app.addHook("onSend", (request, reply, payload, done) => {

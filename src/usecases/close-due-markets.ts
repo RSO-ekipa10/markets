@@ -5,6 +5,9 @@ import type { TenantStore, UseCaseDeps } from "./ports.js";
 import { writeTransition } from "./transition.js";
 import type { CloseDueMarketsInput, CloseDueMarketsResult, CloseDueMarketsUseCase } from "./use-cases.js";
 
+/** Runs the close of one market of the tenant, for whoever wants to follow it from outside. */
+export type AroundClose = <T>(tenantId: string, work: () => Promise<T>) => Promise<T>;
+
 /**
  * Closes a tenant's markets whose close time has come, as the service itself. Each market is claimed, closed and given
  * its event in a transaction of its own, so several instances share the work, a crash leaves every market either done
@@ -12,7 +15,10 @@ import type { CloseDueMarketsInput, CloseDueMarketsResult, CloseDueMarketsUseCas
  * its markets stay open until it is reactivated.
  */
 export class CloseDueMarkets implements CloseDueMarketsUseCase {
-  constructor(private readonly deps: UseCaseDeps) {}
+  constructor(
+    private readonly deps: UseCaseDeps,
+    private readonly around: AroundClose = (_tenantId, work) => work(),
+  ) {}
 
   async execute({ tenantId, limit, shouldStop }: CloseDueMarketsInput): Promise<CloseDueMarketsResult> {
     const { store, clock, logger } = this.deps;
@@ -52,11 +58,13 @@ export class CloseDueMarkets implements CloseDueMarketsUseCase {
       const market = await repositories.markets.claimDue(now, skip);
       if (market === null) return null;
       onClaim(market.id);
-      // No request is behind this close, so it starts a correlation of its own and is its own cause.
-      const correlationId = ids.newId();
-      const plan = planClose(this.deps, market, { userId: AUTO_CLOSE_ACTOR, correlationId, causationId: correlationId }, now);
-      if (!(await writeTransition(repositories, market, plan, now))) throw new Error("The market changed although it was locked");
-      return { market: plan.next, correlationId };
+      return this.around(tenant.tenantId, async () => {
+        // No request is behind this close, so it starts a correlation of its own and is its own cause.
+        const correlationId = ids.newId();
+        const plan = planClose(this.deps, market, { userId: AUTO_CLOSE_ACTOR, correlationId, causationId: correlationId }, now);
+        if (!(await writeTransition(repositories, market, plan, now))) throw new Error("The market changed although it was locked");
+        return { market: plan.next, correlationId };
+      });
     });
   }
 }

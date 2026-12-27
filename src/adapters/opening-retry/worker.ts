@@ -2,6 +2,7 @@ import type { Clock, Logger, PendingOpening, Store } from "../../usecases/ports.
 import { OPENING_LEASE_MS, PENDING_OPENING_BATCH } from "../../usecases/support.js";
 import type { RetryOpeningUseCase } from "../../usecases/use-cases.js";
 import { Poller, growingDelay } from "../poller.js";
+import { inSpan } from "../tracing/span.js";
 
 export interface OpeningRetryWorkerOptions {
   readonly store: Store;
@@ -75,16 +76,22 @@ export class OpeningRetryWorker {
     return this.poller.stop();
   }
 
+  /** Each attempt is a trace of its own: the request that asked for the opening has long had its answer. */
   private async attempt(row: PendingOpening): Promise<void> {
-    try {
-      await this.options.retry.execute(row);
-    } catch (failure) {
-      const { tenantId, marketId, attempts, correlationId } = row;
-      this.options.logger.error(
-        { tenantId, marketId, attempts, correlationId, err: failure },
-        "Finishing an opening failed unexpectedly; it is claimed again when its lease ends",
-      );
-    }
+    const { tenantId, marketId, attempts, correlationId } = row;
+    const work = async (): Promise<void> => {
+      try {
+        await this.options.retry.execute(row);
+      } catch (failure) {
+        this.options.logger.error(
+          { tenantId, marketId, attempts, correlationId, err: failure },
+          "Finishing an opening failed unexpectedly; it is claimed again when its lease ends",
+        );
+        throw failure;
+      }
+    };
+    // The span has to see the failure; the other rows go on without it.
+    await inSpan("opening retry", { attributes: { "tenant.id": tenantId } }, work).catch(() => undefined);
   }
 
   /** One round of the loop. Returns the wait before the next one. */

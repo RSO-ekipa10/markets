@@ -13,7 +13,7 @@ describe("the metrics in src/main.ts", () => {
   });
 
   it("count the automatic close on the same registry", () => {
-    expect(main).toContain("close: countAutoCloses(new CloseDueMarkets(deps), metrics.registry),");
+    expect(main).toContain("close: countAutoCloses(new CloseDueMarkets(deps, traceClose), metrics.registry),");
   });
 
   it("are served on METRICS_PORT before the API listens, and closed after it", () => {

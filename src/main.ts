@@ -1,6 +1,6 @@
 import { createRemoteJWKSet } from "jose";
 import type pg from "pg";
-import { AutoCloseWorker } from "./adapters/auto-close/worker.js";
+import { AutoCloseWorker, traceClose } from "./adapters/auto-close/worker.js";
 import { FakeFundingClient } from "./adapters/memory/fake-funding-client.js";
 import { MemoryEventPublisher } from "./adapters/memory/memory-publisher.js";
 import { MemoryStore } from "./adapters/memory/memory-store.js";
@@ -229,7 +229,7 @@ async function main(): Promise<void> {
   });
   const autoClose = new AutoCloseWorker({
     store,
-    close: countAutoCloses(new CloseDueMarkets(deps), metrics.registry),
+    close: countAutoCloses(new CloseDueMarkets(deps, traceClose), metrics.registry),
     logger,
     settings: () => rules.autoClose(),
   });

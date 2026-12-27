@@ -1,11 +1,19 @@
 import type { AutoCloseSettings } from "../../config.js";
 import type { Logger, Store } from "../../usecases/ports.js";
+import type { AroundClose } from "../../usecases/close-due-markets.js";
 import { AUTO_CLOSE_BATCH } from "../../usecases/support.js";
 import type { CloseDueMarketsUseCase } from "../../usecases/use-cases.js";
 import { Poller, growingDelay } from "../poller.js";
+import { inSpan } from "../tracing/span.js";
 
 /** The longest single sleep, so that a changed AUTO_CLOSE_INTERVAL_MS is noticed this soon. */
 export const AUTO_CLOSE_SLICE_MS = 5000;
+
+/**
+ * Gives the close of a market a trace of its own, in which its event is published too. It begins once there is a market
+ * to close, so a run that finds none leaves no trace.
+ */
+export const traceClose: AroundClose = (tenantId, work) => inSpan("auto-close", { attributes: { "tenant.id": tenantId } }, work);
 
 export interface AutoCloseWorkerOptions {
   readonly store: Store;

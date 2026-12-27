@@ -153,6 +153,12 @@ describe("two replicas", () => {
     expect(chartFile("templates/deployment.yaml")).toMatch(/^ {2}strategy:\n {4}type: RollingUpdate\n {4}rollingUpdate:\n(?: +#.*\n)* {6}maxSurge: 0\n {6}maxUnavailable: 1\n/m);
   });
 
+  it("go to different machines when there are two, and still start on one", () => {
+    expect(chartFile("templates/deployment.yaml")).toMatch(
+      /^ {6}topologySpreadConstraints:\n {8}- maxSkew: 1\n {10}topologyKey: kubernetes\.io\/hostname\n {10}whenUnsatisfiable: ScheduleAnyway\n {10}labelSelector:\n {12}matchLabels:\n {14}\{\{- include "markets\.matchLabels" \. \| nindent 14 \}\}\n/m,
+    );
+  });
+
   it("keep one Pod through a node drain, with a budget that a single replica does not get", () => {
     const budget = chartFile("templates/pdb.yaml");
     expect(budget).toMatch(/\{\{- if gt \(int \.Values\.replicaCount\) 1 \}\}\napiVersion: policy\/v1\nkind: PodDisruptionBudget\n[^]*\{\{- end \}\}\n$/);

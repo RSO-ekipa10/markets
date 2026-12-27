@@ -30,6 +30,14 @@ spec:
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
+      # Two machines when there are two, so that the loss of one leaves a Pod. A wish, not a condition: on one machine both start.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "markets.matchLabels" . | nindent 14 }}
       securityContext:
         # Group of the mounted Secret's files, which belong to root.
         fsGroup: 1000

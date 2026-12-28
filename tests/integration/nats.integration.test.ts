@@ -488,6 +488,25 @@ describe("TenantCreatedConsumer", () => {
     expect(eventIdsSeen()).toEqual([E1, E3]);
   });
 
+  it("declares a consumer again that vanished while an event was in hand, and reads the stream from its first event", async () => {
+    let open: () => void = () => undefined;
+    provisioning.gate = new Promise<void>((resolve) => (open = resolve));
+    startConsumer();
+    try {
+      await publish(event(E1, TENANT_A));
+      await waitUntil(() => provisioning.notices.length === 1);
+      // Gone before the next message is asked for, so nobody answers that request.
+      await manager.consumers.delete(TENANTS_STREAM, CONSUMER_NAME);
+      await publish(event(E2, TENANT_B), TENANT_B);
+    } finally {
+      open();
+    }
+
+    await waitUntil(() => provisioning.notices.length === 3);
+    await waitUntil(async () => (await pendingAtBroker()) === 0);
+    expect(eventIdsSeen()).toEqual([E1, E1, E2]);
+  });
+
   it("can be started again after it was stopped", async () => {
     startConsumer();
     await consumer.stop();

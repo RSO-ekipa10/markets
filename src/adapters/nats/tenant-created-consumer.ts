@@ -153,6 +153,7 @@ export class TenantCreatedConsumer {
     // One message is fetched at a time, so that a stop leaves nothing taken and unacknowledged except the message in hand.
     const messages = await consumer.consume({ max_messages: 1, abort_on_missing_resource: true });
     this.reading = messages;
+    void this.endWhenNobodyAnswers(messages);
     // stop() may have run while the consumer was being set up, when there was nothing to stop yet.
     if (this.stopping) messages.stop();
     this.outcome = "read";
@@ -166,6 +167,16 @@ export class TenantCreatedConsumer {
       }
     } finally {
       this.reading = null;
+    }
+  }
+
+  /**
+   * A consumer that vanished while a message was handled is not there for the next request. The client then asks again at
+   * once and for ever, and each answer passes for a sign of life; so the reading ends here and the loop makes it again.
+   */
+  private async endWhenNobodyAnswers(messages: ConsumerMessages): Promise<void> {
+    for await (const { type } of messages.status()) {
+      if (type === "no_responders") messages.stop(new Error("Nobody answers for the consumer; it is gone"));
     }
   }
 

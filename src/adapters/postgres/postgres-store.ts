@@ -25,7 +25,7 @@ import type {
 import { DAY_MS } from "../retention.js";
 import { currentTraceparent } from "../tracing/events.js";
 import { whileLocked, withClient } from "./connection.js";
-import { MIGRATIONS_DIRS, MigrationLockTimeout, migrateTenantSchema, provisionTenantSchema } from "./migrate.js";
+import { MIGRATIONS_DIRS, MigrationLockTimeout, findTenantSchema, migrateTenantSchema, provisionTenantSchema } from "./migrate.js";
 import type { MigrationFolders } from "./migrate.js";
 import { connectionSilent } from "./unavailable.js";
 
@@ -522,11 +522,12 @@ export class PostgresStore implements Store {
     if (!isTenantId(tenantId)) return null;
     const id = tenantId.toLowerCase();
     // Asked every time, because an operator can remove an organization while the service runs. If it is set up again
-    // later, its schema is a new one.
-    if (!(await this.repositories.tenants.isRegistered(id))) {
-      this.checked.delete(id);
-      return null;
-    }
+    // later, its schema is a new one. A schema can also be lost, and come back from a backup with fewer files.
+    const schema = await findTenantSchema(this.pool, id, this.logger);
+    if (schema !== "there") this.checked.delete(id);
+    if (schema === "unregistered") return null;
+    // Not null: that would say the tenant's markets do not exist, and end their openings.
+    if (schema === "gone") throw new TenantNotReady();
     await this.migrateOnFirstUse(id);
     return {
       tenantId: id,

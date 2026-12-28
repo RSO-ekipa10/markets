@@ -1,5 +1,6 @@
 import type { AutoCloseSettings } from "../../config.js";
 import type { Logger, Store } from "../../usecases/ports.js";
+import { TenantNotReady } from "../../usecases/errors.js";
 import type { AroundClose } from "../../usecases/close-due-markets.js";
 import { AUTO_CLOSE_BATCH } from "../../usecases/support.js";
 import type { CloseDueMarketsUseCase } from "../../usecases/use-cases.js";
@@ -65,6 +66,8 @@ export class AutoCloseWorker {
         failed ||= result.failed > 0;
       } catch (error) {
         failed = true;
+        // The store has said why, once; this comes back at every run.
+        if (error instanceof TenantNotReady) continue;
         logger.error({ tenantId, err: error }, "The due markets of a tenant could not be closed; the other tenants go on");
       }
     }

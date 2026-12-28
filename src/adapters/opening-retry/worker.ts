@@ -1,4 +1,5 @@
 import type { Clock, Logger, PendingOpening, Store } from "../../usecases/ports.js";
+import { TenantNotReady } from "../../usecases/errors.js";
 import { OPENING_LEASE_MS, PENDING_OPENING_BATCH } from "../../usecases/support.js";
 import type { RetryOpeningUseCase } from "../../usecases/use-cases.js";
 import { Poller, growingDelay } from "../poller.js";
@@ -83,10 +84,11 @@ export class OpeningRetryWorker {
       try {
         await this.options.retry.execute(row);
       } catch (failure) {
-        this.options.logger.error(
-          { tenantId, marketId, attempts, correlationId, err: failure },
-          "Finishing an opening failed unexpectedly; it is claimed again when its lease ends",
-        );
+        const { logger } = this.options;
+        const ids = { tenantId, marketId, attempts, correlationId };
+        // The store has said why, once; this comes back at every claim.
+        if (failure instanceof TenantNotReady) logger.warn(ids, "The tenant's schema is not ready; the opening waits and is claimed again when its lease ends");
+        else logger.error({ ...ids, err: failure }, "Finishing an opening failed unexpectedly; it is claimed again when its lease ends");
         throw failure;
       }
     };

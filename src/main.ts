@@ -5,6 +5,7 @@ import { MemoryEventPublisher } from "./adapters/memory/memory-publisher.js";
 import { MemoryStore } from "./adapters/memory/memory-store.js";
 import { countAutoCloses } from "./adapters/metrics/auto-close-metrics.js";
 import { createMetrics, startMetricsServer } from "./adapters/metrics/metrics.js";
+import { registerOutboxAge } from "./adapters/metrics/outbox-age.js";
 import { NatsEventPublisher } from "./adapters/nats/nats-event-publisher.js";
 import { TenantCreatedConsumer } from "./adapters/nats/tenant-created-consumer.js";
 import { OpeningRetryWorker } from "./adapters/opening-retry/worker.js";
@@ -162,7 +163,8 @@ async function main(): Promise<void> {
   const finishOpening = new FinishOpening({ ...deps, funding: createFunding(config, logger) });
 
   // The automatic close counts on the same registry as the requests.
-  const metrics = createMetrics({ tenantOf: tenantOfRequest, pool: pool ?? undefined });
+  const metrics = createMetrics({ tenantOf: tenantOfRequest, version: config.version, pool: pool ?? undefined });
+  registerOutboxAge(metrics.registry, { outbox: store.repositories.outbox, clock: systemClock });
 
   let draining = false;
   // The server listens before the migrations run, so the probes can answer 503 meanwhile.

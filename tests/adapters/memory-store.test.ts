@@ -351,6 +351,16 @@ describe("MemoryStore inbox", () => {
 });
 
 describe("MemoryStore outbox", () => {
+  it("tells since when the oldest unpublished event waits", async () => {
+    const { outbox } = new MemoryStore().repositories;
+    expect(await outbox.oldestWaiting()).toBeNull();
+    for (const [id, seconds] of [["late", 30], ["early", 10], ["middle", 20]] as const) await outbox.add(outboxRow(id, seconds));
+
+    expect(await outbox.oldestWaiting()).toEqual(plus(10));
+    await outbox.markPublished("early", plus(40));
+    expect(await outbox.oldestWaiting()).toEqual(plus(20));
+  });
+
   it("claims unpublished rows oldest first up to the limit and returns copies", async () => {
     const { outbox } = new MemoryStore().repositories;
     for (const [id, seconds] of [["late", 30], ["early", 10], ["middle", 20]] as const) await outbox.add(outboxRow(id, seconds));

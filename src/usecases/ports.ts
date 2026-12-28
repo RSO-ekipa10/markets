@@ -187,6 +187,8 @@ export type OutboxRow = OutboxMessage & {
 };
 
 export type OutboxRepository = {
+  /** When the oldest event that is not published yet was stored, or null when none waits. */
+  oldestWaiting(): Promise<Date | null>;
   add(message: OutboxMessage): Done;
   /**
    * The oldest unpublished rows. Not locked: use it inside `Store.withRelayLock`, which keeps other instances from
@@ -307,14 +309,16 @@ export type Store = {
   /** A transaction over the shared data. */
   readonly transaction: InTransaction<SharedRepositories>;
   /**
-   * The store of a registered tenant, or null while it has no schema; a use case then answers TenantNotReady (503).
+   * The store of a registered tenant, or null for one that is not registered; a use case then answers TenantNotReady
+   * (503). Throws TenantNotReady while the schema of a registered tenant is lost or cannot be brought up to date: its
+   * markets exist, so nothing about them may be concluded or cleaned up.
    * An operator can remove a tenant at any time, so an adapter may not remember that one was registered.
    */
   forTenant(id: string): Promise<TenantStore | null>;
   /**
    * Runs `work` on the outbox while this instance holds the relay lock, outside any transaction, so a slow broker keeps
-   * no transaction open. Only one instance publishes at a time, which keeps a tenant's events in order across
-   * replicas. Returns null, without running `work`, while another instance holds the lock.
+   * no transaction open. Only one instance publishes at a time, so two do not send the same batch.
+   * Returns null, without running `work`, while another instance holds the lock.
    */
   withRelayLock<T>(work: (outbox: OutboxRepository) => Promise<T>): Promise<T | null>;
   /** A cheap round trip to show the store is answering (readiness). */

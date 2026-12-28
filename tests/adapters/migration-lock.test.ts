@@ -71,6 +71,8 @@ describe("the lock timeout of a migration", () => {
 describe("a run over all tenants", () => {
   type Pool = Parameters<typeof runMigrations>[0];
   const SCHEMAS = ["tenant_a", "tenant_b", "tenant_c"];
+  /** The first statement of every tenant's turn. */
+  const readsLedgerOf = (schema: string): string => `SELECT version, checksum FROM "${schema}".schema_migrations`;
 
   /** A pool with three registered tenants, on which `failureOf` may refuse a statement; the search path tells whose turn it is. */
   function poolWithTenants(failureOf: (sql: string, schema: string) => Error | null) {
@@ -80,10 +82,10 @@ describe("a run over all tenants", () => {
     const connection = {
       query: (sql: string, values: string[] = []) => {
         statements.push(sql);
-        schema = SCHEMAS.find((name) => sql === `CREATE SCHEMA IF NOT EXISTS "${name}"`) ?? schema;
+        schema = SCHEMAS.find((name) => sql === readsLedgerOf(name)) ?? schema;
         const failure = failureOf(sql, schema);
         if (failure !== null) return Promise.reject(failure);
-        return Promise.resolve({ rows: sql.startsWith("SELECT schema_name") ? SCHEMAS.map((name) => ({ schema_name: name })) : [], rowCount: values.length });
+        return Promise.resolve({ rows: sql.startsWith("SELECT schema_name") ? SCHEMAS.map((name) => ({ schema: name, there: true })) : [], rowCount: values.length });
       },
       on: () => connection,
       removeListener: () => connection,
@@ -115,7 +117,8 @@ describe("a run over all tenants", () => {
 
     await expect(runMigrations(pool, new RecordingLogger())).rejects.toThrow("Connection terminated unexpectedly");
 
-    expect(statements).not.toContain('CREATE SCHEMA IF NOT EXISTS "tenant_b"');
+    expect(statements).toContain(readsLedgerOf("tenant_a"));
+    expect(statements).not.toContain(readsLedgerOf("tenant_b"));
   });
 
   it("asks a server that went silent nothing more, not even for the lock, and closes the connection", async () => {
@@ -150,8 +153,9 @@ describe("the first use of a tenant", () => {
     const answer = (sql: string) => {
       const refusal = refuses(sql);
       if (refusal !== null) return Promise.reject(refusal);
+      if (sql.includes("FROM shared.tenant_registry")) return Promise.resolve({ rows: [{ there: true }], rowCount: 1 });
       if (sql.includes("schema_migrations") && sql.startsWith("SELECT")) return Promise.resolve({ rows: ledger, rowCount: ledger.length });
-      return Promise.resolve({ rows: sql.includes("shared.tenants") ? [{}] : [], rowCount: 1 });
+      return Promise.resolve({ rows: [], rowCount: 1 });
     };
     const connection = {
       query: (statement: Statement) => (onConnections.push(textOf(statement)), answer(textOf(statement))),

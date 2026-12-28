@@ -66,6 +66,8 @@ export class RuntimeConfigWatcher {
   private readonly poller: Poller;
   private lastContent: string | null = null;
   private unreadable = false;
+  /** A person has been asked to mend AUTO_CLOSE_ENABLED, and it is still wrong. */
+  private personAsked = false;
 
   constructor(private readonly options: RuntimeConfigWatcherOptions) {
     this.poller = new Poller(async () => {
@@ -84,7 +86,8 @@ export class RuntimeConfigWatcher {
     const { settings, problems, autoCloseFailedClosed } = parseRuntimeFile(content, startup, envKeys, inForce());
     for (const problem of problems) logger.warn({ file, problem }, "Ignored a setting of the runtime configuration file");
     // An error, so that it shows at any log level but the quietest.
-    if (autoCloseFailedClosed) logger.error({ file }, "AUTO_CLOSE_ENABLED is neither true nor false, so the automatic close is off");
+    if (autoCloseFailedClosed) logger.error({ file, ...(this.personAsked ? {} : { needsPerson: true }) }, "AUTO_CLOSE_ENABLED is neither true nor false, so the automatic close is off");
+    this.personAsked = autoCloseFailedClosed;
     apply(settings);
     logger.info({ file, ...settings }, "Applied the runtime configuration");
     return true;

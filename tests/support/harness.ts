@@ -58,7 +58,7 @@ export async function createHarness(options: CoreOptions & { provision?: boolean
   const keys = await (keysOfThisFile ??= createTestKeys());
   const resolver = breakableKeyResolver(keys);
   const log = collectingSink();
-  const metrics = createMetrics({ tenantOf: tenantOfRequest });
+  const metrics = createMetrics({ tenantOf: tenantOfRequest, version: "test" });
   let draining = false;
   let started = true;
 

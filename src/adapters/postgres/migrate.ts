@@ -97,22 +97,28 @@ async function underSearchPath<T>(db: Db, path: string, body: () => Promise<T>):
   return result;
 }
 
+/** The schema to migrate, and whether it is made when it is not there. */
+type Target = { schema: string; kind: "shared" | "tenant"; create: boolean };
+
 /**
- * Brings one schema up to date: creates it and its ledger when missing, then runs the scripts the ledger does not
- * list yet, in order. A script whose checksum differs from the recorded one stops everything, because an applied
- * script must never be edited: the change belongs in a new file. Needs an open transaction, which the caller ends
- * and in which the lock timeout stays from the first script on. Returns the versions applied.
+ * Brings one schema up to date: with `create` it makes the schema and its ledger where they are missing, then it runs
+ * the scripts the ledger does not list yet, in order. A script whose checksum differs from the recorded one
+ * stops everything, because an applied script must never be edited: the change belongs in a new file. Needs an open
+ * transaction, which the caller ends and in which the lock timeout stays from the first script on. Returns the versions
+ * applied.
  */
-async function migrateSchema(db: Db, schema: string, scripts: readonly Script[], kind: "shared" | "tenant", logger: Logger): Promise<string[]> {
+async function migrateSchema(db: Db, { schema, kind, create }: Target, scripts: readonly Script[], logger: Logger): Promise<string[]> {
   const ledger = `${quoted(schema)}.schema_migrations`;
-  await db.query(`CREATE SCHEMA IF NOT EXISTS ${quoted(schema)}`);
-  await db.query(
-    `CREATE TABLE IF NOT EXISTS ${ledger} (
-       version    text        PRIMARY KEY,
-       checksum   text        NOT NULL,
-       applied_at timestamptz NOT NULL DEFAULT now()
-     )`,
-  );
+  if (create) {
+    await db.query(`CREATE SCHEMA IF NOT EXISTS ${quoted(schema)}`);
+    await db.query(
+      `CREATE TABLE IF NOT EXISTS ${ledger} (
+         version    text        PRIMARY KEY,
+         checksum   text        NOT NULL,
+         applied_at timestamptz NOT NULL DEFAULT now()
+       )`,
+    );
+  }
   const recorded = new Map<string, string>();
   for (const row of (await db.query<{ version: string; checksum: string }>(`SELECT version, checksum FROM ${ledger}`)).rows) {
     recorded.set(row.version, row.checksum);
@@ -189,12 +195,44 @@ async function warnWithoutPolicies(db: Db, logger: Logger): Promise<void> {
   }
 }
 
+/** The schemas each logger has already reported as gone, because the migrations run several times in one process. */
+const reportedGone = new WeakMap<Logger, Set<string>>();
+
+/** Asks for a person, once per process and loss: only a backup brings the markets of such a tenant back. */
+function reportGone(schema: string, logger: Logger): void {
+  const reported = reportedGone.get(logger) ?? new Set<string>();
+  reportedGone.set(logger, reported);
+  if (reported.has(schema)) return;
+  reported.add(schema);
+  logger.error({ schema, needsPerson: true }, "The schema of a registered tenant is gone or incomplete; it has to be restored");
+}
+
+/** Whether the schema of the row of shared.tenant_registry is there, with the list of its applied scripts. */
+const SCHEMA_IS_THERE = "to_regclass(quote_ident(schema_name) || '.schema_migrations') IS NOT NULL";
+
+/**
+ * Whether a tenant is registered here, and whether it still has its schema. One that is gone is reported, and one that is
+ * back is forgotten, so that a second loss is reported too.
+ */
+export async function findTenantSchema(db: Db, tenantId: string, logger: Logger): Promise<"unregistered" | "gone" | "there"> {
+  const { rows } = await db.query<{ there: boolean }>(`SELECT ${SCHEMA_IS_THERE} AS there FROM shared.tenant_registry WHERE tenant_id = $1`, [tenantId]);
+  if (rows[0] === undefined) return "unregistered";
+  const schema = tenantSchemaName(tenantId);
+  if (!rows[0].there) {
+    reportGone(schema, logger);
+    return "gone";
+  }
+  reportedGone.get(logger)?.delete(schema);
+  return "there";
+}
+
 /**
  * At startup and a few times after it (schema-recheck.ts): migrates `shared`, then every schema listed in
  * shared.tenant_registry, holding the migration lock all the time. Instances that start together take turns, and the
  * ones after the first find nothing left to do. Each schema is one transaction, so a failing script leaves that schema
- * as it was. What fails for one tenant fails the run, but only after all others have had their turn. An aborted
- * `signal` ends it after the tenant it is at.
+ * as it was. What fails for one tenant fails the run, but only after all others have had their turn. A registered tenant
+ * whose schema is gone is reported and left out: a new, empty schema would hide the loss. An aborted `signal` ends the
+ * run after the tenant it is at.
  */
 export async function runMigrations(pool: pg.Pool, logger: Logger, folders: MigrationFolders = MIGRATIONS_DIRS, signal?: AbortSignal): Promise<MigrationReport> {
   const sharedScripts = await readMigrationFiles(folders.shared);
@@ -204,12 +242,18 @@ export async function runMigrations(pool: pg.Pool, logger: Logger, folders: Migr
   await withClient(pool, async (connection, discard) => {
     await connection.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
     const migrateAll = async (): Promise<void> => {
-      report.shared = await inOwnTransaction(connection, discard, () => migrateSchema(connection, "shared", sharedScripts, "shared", logger));
-      const registered = await connection.query<{ schema_name: string }>("SELECT schema_name FROM shared.tenant_registry ORDER BY schema_name");
-      for (const { schema_name: schema } of registered.rows) {
+      report.shared = await inOwnTransaction(connection, discard, () => migrateSchema(connection, { schema: "shared", kind: "shared", create: true }, sharedScripts, logger));
+      const registered = await connection.query<{ schema: string; there: boolean }>(
+        `SELECT schema_name AS schema, ${SCHEMA_IS_THERE} AS there FROM shared.tenant_registry ORDER BY schema_name`,
+      );
+      for (const { schema, there } of registered.rows) {
         if (signal?.aborted) break;
+        if (!there) {
+          reportGone(schema, logger);
+          continue;
+        }
         try {
-          const done = await inOwnTransaction(connection, discard, () => migrateSchema(connection, schema, tenantScripts, "tenant", logger));
+          const done = await inOwnTransaction(connection, discard, () => migrateSchema(connection, { schema, kind: "tenant", create: false }, tenantScripts, logger));
           if (done.length > 0) report.tenants[schema] = done;
         } catch (error) {
           if (connectionSilent(error)) throw error;
@@ -241,7 +285,7 @@ export async function migrateTenantSchema(pool: pg.Pool, tenantId: string, logge
     inOwnTransaction(connection, discard, async () => {
       const db = await withTenantLimit(connection);
       await db.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_KEY]);
-      return migrateSchema(db, schema, scripts, "tenant", logger);
+      return migrateSchema(db, { schema, kind: "tenant", create: false }, scripts, logger);
     }),
   );
 }
@@ -263,7 +307,7 @@ export async function provisionTenantSchema(
   const scripts = await readMigrationFiles(folders.tenant);
   const db = await withTenantLimit(connection);
   await db.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_KEY]);
-  const applied = await migrateSchema(db, schema, scripts, "tenant", logger);
+  const applied = await migrateSchema(db, { schema, kind: "tenant", create: true }, scripts, logger);
   await db.query("INSERT INTO shared.tenant_registry (tenant_id, schema_name, created_at) VALUES ($1, $2, $3) ON CONFLICT (tenant_id) DO NOTHING", [
     tenantId.toLowerCase(),
     schema,

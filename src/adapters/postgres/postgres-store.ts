@@ -25,7 +25,7 @@ import type {
 import { DAY_MS } from "../retention.js";
 import { currentTraceparent } from "../tracing/events.js";
 import { whileLocked, withClient } from "./connection.js";
-import { MIGRATIONS_DIRS, MigrationLockTimeout, migrateTenantSchema, provisionTenantSchema } from "./migrate.js";
+import { MIGRATIONS_DIRS, MigrationLockTimeout, findTenantSchema, migrateTenantSchema, provisionTenantSchema } from "./migrate.js";
 import type { MigrationFolders } from "./migrate.js";
 import { connectionSilent } from "./unavailable.js";
 
@@ -76,6 +76,10 @@ function outboxOver(db: Db): OutboxRepository {
       await db.query("INSERT INTO shared.outbox (id, aggregate_id, subject, type, payload, created_at, traceparent) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)", [
         message.id, message.aggregateId, message.subject, message.type, JSON.stringify(message.payload), message.createdAt, currentTraceparent(),
       ]);
+    },
+    async oldestWaiting() {
+      const oldest = await db.query<{ created_at: Date }>("SELECT created_at FROM shared.outbox WHERE published_at IS NULL ORDER BY created_at LIMIT 1");
+      return oldest.rows[0]?.created_at ?? null;
     },
     async claimBatch(max) {
       // No row lock: the caller holds the relay lock (withRelayLock), and a row that is published twice is dropped
@@ -522,11 +526,12 @@ export class PostgresStore implements Store {
     if (!isTenantId(tenantId)) return null;
     const id = tenantId.toLowerCase();
     // Asked every time, because an operator can remove an organization while the service runs. If it is set up again
-    // later, its schema is a new one.
-    if (!(await this.repositories.tenants.isRegistered(id))) {
-      this.checked.delete(id);
-      return null;
-    }
+    // later, its schema is a new one. A schema can also be lost, and come back from a backup with fewer files.
+    const schema = await findTenantSchema(this.pool, id, this.logger);
+    if (schema !== "there") this.checked.delete(id);
+    if (schema === "unregistered") return null;
+    // Not null: that would say the tenant's markets do not exist, and end their openings.
+    if (schema === "gone") throw new TenantNotReady();
     await this.migrateOnFirstUse(id);
     return {
       tenantId: id,
@@ -616,7 +621,13 @@ export function createMigrationPool(connectionString: string, logger: Logger = q
   return logging(new pg.Pool({ connectionString, max: 1, connectionTimeoutMillis: 3000 }), logger);
 }
 
+/**
+ * An "error" event of a connection that nobody listens to ends the process. The pool stops listening when it hands a
+ * connection out, a moment before the borrower begins, and its own query() listens to one event only. So each connection
+ * gets a listener for good; the statement under way fails all the same, which is where the error is handled.
+ */
 function logging(pool: pg.Pool, logger: Logger): pg.Pool {
+  pool.on("connect", (client) => client.on("error", () => undefined));
   pool.on("error", (error) => logger.warn({ err: error }, "An idle database connection failed"));
   return pool;
 }

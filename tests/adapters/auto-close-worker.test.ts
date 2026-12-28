@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AUTO_CLOSE_SLICE_MS, AutoCloseWorker } from "../../src/adapters/auto-close/worker.js";
 import type { AutoCloseWorkerOptions } from "../../src/adapters/auto-close/worker.js";
 import type { AutoCloseSettings } from "../../src/config.js";
+import { TenantNotReady } from "../../src/usecases/errors.js";
 import { CloseDueMarkets } from "../../src/usecases/close-due-markets.js";
 import type { CloseDueMarketsInput, CloseDueMarketsResult, CloseDueMarketsUseCase } from "../../src/usecases/use-cases.js";
 import { closeTimeIn } from "../support/fakes.js";
@@ -52,6 +53,15 @@ describe("AutoCloseWorker, one run", () => {
     expect(await workerOf(core, { close }).runOnce()).toEqual({ closed: 1, more: false });
     expect(asked).toEqual([TENANT_A, TENANT_B]);
     expect(core.logger.lines.filter((line) => line.level === "error").map((line) => line.fields)).toMatchObject([{ tenantId: TENANT_A }]);
+  });
+
+  it("goes on with the others and logs no error when a tenant's schema is not ready, which the store reports", async () => {
+    const core = await createCore();
+    const { asked, close } = recording((input) => (input.tenantId === TENANT_A ? Promise.reject(new TenantNotReady()) : Promise.resolve({ closed: 50, failed: 0, more: true })));
+
+    expect(await workerOf(core, { close }).runOnce()).toEqual({ closed: 50, more: false });
+    expect(asked).toEqual([TENANT_A, TENANT_B]);
+    expect(core.logger.messages("error")).toEqual([]);
   });
 
   it("does not ask for another run at once when a tenant failed and another has more to close", async () => {

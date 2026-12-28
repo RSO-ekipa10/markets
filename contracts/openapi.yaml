@@ -1462,7 +1462,7 @@ components:
         - `identity_provider_unavailable`: the identity provider's signing keys cannot be fetched, so the token cannot
           be verified. This does not mean the token is bad. A token that is expired, badly signed, from the wrong
           issuer or audience, malformed or signed with an unknown key id gets `401` instead.
-        - `tenant_not_ready`: the caller's tenant is not yet set up in this service.
+        - `tenant_not_ready`: the caller's tenant is not yet set up in this service, or its schema is lost and has to be restored.
         - `trading_unavailable` (only when opening): trading could not be called and nothing was sent. The market is
           back in draft.
         - `database_unavailable`: the service's database is out of reach or too busy. Only here may a change have been

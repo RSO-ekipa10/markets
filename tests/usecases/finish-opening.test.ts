@@ -229,6 +229,41 @@ describe("FinishOpening, a retry after an earlier call (firstCall false)", () =>
     expect(core.logger.lines.filter((line) => line.level === "error")).toHaveLength(1);
   });
 
+  describe("asks for a person", () => {
+    const refused = (status: number): FundingResult => ({ kind: "rejected", status, detail: "no" });
+    /** One attempt for a market of its own; whether its line asks for a person. */
+    async function asksFor(core: Core, answer: FundingResult, firstCall = false): Promise<boolean> {
+      const marketId = await openingMarket(core);
+      const before = core.logger.lines.length;
+      core.funding.enqueue(answer);
+      await core.useCases.finishOpening.execute(input(marketId, { firstCall }));
+      return core.logger.lines.slice(before).some((line) => line.level === "error" && line.fields["needsPerson"] === true);
+    }
+
+    it("once while trading refuses the service, whatever market it is about, and again when that begins anew", async () => {
+      const core = await createCore();
+      expect(await asksFor(core, refused(401))).toBe(true);
+      expect(await asksFor(core, refused(401))).toBe(false);
+      expect(await asksFor(core, refused(403), true)).toBe(false);
+      expect(await asksFor(core, NOT_SENT)).toBe(false);
+      expect(await asksFor(core, refused(401))).toBe(false);
+      expect(core.logger.messages("error")).toHaveLength(4);
+
+      expect(await asksFor(core, { kind: "funded" })).toBe(false);
+      expect(await asksFor(core, refused(401))).toBe(true);
+    });
+
+    it("once for each status with which trading refuses the requests, also when it takes others in between", async () => {
+      const core = await createCore();
+      expect(await asksFor(core, refused(422))).toBe(true);
+      expect(await asksFor(core, { kind: "funded" })).toBe(false);
+      expect(await asksFor(core, refused(422))).toBe(false);
+      expect(await asksFor(core, refused(404))).toBe(true);
+      expect(await asksFor(core, { kind: "insufficient_credits" })).toBe(false);
+      expect(core.logger.messages("error")).toHaveLength(3);
+    });
+  });
+
   it("still settles what is certain: 404 and 422 revert to draft, insufficient credits reverts, funded opens", async () => {
     const cases: Array<[FundingResult, string]> = [
       [{ kind: "rejected", status: 404, detail: "x" }, "draft"],

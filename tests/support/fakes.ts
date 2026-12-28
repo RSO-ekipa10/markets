@@ -45,7 +45,7 @@ export class SequentialIds implements IdGenerator {
 type Level = "info" | "warn" | "error";
 
 export class RecordingLogger implements Logger {
-  readonly lines: Array<{ level: string; fields: object; message: string | undefined }> = [];
+  readonly lines: Array<{ level: string; fields: Readonly<Record<string, unknown>>; message: string | undefined }> = [];
 
   info(fields: object, message?: string): void {
     this.record("info", fields, message);
@@ -66,7 +66,7 @@ export class RecordingLogger implements Logger {
   }
 
   private record(level: Level, fields: object, message: string | undefined): void {
-    this.lines.push({ level, fields, message });
+    this.lines.push({ level, fields: { ...fields }, message });
   }
 }
 

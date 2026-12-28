@@ -15,8 +15,8 @@ info:
     - A message is published on `chance.markets.<Event>.<tenantId>`. Its CloudEvents subject is `market/<marketId>`.
 
     Delivery
-    - Delivery is at least once. The events of one market stay in order: the outbox relay publishes them in the order
-      they were written and the stream keeps that order.
+    - Delivery is at least once. The outbox relay publishes the events by the time of the change, taken from
+      the clock of the replica that made it, so two quick changes of one market can arrive the wrong way round.
     - MarketOpened, MarketClosed and MarketResolved have the market's `version`. A consumer should apply one only
       if its version is newer than the copy it holds, and should deduplicate on the event `id`.
     - ShareLinkCreated and ShareLinkRevoked do not change the market and have no version. A consumer that keeps a copy of

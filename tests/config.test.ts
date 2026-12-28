@@ -13,6 +13,7 @@ import {
   parseRuntimeFile,
   runtimeKeysInEnv,
   runtimeSettingsOf,
+  TOKEN_REQUEST_TIMEOUT_MS,
   worstFundingCallMs,
 } from "../src/config.js";
 import type { RuntimeSettings } from "../src/config.js";
@@ -209,17 +210,17 @@ describe("loadConfig", () => {
     expect(config.keycloak).toEqual({ url: "http://localhost:8081", realm: "chance", clientId: "markets", clientSecret: CLIENT_SECRET });
   });
 
-  it("counts the longest funding call: every attempt times out and every wait is the longest", () => {
-    expect(worstFundingCallMs({ timeoutMs: 3000, retries: 2 })).toBe(3 * 3000 + 2 * FUNDING_RETRY_MAX_DELAY_MS);
-    expect(worstFundingCallMs({ timeoutMs: 3000, retries: 0 })).toBe(3000);
+  it("counts the longest funding call: every attempt waits for its token and times out, and every wait is the longest", () => {
+    expect(worstFundingCallMs({ timeoutMs: 3000, retries: 2 })).toBe(3 * (TOKEN_REQUEST_TIMEOUT_MS + 3000) + 2 * FUNDING_RETRY_MAX_DELAY_MS);
+    expect(worstFundingCallMs({ timeoutMs: 3000, retries: 0 })).toBe(TOKEN_REQUEST_TIMEOUT_MS + 3000);
   });
 
   it("refuses a funding policy whose longest call does not fit in the lease of an opening, with a margin", () => {
-    // 3 attempts of 17000 ms and 2 waits of 2000 ms leave exactly the margin of the lease.
-    expect(worstFundingCallMs({ timeoutMs: 17_000, retries: 2 }) + FUNDING_LEASE_MARGIN_MS).toBe(OPENING_LEASE_MS);
-    expect(loadConfig({ ...production, FUNDING_TIMEOUT_MS: "17000" }).funding.timeoutMs).toBe(17_000);
+    // 3 attempts of 14000 ms, each after a token request of 3000 ms, and 2 waits of 2000 ms leave exactly the margin of the lease.
+    expect(worstFundingCallMs({ timeoutMs: 14_000, retries: 2 }) + FUNDING_LEASE_MARGIN_MS).toBe(OPENING_LEASE_MS);
+    expect(loadConfig({ ...production, FUNDING_TIMEOUT_MS: "14000" }).funding.timeoutMs).toBe(14_000);
 
-    const tooLong = problemsOf({ ...production, FUNDING_TIMEOUT_MS: "17001" });
+    const tooLong = problemsOf({ ...production, FUNDING_TIMEOUT_MS: "14001" });
     expect(tooLong).toEqual([expect.stringContaining("does not fit in the 60000 ms lease")]);
     expect(problemsOf({ ...production, FUNDING_RETRIES: "10", FUNDING_TIMEOUT_MS: "5000" })).toEqual([expect.stringContaining("FUNDING_TIMEOUT_MS and FUNDING_RETRIES")]);
   });

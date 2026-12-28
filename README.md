@@ -80,7 +80,7 @@ Contract: [`contracts/asyncapi.yaml`](contracts/asyncapi.yaml) (AsyncAPI 3.0), w
 | `ShareLinkCreated` | A member made a share link; the event has its id, type and expiry |
 | `ShareLinkRevoked` | A share link was revoked |
 
-Events are CloudEvents 1.0 (type `si.chance.markets.<Name>.v1`, subject `chance.markets.<Name>.<tenantId>`). The three about the market itself carry its `version`; a share link changes no market, so its events have none. A change and its event are stored in one transaction (an outbox), so neither exists without the other. A relay publishes the stored events in the order they were written, at least once, to the JetStream stream `MARKETS` (subjects `chance.markets.>`, file storage, messages kept for `STREAM_MAX_AGE_DAYS`). The event id is the `Nats-Msg-Id`, so the broker drops a repeat within two minutes. The stream is created or brought to the configured max age at every connect, and a broker that is down only delays the events. Without `NATS_URL` (`APP_ENV=local`) the events are logged and not published.
+Events are CloudEvents 1.0 (type `si.chance.markets.<Name>.v1`, subject `chance.markets.<Name>.<tenantId>`). The three about the market itself carry its `version`; a share link changes no market, so its events have none. A change and its event are stored in one transaction (an outbox), so neither exists without the other. A relay publishes the stored events, oldest first by the clock of the Pod that made the change, at least once, to the JetStream stream `MARKETS` (subjects `chance.markets.>`, file storage, messages kept for `STREAM_MAX_AGE_DAYS`). The event id is the `Nats-Msg-Id`, so the broker drops a repeat within two minutes. The stream is created or brought to the configured max age at every connect, and a broker that is down only delays the events. Without `NATS_URL` (`APP_ENV=local`) the events are logged and not published.
 
 The service also consumes `TenantCreated`, `TenantSuspended` and `TenantReactivated` of the tenants service: the first gives a tenant its schema, the other two freeze and release it (see below).
 
@@ -94,7 +94,7 @@ TenantSuspended and TenantReactivated set the tenant's `status` (`active` or `su
 
 Inbox entries are deleted by the outbox relay once they are older than `STREAM_MAX_AGE_DAYS` plus a day, by which time the broker no longer holds the event.
 
-The migrator and the consumer take the same advisory lock, so a start that migrates every registered schema and a tenant that arrives meanwhile never interleave. A tenant whose schema exists already only gets the files it lacks. The first time a process serves a tenant it checks that tenant's schema against the files under the same lock and applies what is missing, so a schema that an older instance provisioned during a rollout is brought up to date by the new one; later requests skip the check. Files are applied in the order of their numbers, so `1000_x.sql` follows `999_x.sql`.
+The migrator and the consumer take the same advisory lock, so a start that migrates every registered schema and a tenant that arrives meanwhile never interleave. A tenant whose schema exists already only gets the files it lacks. A registered tenant whose schema is gone, or has lost its list of applied files, is not given a new one at the start and at use, which would hide the loss behind an empty list of markets. It is logged as lost, its requests answer `503 tenant_not_ready`, its pending openings wait and the other tenants go on; once the schema is restored, so does this one, without a restart. Only a `TenantCreated` event with a new event id still makes an empty schema for it, so do not publish one again before the restore. The first time a process serves a tenant it checks that tenant's schema against the files under the same lock and applies what is missing, so a schema that an older instance provisioned during a rollout is brought up to date by the new one; later requests skip the check. Files are applied in the order of their numbers, so `1000_x.sql` follows `999_x.sql`.
 
 ## Suspended organizations
 
@@ -119,7 +119,7 @@ The kill switch `AUTO_CLOSE_ENABLED=false` closes nothing. It and the interval a
 Opening needs credits from the creator, which another service holds, so it is a saga with a state that survives a crash:
 
 1. **Begin.** In one transaction the market goes from `draft` to `opening` and a pending row is written. Of two concurrent requests one wins; a market that is already `opening` answers `202` without a new call.
-2. **Fund.** One call to trading's internal endpoint (`POST /v1/internal/market-funding`, [`contracts/outgoing/trading-market-funding.openapi.yaml`](contracts/outgoing/trading-market-funding.openapi.yaml)) asks for `fundingAmount` credits of the creator, with `Idempotency-Key: <marketId>` and a bearer token of the client `markets`, fetched by the client-credentials grant and kept until shortly before it expires. Each attempt has a timeout, a failed attempt is repeated with growing waits and jitter, and a run of failures opens a circuit that sends nothing for a while. Only a local run without `TRADING_URL` uses a fake instead, which answers by `FAKE_FUNDING_MODE`.
+2. **Fund.** One call to trading's internal endpoint (`POST /v1/internal/market-funding`, [`contracts/outgoing/trading-market-funding.openapi.yaml`](contracts/outgoing/trading-market-funding.openapi.yaml)) asks for `fundingAmount` credits of the creator, with `Idempotency-Key: <marketId>` and a bearer token of the client `markets`, fetched by the client-credentials grant and kept until shortly before it expires. When no token can be had, nothing is sent, and that does not count as a failure of trading. Each attempt has a timeout, a failed attempt is repeated with growing waits and jitter, and a run of failures opens a circuit that sends nothing for a while. Only a local run without `TRADING_URL` uses a fake instead, which answers by `FAKE_FUNDING_MODE`.
 3. **Settle.** Funded: in one transaction the market becomes `open`, `MarketOpened` is written and the pending row goes. Insufficient credits, a refused request or a call that was never sent: the market goes back to `draft` and the row goes.
 
 When the outcome of the call is unknown (a timeout, a network error, a server error) the market stays `opening`, the row is rescheduled and the answer is `202`. A retry worker takes due rows and repeats the same call with the same key, waiting 2 s, 4 s, 8 s and so on up to 5 minutes, and never gives up: the key makes a repeat safe. A request leases its row for 60 seconds and makes the first call itself; if it dies, the worker takes the row when the lease ends. A start whose funding settings allow a call longer than the lease, less a margin of 5 seconds, is refused. After a call whose answer was lost, "nothing was sent" and the answers of the authentication layer prove nothing, so a retry keeps the market `opening` in those cases.
@@ -136,7 +136,7 @@ The secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`) come from files
 | `APP_ENV` | `production` | `local` allows the local defaults. Any other value is a deployed environment. |
 | `PORT` | `8080` | HTTP port, 1 to 65535. |
 | `METRICS_PORT` | `9464` | Port of the listener that serves `GET /metrics`, 1 to 65535; never the same as `PORT` (see "Metrics"). |
-| `SERVICE_VERSION` | `unknown` | The running version, as the traces name it. The image sets it itself, from its build argument `VERSION` (the commit), and the chart refuses it in `env`. |
+| `SERVICE_VERSION` | `unknown` | The running version, as the metric `service_info` and the traces name it. The image sets it itself, from its build argument `VERSION` (the commit), and the chart refuses it in `env`. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | none | Where the traces go, e.g. `http://tempo:4318`: the base address of a receiver of OTLP over HTTP. Without it none are sent (see "Traces"). The chart sets it from `tracing.endpoint` and refuses it in `env`. |
 | `RUNTIME_CONFIG_FILE` | none | The file with the runtime settings. Without it nothing is watched. The chart sets it to `/etc/markets/runtime/runtime.env` and refuses it in `env`. |
 | `RUNTIME_CONFIG_POLL_MS` | `10000` | How often that file is read again, 1000 to 3600000. |
@@ -167,7 +167,7 @@ The secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`) come from files
 | `KEYCLOAK_REALM` | required with trading | The realm of the token endpoint. |
 | `MARKETS_CLIENT_ID` | `markets` | The client that asks for the token. |
 | `MARKETS_CLIENT_SECRET` | required with trading | The secret of that client. It comes from the Secret and never from `env`; it is not printed. |
-| `FUNDING_TIMEOUT_MS` | `3000` | Longest wait for one attempt, token request included, 100 to 60000. |
+| `FUNDING_TIMEOUT_MS` | `3000` | Longest wait for one attempt, 100 to 60000. A token request before it may take 3 seconds more. The longest call must fit in the lease of an opening, so with 2 repeats at most 14000 is accepted. |
 | `FUNDING_RETRIES` | `2` | Repeats of a failed attempt, 0 to 10, with waits that grow up to 2 seconds. |
 | `FUNDING_CIRCUIT_FAILURES` | `5` | Failed calls in a row that open the circuit, 1 to 100. |
 | `FUNDING_CIRCUIT_HALF_OPEN_MS` | `10000` | How long the open circuit sends nothing before one call is let through, 1000 to 600000. |
@@ -212,17 +212,29 @@ A change made by hand in the cluster does not last: Argo CD puts back what Git s
 | `http_requests_total` | counter | `method`, `route`, `status_code`, `tenant` |
 | `http_request_duration_seconds` | histogram, prom-client's default buckets | `method`, `route`, `status_code` |
 | `markets_auto_close_total` | counter | `outcome` |
+| `outbox_oldest_event_age_seconds` | gauge | none |
+| `service_info` | gauge, always 1 | `version`: the commit that runs, or `unknown` |
 | `db_pool_connections` | gauge | `state`: `total` (all the pool holds, at most `DATABASE_POOL_MAX`) or `idle` |
 | `db_pool_waiting_clients` | gauge | none |
 | `process_*`, `nodejs_*` | prom-client's default process metrics | |
 
 - `route` is the route's template (`/v1/markets/:id`), or `unmatched` when no route matched, so an id or a raw URL never becomes a label value. A URL that Fastify cannot route (400 for a broken percent-encoding, 414 for a parameter over 512 characters) is answered before any hook and counts as `unmatched` too.
+- `status_code` is `499` for a request whose connection closed before its answer was complete: a closed browser, or a gateway that gave up. Its duration ends there, so the slowest requests are in the histogram too.
+- `outbox_oldest_event_age_seconds` is how long the oldest unpublished event has waited: 0 or below a second as a rule; while it grows, no other service hears of the changes. It is read from the database at every scrape, so it also grows while the relay itself hangs. Every Pod reports the same one: take the `max`. A scrape waits a second for it at most, and while the database does not answer this one series is missing.
 - `tenant` is the organization of the token the service verified, or `none`: no token, a rejected one, one without an organization, or a service's own token. It is never read from a header or the body.
 - The duration histogram has no `tenant` label. A histogram is 14 series for each combination of labels, and anybody can create a tenant.
 - `outcome` is `closed` or `market_failed`, counting markets the automatic close closed or could not close, or `tenant_failed`, counting runs of a tenant that ended in an error. Markets closed before such an error in the same run are not counted.
 - The two pool series are read at every scrape and exist only with a database.
 
 In the chart the port is `metrics.port`: it becomes `METRICS_PORT`, the container port `metrics` and the Pod annotations `prometheus.io/scrape`, `prometheus.io/port` and `prometheus.io/path`. The Service does not expose it, and rendering fails when it equals `service.port`.
+
+### Log lines that ask for a person
+
+Some faults do not pass on their own. Their line has the level `error` and the field `needsPerson: true`, by which an alert finds it, and it has it once per case, not at every try:
+
+- "The schema of a registered tenant is gone or incomplete": restore the schema from a backup. Each Pod says it once per loss.
+- "Trading refused the authentication of a repeated funding call" and "Trading refused the funding request": check the client `markets`, its secret and trading's setup. In the first case the market stays `opening` and the call is repeated until it is answered; in the second the market is back in `draft`. Each Pod asks once for a refused authentication, until trading accepts the service again, and once for each other status; the lines after that one are errors without the field.
+- "AUTO_CLOSE_ENABLED is neither true nor false": the automatic close is off until the runtime file has a right value.
 
 ## Traces
 
@@ -259,7 +271,7 @@ Until the migrations are done there is nothing to finish, and a signal ends the 
 After that, on SIGTERM (Kubernetes) or SIGINT (a terminal):
 
 - readiness answers 503 at once, and the process keeps serving for `SHUTDOWN_DELAY_MS` so the load balancer can stop sending requests;
-- the HTTP server then closes, so requests in flight finish, and then the metrics listener;
+- the HTTP server then closes, and then the metrics listener. Requests in flight have the 10 seconds of the close (below) to finish; an opening that is cut off is taken up by the retry worker of a Pod that runs;
 - the tenant events consumer finishes the message in hand and closes its connection;
 - the opening-retry worker, the automatic close and the outbox relay stop after the row, market or batch in progress;
 - the runtime file is no longer read;
@@ -268,7 +280,7 @@ After that, on SIGTERM (Kubernetes) or SIGINT (a terminal):
 - the last traces are sent, for at most 2 seconds;
 - the process exits.
 
-The close itself may take another 10 seconds. Together with the delay that fits the chart's 30 second grace period.
+The close itself may take another 10 seconds; what has not ended by then is cut off. Together with the delay that fits the chart's 30 second grace period.
 
 ## Run locally
 
@@ -329,7 +341,7 @@ Both Pods run every background job, and each job is safe with two:
 
 - The automatic close claims one due market at a time with `FOR UPDATE SKIP LOCKED`, so a Pod passes over the market the other one is closing.
 - The opening retry claims its rows the same way and leases them, so one Pod calls trading for an opening at a time, and always with the same idempotency key.
-- The outbox relay holds an advisory lock while it publishes, so one Pod publishes at a time and the events keep their order.
+- The outbox relay holds an advisory lock while it publishes, so one Pod publishes at a time. Their order is that of the clocks of the Pods that made the changes, so a reader goes by the `version`.
 - The tenant events consumer is one durable consumer on the broker, which gives an event to one of the Pods. The inbox drops an event that comes a second time, and the status version one that comes late.
 - The migrations, at start and at the first use of a tenant, take turns under an advisory lock.
 - Each Pod reads its own copy of the runtime file, so for up to a minute after a change the two may run with different settings, `AUTO_CLOSE_ENABLED` included.

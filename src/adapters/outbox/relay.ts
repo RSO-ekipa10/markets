@@ -31,9 +31,9 @@ export interface RunResult {
 const DEFAULTS = { batchSize: 50, maxBackoffMs: 30_000, purgeEveryMs: 3_600_000 } as const;
 
 /**
- * The outbox relay (ADR-031). Each poll takes the relay lock, reads a batch of unsent rows, publishes them in
- * order and marks each one on its own, so the events of a tenant keep their order even while two replicas overlap and
- * no transaction stays open while the broker is slow. The first failure ends the batch, counts an attempt on that row
+ * The outbox relay (ADR-031). Each poll takes the relay lock, reads a batch of unsent rows, publishes them oldest
+ * first and marks each one on its own, so no transaction stays open while the broker is slow. The age is the clock of the
+ * replica that made the change, so a reader goes by the market's version and not by the order. The first failure ends the batch, counts an attempt on that row
  * and makes the relay back off. Delivery is at least once (a crash between the publish and the mark publishes the row
  * again): the event id is the deduplication id on the broker and in every consumer. Between polls it also removes published
  * rows, old inbox entries and share links that ended long ago, at most once per purge interval.

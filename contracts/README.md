@@ -36,9 +36,9 @@ download the file again and replace the checksum:
   `INVALID` no side has won.
 - **Who closed a market.** `closedBy` of MarketClosed is the subject of the tenant admin, or `system:auto-close` when
   the service closed the market at its close time. Treat it as text, not as the id of a user.
-- **Order.** The events of one market arrive in the order they happened: they are written to the outbox in the
-  transaction of the change and published in that order to one stream. Do not depend on order between different
-  markets or tenants.
+- **Order.** Go by the `version`, not by the order of arrival. Events are published by the time of the change, taken from
+  the clock of the replica that made it, so two quick changes of one market made by different replicas can arrive the
+  wrong way round. There is no order between different markets or tenants either.
 - **Tenant.** Take the tenant from `tenantid`, never from the payload alone.
 - **Ignore unknown fields.** New fields are added as optional ones. A breaking change gets a new type
   (`...MarketOpened.v2`) and is published next to the old one for a while.

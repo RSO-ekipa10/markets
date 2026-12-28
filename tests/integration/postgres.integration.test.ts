@@ -28,6 +28,7 @@ import { ChangeTenantStatus } from "../../src/usecases/change-tenant-status.js";
 import { CreateMarket } from "../../src/usecases/create-market.js";
 import { CreateShareLink } from "../../src/usecases/create-share-link.js";
 import { FinishOpening } from "../../src/usecases/finish-opening.js";
+import { ListMarkets } from "../../src/usecases/list-markets.js";
 import { ListShareLinks } from "../../src/usecases/list-share-links.js";
 import { LookupSharedMarket } from "../../src/usecases/lookup-shared-market.js";
 import { OpenMarket } from "../../src/usecases/open-market.js";
@@ -495,6 +496,32 @@ describe("a tenant schema on first use", () => {
     expect((await database.query("SELECT 1 FROM information_schema.schemata WHERE schema_name = $1", [tenantSchemaName(T2)])).rowCount).toBe(0);
     await expect(store.forTenant(T1)).rejects.toThrow("no_such_table");
     await expect(store.forTenant(T1)).rejects.toThrow("no_such_table");
+  });
+
+  it("is not ready any more once an operator has removed it, stays away when its events come again, and works when set up anew", async () => {
+    const database = await freshDatabase("removed_tenant");
+    await runMigrations(database, logger);
+    const store = new PostgresStore(database, logger);
+    const deps = { store, clock: new TestClock(now), logger };
+    const created = { eventId: marketId(1), eventType: "TenantCreated", tenantId: T1, correlationId: null, name: "Acme" };
+    const suspended = { eventId: marketId(2), eventType: "TenantSuspended", tenantId: T1, correlationId: null, status: "suspended" as const, statusVersion: 1 };
+    await new ProvisionTenant(deps).execute(created);
+    await new ChangeTenantStatus(deps).execute(suspended);
+    const list = () => new ListMarkets(store).execute({ actor: actor("admin-1", "tenant-admin", T1), limit: 10 });
+    expect((await list()).items).toEqual([]);
+
+    // What the operator's script does: the schema and every row that names the tenant, in one transaction.
+    await database.query(
+      ["BEGIN", `DROP SCHEMA "${tenantSchemaName(T1)}" CASCADE`, ...["share_links", "pending_openings", "tenant_registry"].map((table) => `DELETE FROM shared.${table} WHERE tenant_id = '${T1}'`), "COMMIT"].join(";"),
+    );
+
+    await expect(list()).rejects.toMatchObject({ code: "tenant_not_ready" });
+    expect(await new ProvisionTenant(deps).execute(created)).toBe("duplicate");
+    expect(await new ChangeTenantStatus(deps).execute(suspended)).toBe("duplicate");
+    await expect(list()).rejects.toMatchObject({ code: "tenant_not_ready" });
+
+    await new ProvisionTenant(deps).execute({ ...created, eventId: marketId(3) });
+    expect((await list()).items).toEqual([]);
   });
 });
 

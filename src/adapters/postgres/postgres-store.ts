@@ -475,8 +475,6 @@ function tenantOver(ground: Ground, tenantId: string, logger: Logger): TenantRep
 
 export class PostgresStore implements Store {
   readonly repositories: SharedRepositories;
-  /** A registration is never undone, so a tenant found once is not looked up again. */
-  private readonly known = new Set<string>();
   /**
    * Tenants whose schema this process has brought up to date, by the check that is running or has finished. An old
    * Pod may provision a tenant during a rollout and leave its schema behind this version's files.
@@ -500,9 +498,11 @@ export class PostgresStore implements Store {
   async forTenant(tenantId: string): Promise<TenantStore | null> {
     if (!isTenantId(tenantId)) return null;
     const id = tenantId.toLowerCase();
-    if (!this.known.has(id)) {
-      if (!(await this.repositories.tenants.isRegistered(id))) return null;
-      this.known.add(id);
+    // Asked every time, because an operator can remove an organization while the service runs. If it is set up again
+    // later, its schema is a new one.
+    if (!(await this.repositories.tenants.isRegistered(id))) {
+      this.checked.delete(id);
+      return null;
     }
     await this.migrateOnFirstUse(id);
     return {

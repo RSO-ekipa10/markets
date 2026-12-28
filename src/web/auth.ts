@@ -1,8 +1,9 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { errors as joseErrors, jwtVerify } from "jose";
+import { jwtVerify } from "jose";
 import type { JWTPayload, JWTVerifyGetKey } from "jose";
 import { isTenantId } from "../domain/tenant.js";
 import { HttpError } from "./problems.js";
+import { failedToGetKeys } from "./signing-keys.js";
 import type { MarketRole } from "../usecases/ports.js";
 
 export interface AuthContext {
@@ -23,7 +24,7 @@ export interface AuthContext {
 export interface TokenChecks {
   issuer: string;
   audience: string;
-  /** Finds the key that signed a token: the identity provider's JWKS in production, a local key in tests. */
+  /** Finds the key that signed a token: signingKeys() in production, a local key in tests. */
   getKey: JWTVerifyGetKey;
 }
 
@@ -83,25 +84,13 @@ class KeysNotAvailable extends Error {
   }
 }
 
-/**
- * Whether a failure of the key resolver means the key set itself could not be fetched or read. That is a timeout, a
- * malformed set, a bad HTTP status or body (jose raises its bare JOSEError for those two), or any error that is not
- * from jose at all (a dropped connection is a TypeError). Complaints about the token, such as an unknown or ambiguous
- * key id, are subclasses of JOSEError and stay a 401.
- */
-function isFetchFailure(failure: unknown): boolean {
-  if (failure instanceof joseErrors.JWKSTimeout || failure instanceof joseErrors.JWKSInvalid) return true;
-  if (!(failure instanceof joseErrors.JOSEError)) return true;
-  return failure.code === joseErrors.JOSEError.code;
-}
-
 /** Wraps the resolver so that its fetch failures can be told apart from errors about the token. */
 function tagFetchFailures(resolve: JWTVerifyGetKey): JWTVerifyGetKey {
   return async (header, token) => {
     try {
       return await resolve(header, token);
     } catch (failure) {
-      throw isFetchFailure(failure) ? new KeysNotAvailable(failure) : failure;
+      throw failedToGetKeys(failure) ? new KeysNotAvailable(failure) : failure;
     }
   };
 }

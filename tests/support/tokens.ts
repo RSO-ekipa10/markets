@@ -1,4 +1,4 @@
-import { SignJWT, generateKeyPair } from "jose";
+import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import type { JWTVerifyGetKey } from "jose";
 
 export const ISSUER = "http://localhost:8081/realms/test";
@@ -91,5 +91,7 @@ export async function createTestKeys() {
     sign: (options: TokenOptions = {}) => signWith(trusted.privateKey, options),
     /** A token signed with a key the service does not trust. */
     signWithOtherKey: (options: TokenOptions = {}) => signWith(stranger.privateKey, options),
+    /** What a key server publishes for the trusted key. */
+    jwks: async () => ({ keys: [{ ...(await exportJWK(trusted.publicKey)), kid: KEY_ID, alg: "RS256", use: "sig" }] }),
   };
 }

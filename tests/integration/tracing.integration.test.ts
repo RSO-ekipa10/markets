@@ -64,7 +64,7 @@ afterEach(async () => {
 
 const deps = () => ({ store, clock, ids: randomIds, logger });
 const draft = () =>
-  new CreateMarket(deps(), { current: () => ({ fundingMin: 100, fundingMax: 100_000, minLeadMs: 60_000 }) }).execute({
+  new CreateMarket(deps(), { current: () => ({ fundingMin: 100, fundingMax: 100_000, minLeadMs: 60_000 }), dailyLimits: () => ({ markets: 50, shareLinks: 50 }) }).execute({
     actor: actor("private-admin"),
     question: "Will private-question be answered?",
     closeTime: new Date(clock.now().getTime() + 86_400_000).toISOString(),

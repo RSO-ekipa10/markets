@@ -54,6 +54,7 @@ describe("loadConfig", () => {
       tracesEndpoint: null,
       logLevel: "info",
       marketRules: { fundingMin: 100, fundingMax: 100_000, minLeadMs: 300_000 },
+      dailyLimits: { markets: 50, shareLinks: 50 },
       autoClose: { enabled: true, intervalMs: 15_000 },
       runtimeConfigFile: null,
       runtimeConfigPollMs: 10_000,
@@ -91,6 +92,8 @@ describe("loadConfig", () => {
         MARKET_FUNDING_MIN: "10",
         MARKET_FUNDING_MAX: "500",
         MARKET_MIN_LEAD_MS: "0",
+        MARKETS_PER_DAY_MAX: "1000000",
+        SHARE_LINKS_PER_DAY_MAX: "7",
         AUTO_CLOSE_ENABLED: "false",
         AUTO_CLOSE_INTERVAL_MS: "1000",
         RUNTIME_CONFIG_FILE: "/etc/markets/runtime/runtime.env",
@@ -116,6 +119,7 @@ describe("loadConfig", () => {
       metricsPort: 9100,
       logLevel: "debug",
       marketRules: { fundingMin: 10, fundingMax: 500, minLeadMs: 0 },
+      dailyLimits: { markets: 1_000_000, shareLinks: 7 },
       autoClose: { enabled: false, intervalMs: 1000 },
       runtimeConfigFile: "/etc/markets/runtime/runtime.env",
       runtimeConfigPollMs: 2000,
@@ -238,6 +242,8 @@ describe("loadConfig", () => {
       LOG_LEVEL: "loud",
       MARKET_FUNDING_MIN: "0",
       MARKET_MIN_LEAD_MS: "604800001",
+      MARKETS_PER_DAY_MAX: "0",
+      SHARE_LINKS_PER_DAY_MAX: "1000001",
       SHUTDOWN_DELAY_MS: String(MAX_SHUTDOWN_DELAY_MS + 1),
       FAKE_FUNDING_MODE: "sometimes",
       TRADING_URL: "ftp://trading.example.test",
@@ -246,7 +252,7 @@ describe("loadConfig", () => {
       DATABASE_URL: "mysql://db",
       NATS_URL: "http://nats:4222",
     });
-    expect(problems).toHaveLength(13);
+    expect(problems).toHaveLength(15);
     expect(problems.join("\n")).not.toMatch(/Prod!|mysql/);
   });
 
@@ -385,7 +391,9 @@ describe("runtimeSettingsOf", () => {
 
     expect(settings).toEqual({ ...DEFAULT_RUNTIME_SETTINGS, logLevel: "warn", marketRules: { ...DEFAULT_RUNTIME_SETTINGS.marketRules, fundingMax: 50_000 } });
     settings.marketRules.fundingMax = 1;
+    settings.dailyLimits.markets = 1;
     settings.autoClose.enabled = false;
+    expect(config.dailyLimits.markets).toBe(50);
     expect(config.autoClose.enabled).toBe(true);
     expect(config.marketRules.fundingMax).toBe(50_000);
   });
@@ -400,13 +408,13 @@ describe("runtimeKeysInEnv", () => {
 describe("parseRuntimeFile", () => {
   const startup = DEFAULT_RUNTIME_SETTINGS;
   const autoClose = { enabled: true, intervalMs: 60_000 };
-  const running: RuntimeSettings = { logLevel: "debug", marketRules: { fundingMin: 500, fundingMax: 2000, minLeadMs: 60_000 }, autoClose };
+  const running: RuntimeSettings = { logLevel: "debug", marketRules: { fundingMin: 500, fundingMax: 2000, minLeadMs: 60_000 }, dailyLimits: { markets: 70, shareLinks: 80 }, autoClose };
   const parse = (lines: string[], envKeys: string[] = []) => parseRuntimeFile(lines.join("\n"), startup, envKeys, running);
 
   it("takes the keys from KEY=value lines and skips blank lines and comments", () => {
     const content = "# limits\r\n\r\nLOG_LEVEL = warn\r\nMARKET_FUNDING_MIN=5\r\nMARKET_FUNDING_MAX=50\r\n  MARKET_MIN_LEAD_MS=0  \r\n";
     expect(parseRuntimeFile(content, startup, [], running)).toEqual({
-      settings: { logLevel: "warn", marketRules: { fundingMin: 5, fundingMax: 50, minLeadMs: 0 }, autoClose: startup.autoClose },
+      settings: { logLevel: "warn", marketRules: { fundingMin: 5, fundingMax: 50, minLeadMs: 0 }, dailyLimits: startup.dailyLimits, autoClose: startup.autoClose },
       problems: [],
       autoCloseFailedClosed: false,
     });
@@ -419,15 +427,22 @@ describe("parseRuntimeFile", () => {
 
   it("keeps the value in force for a bad one, applies the others and does not repeat the value", () => {
     const { settings, problems } = parse(["LOG_LEVEL=loud", "MARKET_FUNDING_MIN=0", "MARKET_FUNDING_MAX=9000", "MARKET_MIN_LEAD_MS=soon"]);
-    expect(settings).toEqual({ logLevel: "debug", marketRules: { fundingMin: 500, fundingMax: 9000, minLeadMs: 60_000 }, autoClose: startup.autoClose });
+    expect(settings).toEqual({ logLevel: "debug", marketRules: { fundingMin: 500, fundingMax: 9000, minLeadMs: 60_000 }, dailyLimits: startup.dailyLimits, autoClose: startup.autoClose });
     expect(problems).toHaveLength(3);
     expect(problems.join("\n")).not.toMatch(/loud|soon/);
   });
 
   it("keeps the value in force for an empty one", () => {
     const { settings, problems } = parse(["MARKET_FUNDING_MAX=", "LOG_LEVEL="]);
-    expect(settings).toEqual({ logLevel: "debug", marketRules: { ...startup.marketRules, fundingMax: 2000 }, autoClose: startup.autoClose });
+    expect(settings).toEqual({ logLevel: "debug", marketRules: { ...startup.marketRules, fundingMax: 2000 }, dailyLimits: startup.dailyLimits, autoClose: startup.autoClose });
     expect(problems).toEqual([expect.stringMatching(/^MARKET_FUNDING_MAX is empty/), expect.stringMatching(/^LOG_LEVEL is empty/)]);
+  });
+
+  it("takes the daily limits, and keeps the one in force for a bad or an empty one", () => {
+    expect(parse(["MARKETS_PER_DAY_MAX=1000", "SHARE_LINKS_PER_DAY_MAX=2000"]).settings.dailyLimits).toEqual({ markets: 1000, shareLinks: 2000 });
+    const { settings, problems } = parse(["MARKETS_PER_DAY_MAX=0", "SHARE_LINKS_PER_DAY_MAX="]);
+    expect(settings.dailyLimits).toEqual({ markets: 70, shareLinks: 80 });
+    expect(problems).toHaveLength(2);
   });
 
   it("keeps both funding bounds in force when the minimum would be above the maximum", () => {

@@ -1,6 +1,7 @@
 import { DEFAULT_STREAM_MAX_AGE_DAYS, MAX_STREAM_MAX_AGE_DAYS, MIN_STREAM_MAX_AGE_DAYS } from "./adapters/retention.js";
 import type { MarketRules } from "./domain/market.js";
 import { SecretFilesError, withSecretFiles } from "./secret-files.js";
+import type { DailyLimits } from "./usecases/ports.js";
 import { OPENING_LEASE_MS } from "./usecases/support.js";
 
 // The environment is read once, at startup, with the files of SECRETS_DIR, the secrets, over it. A bad value stops the
@@ -16,6 +17,8 @@ export const RUNTIME_KEYS = [
   "MARKET_FUNDING_MIN",
   "MARKET_FUNDING_MAX",
   "MARKET_MIN_LEAD_MS",
+  "MARKETS_PER_DAY_MAX",
+  "SHARE_LINKS_PER_DAY_MAX",
   "AUTO_CLOSE_ENABLED",
   "AUTO_CLOSE_INTERVAL_MS",
 ] as const;
@@ -30,6 +33,8 @@ export const MAX_SHUTDOWN_DELAY_MS = 15_000;
 export const FUNDING_AMOUNT_LIMIT = 1_000_000;
 /** The upper bound of MARKET_MIN_LEAD_MS: one week. */
 export const MAX_MIN_LEAD_MS = 7 * 24 * 3_600_000;
+/** The upper bound of the two daily limits, enough for a load test. */
+export const DAILY_LIMIT_MAX = 1_000_000;
 /** The bounds of AUTO_CLOSE_INTERVAL_MS: a second, since every run visits every tenant, to an hour. */
 export const AUTO_CLOSE_INTERVAL_MIN_MS = 1000;
 export const AUTO_CLOSE_INTERVAL_MAX_MS = 3_600_000;
@@ -99,6 +104,7 @@ export interface AutoCloseSettings {
 export interface RuntimeSettings {
   logLevel: string;
   marketRules: MarketRules;
+  dailyLimits: DailyLimits;
   autoClose: AutoCloseSettings;
 }
 
@@ -115,6 +121,7 @@ export interface Config {
   tracesEndpoint: string | null;
   logLevel: string;
   marketRules: MarketRules;
+  dailyLimits: DailyLimits;
   autoClose: AutoCloseSettings;
   /** The mounted file with the runtime keys. Null when there is none to watch. */
   runtimeConfigFile: string | null;
@@ -156,6 +163,7 @@ export const LOCAL_AUTH = {
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   logLevel: "info",
   marketRules: { fundingMin: 100, fundingMax: 100_000, minLeadMs: 5 * 60_000 },
+  dailyLimits: { markets: 50, shareLinks: 50 },
   autoClose: { enabled: true, intervalMs: 15_000 },
 };
 
@@ -172,7 +180,7 @@ export function keycloakTokenUrl({ url, realm }: Pick<KeycloakConfig, "url" | "r
 
 /** The runtime part of a configuration, copied so that changing one does not change the other. */
 export function runtimeSettingsOf(config: Config): RuntimeSettings {
-  return { logLevel: config.logLevel, marketRules: { ...config.marketRules }, autoClose: { ...config.autoClose } };
+  return { logLevel: config.logLevel, marketRules: { ...config.marketRules }, dailyLimits: { ...config.dailyLimits }, autoClose: { ...config.autoClose } };
 }
 
 interface IntegerRange {
@@ -254,6 +262,11 @@ class Env {
       this.problems.push("MARKET_FUNDING_MIN must not be greater than MARKET_FUNDING_MAX");
       ({ fundingMin, fundingMax } = kept);
     }
+    const perDay = (name: string, ofBase: number, ofInForce: number): number => this.integer(name, between(ofBase, 1, DAILY_LIMIT_MAX, ofInForce));
+    const dailyLimits: DailyLimits = {
+      markets: perDay("MARKETS_PER_DAY_MAX", base.dailyLimits.markets, inForce.dailyLimits.markets),
+      shareLinks: perDay("SHARE_LINKS_PER_DAY_MAX", base.dailyLimits.shareLinks, inForce.dailyLimits.shareLinks),
+    };
     const autoClose: AutoCloseSettings = {
       enabled: this.killSwitch("AUTO_CLOSE_ENABLED", base.autoClose.enabled),
       intervalMs: this.integer(
@@ -261,7 +274,7 @@ class Env {
         between(base.autoClose.intervalMs, AUTO_CLOSE_INTERVAL_MIN_MS, AUTO_CLOSE_INTERVAL_MAX_MS, inForce.autoClose.intervalMs),
       ),
     };
-    return { logLevel, marketRules: { fundingMin, fundingMax, minLeadMs }, autoClose };
+    return { logLevel, marketRules: { fundingMin, fundingMax, minLeadMs }, dailyLimits, autoClose };
   }
 }
 
@@ -344,7 +357,7 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
   if (!/^[a-z][a-z0-9-]{0,31}$/.test(appEnv)) env.problems.push("APP_ENV must be lowercase letters, digits and dashes");
   const isLocal = appEnv === "local";
 
-  const { logLevel, marketRules, autoClose } = env.runtime(DEFAULT_RUNTIME_SETTINGS);
+  const { logLevel, marketRules, dailyLimits, autoClose } = env.runtime(DEFAULT_RUNTIME_SETTINGS);
   const auth = readAuth(env, isLocal);
   const { trading, keycloak } = readTrading(env, isLocal);
   const funding = readFunding(env);
@@ -370,6 +383,7 @@ export function loadConfig(vars: NodeJS.ProcessEnv = process.env): Config {
     tracesEndpoint: env.address("OTEL_EXPORTER_OTLP_ENDPOINT", ["http:", "https:"], env.text("OTEL_EXPORTER_OTLP_ENDPOINT")),
     logLevel,
     marketRules,
+    dailyLimits,
     autoClose,
     runtimeConfigFile: env.text("RUNTIME_CONFIG_FILE") ?? null,
     runtimeConfigPollMs: env.integer("RUNTIME_CONFIG_POLL_MS", between(10_000, 1000, 3_600_000)),
@@ -447,6 +461,10 @@ export function parseRuntimeFile(content: string, startup: RuntimeSettings, envK
       fundingMin: source("MARKET_FUNDING_MIN").marketRules.fundingMin,
       fundingMax: source("MARKET_FUNDING_MAX").marketRules.fundingMax,
       minLeadMs: source("MARKET_MIN_LEAD_MS").marketRules.minLeadMs,
+    },
+    dailyLimits: {
+      markets: source("MARKETS_PER_DAY_MAX").dailyLimits.markets,
+      shareLinks: source("SHARE_LINKS_PER_DAY_MAX").dailyLimits.shareLinks,
     },
     autoClose: { enabled: startup.autoClose.enabled, intervalMs: source("AUTO_CLOSE_INTERVAL_MS").autoClose.intervalMs },
   };

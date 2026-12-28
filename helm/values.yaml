@@ -114,6 +114,11 @@ runtime:
   MARKET_FUNDING_MAX: "100000"
   # A new market closes at least this long from now (5 minutes).
   MARKET_MIN_LEAD_MS: "300000"
+  # New markets of one organization, and new share links of one person to all markets together, in any 24 hours, 1 to
+  # 1000000. They bound what one user can put on the disk and into the event stream, which all organizations share. A
+  # load test needs higher ones.
+  MARKETS_PER_DAY_MAX: "50"
+  SHARE_LINKS_PER_DAY_MAX: "50"
   # Open markets whose close time has passed are closed by the service. "false" switches that off, and so does any
   # other value than "true". The interval is the pause between two runs, 1000 to 3600000 ms.
   AUTO_CLOSE_ENABLED: "true"

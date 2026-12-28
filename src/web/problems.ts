@@ -1,6 +1,6 @@
 import { STATUS_CODES } from "node:http";
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { Unavailable, UseCaseError } from "../usecases/errors.js";
+import { DailyLimitReached, Unavailable, UseCaseError } from "../usecases/errors.js";
 import type { FieldError, UseCaseErrorKind } from "../usecases/errors.js";
 
 // Problem details (RFC 9457). This file is the only place where a use-case failure becomes an HTTP status.
@@ -60,6 +60,7 @@ const STATUS_OF_KIND: Readonly<Record<UseCaseErrorKind, number>> = {
   forbidden: 403,
   not_found: 404,
   conflict: 409,
+  too_many: 429,
   bad_gateway: 502,
   unavailable: 503,
 };
@@ -109,8 +110,8 @@ function outcomeOfUseCaseError(request: FastifyRequest, error: UseCaseError): Ou
   const status = STATUS_OF_KIND[error.kind];
   const base = describe(request, status, error.code, error.message, [...error.fields]);
   const problem = { ...base, ...error.extensions };
-  // A client that gets 503 is always told when to try again.
-  return error instanceof Unavailable ? { problem, headers: { "retry-after": String(error.retryAfterSeconds) } } : { problem };
+  // A client that gets 429 or 503 is always told when to try again.
+  return error instanceof DailyLimitReached || error instanceof Unavailable ? { problem, headers: { "retry-after": String(error.retryAfterSeconds) } } : { problem };
 }
 
 function outcomeOfOtherError(request: FastifyRequest, error: FastifyError, isUnavailable: (error: unknown) => boolean): Outcome {

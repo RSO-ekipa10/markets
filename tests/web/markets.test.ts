@@ -163,6 +163,20 @@ describe("POST /v1/markets", () => {
     expectContract(COLLECTION, "POST", answer);
   });
 
+  it("answers 429 market_limit_reached with Retry-After when the organization has made as many as a day allows", async () => {
+    h.core.rules.set({ ...h.core.rules.get(), dailyLimits: { markets: 1, shareLinks: 1 } });
+    expect((await createMarket(validMarket(h))).status).toBe(201);
+    h.core.clock.advanceMs(3_600_000);
+
+    const answer = await createMarket(validMarket(h), asAdmin("admin-7"));
+
+    expect(answer.status).toBe(429);
+    expect(answer.headers["retry-after"]).toBe(String(23 * 3600));
+    expect(answer.body).toMatchObject({ type: "urn:chance:problem:market-limit-reached", title: "Too Many Requests", code: "market_limit_reached" });
+    expectContract(COLLECTION, "POST", answer);
+    expect(storedMarkets()).toHaveLength(1);
+  });
+
   it("applies the funding bounds that are in force when the request arrives", async () => {
     h.core.rules.set({ ...h.core.rules.get(), marketRules: { fundingMin: 10, fundingMax: 50, minLeadMs: 60_000 } });
 

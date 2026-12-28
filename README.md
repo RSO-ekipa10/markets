@@ -14,7 +14,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 | `POST /v1/markets/{id}/open` | tenant admin, the creator | Fund and open a draft market: `200` when it is open, `202` while the funding outcome is unknown and the market stays `opening`, `400` once its close time has passed |
 | `POST /v1/markets/{id}/close` | tenant admin | Close an open market (the service does so itself at its close time) |
 | `POST /v1/markets/{id}/resolve` | tenant admin | Resolve a closed market with `{"outcome": "YES"}`, `{"outcome": "NO"}` or `{"outcome": "INVALID"}` |
-| `POST /v1/markets/{id}/share-links` | trader, tenant admin, as the market's policy says | Make a share link; `201` shows its token, this once. `409` (`too_many_share_links`) when the caller has 20 active links to the market already, or has made 50 in the last 24 hours |
+| `POST /v1/markets/{id}/share-links` | trader, tenant admin, as the market's policy says | Make a share link; `201` shows its token, this once. `409` (`too_many_share_links`) when the caller has 20 active links to the market already, `429` (`share_link_limit_reached`) when the caller has made 50 in the last 24 hours, to all markets together |
 | `GET /v1/markets/{id}/share-links?limit=&cursor=` | trader, tenant admin | The market's links, newest first, without their tokens. A trader sees the own ones only |
 | `DELETE /v1/markets/{id}/share-links/{linkId}` | tenant admin, the trader who made it | Revoke a link (`204`, also when it is revoked already) |
 | `POST /v1/shared-markets/lookup` | anyone with a link, signed in or not | The market behind a link's token and what the caller can do next |
@@ -31,6 +31,7 @@ Status codes worth knowing:
 - `503` with `Retry-After` means the request cannot be served right now and may be repeated, except that creating a market or a share link needs a look first after `database_unavailable` (see below): the identity provider's signing keys cannot be fetched (`identity_provider_unavailable`), the caller's tenant is not registered in this service yet (`tenant_not_ready`), when opening a market, trading cannot be called and nothing was sent (`trading_unavailable`), or the database is down, starting, has no free connection or rolled the request back after a deadlock (`database_unavailable`).
 - `database_unavailable` comes after 3 seconds without a connection, or after 5 seconds of one statement, waits for a lock included. PostgreSQL ends such a statement itself; when it says nothing at all (it hangs, or the network is gone), the service gives up a second later and closes the connection.
 - After `database_unavailable` a change may have been made all the same, when only the answer of the commit was lost. List the markets or the links before creating again: a market created twice is two drafts, and a share link created twice is two links. An opening is safe to repeat, because the retry worker finishes it and every funding call for a market carries the same idempotency key.
+- `429` with `Retry-After` means that as many were made in the last 24 hours as `MARKETS_PER_DAY_MAX` (`market_limit_reached`, for each organization) or `SHARE_LINKS_PER_DAY_MAX` (`share_link_limit_reached`, for each person, over all organizations) allows. All organizations share the disk and the event stream, so what one user can add to them is bounded. Whatever became of a market or a link, it counts, so closing or revoking makes no room. The count is taken in the transaction of the change, under a lock for that organization or person, so it also holds for requests at the same time in two Pods.
 - `409` with `insufficient_credits` and `502` with `funding_rejected` answer an opening that was refused; the market is back in `draft` in both cases.
 - `400` also for an unknown field in a body and for a `cursor` this service did not issue.
 
@@ -57,7 +58,7 @@ Joining is the tenants service's business. It asks the internal endpoint with a 
 The markets of an organization are in a schema of their own. The share links of all organizations are in one table, `shared.share_links`, so a query that forgets its organization would reach everybody's. Two things have to fail before that happens:
 
 1. The queries name the organization, which comes from the checked token, or the hash of a link's token.
-2. PostgreSQL checks it again with row-level security (`migrations/shared/005_share_link_policies.sql`). Every statement on the table says what it is about: the links of one organization, the one link of a token (to read only), or the links that ended before a moment (for the cleanup). Without that it finds nothing and may write nothing. It holds until the end of the transaction, so a pooled connection takes none of it along.
+2. PostgreSQL checks it again with row-level security (`migrations/shared/005_share_link_policies.sql`, `008_share_links_of_a_person.sql`). Every statement on the table says what it is about: the links of one organization, the one link of a token (to read only), the links that ended before a moment (for the cleanup), or the links one person made (to read only, for the daily limit). Without that it finds nothing and may write nothing. It holds until the end of the transaction, so a pooled connection takes none of it along.
 
 Opening a link costs no more round trips than without the second lock, as the scope and the query are one statement. Making or revoking one costs one more.
 
@@ -125,7 +126,7 @@ When the outcome of the call is unknown (a timeout, a network error, a server er
 
 ## Configuration
 
-Settings are read once at startup, except the six marked **runtime**, which can also change later (see "Runtime configuration"). A bad value stops the process and names every problem; the value itself is never printed. `APP_ENV=local` is the only mode that may leave out the settings marked required.
+Settings are read once at startup, except the eight marked **runtime**, which can also change later (see "Runtime configuration"). A bad value stops the process and names every problem; the value itself is never printed. `APP_ENV=local` is the only mode that may leave out the settings marked required.
 
 The secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`) come from files in the cluster (ADR-064, see "Delivery"). With `SECRETS_DIR` set, every file in that directory is a setting: its name is the variable, its content the value, without a line break at the end. The files are read at startup only, and a directory or a file that cannot be read stops the process. [`src/secret-files.ts`](src/secret-files.ts) is the same in every Node service of the platform.
 
@@ -151,6 +152,8 @@ The secret settings (`DATABASE_URL` and `MARKETS_CLIENT_SECRET`) come from files
 | `MARKET_FUNDING_MIN` | `100` | **runtime.** Smallest funding amount of a market, in credits (1 to 1000000, not above the maximum). |
 | `MARKET_FUNDING_MAX` | `100000` | **runtime.** Largest funding amount (1 to 1000000). |
 | `MARKET_MIN_LEAD_MS` | `300000` | **runtime.** How far ahead of now a new market's close time must lie (0 to one week). |
+| `MARKETS_PER_DAY_MAX` | `50` | **runtime.** New markets of one organization in any 24 hours, 1 to 1000000. A load test needs more. |
+| `SHARE_LINKS_PER_DAY_MAX` | `50` | **runtime.** New share links of one person in any 24 hours, to all markets together, 1 to 1000000. |
 | `AUTO_CLOSE_ENABLED` | `true` | **runtime.** The kill switch of the automatic close. `false` closes nothing, and so does any other value than `true`; at startup such a value in the environment stops the service. |
 | `AUTO_CLOSE_INTERVAL_MS` | `15000` | **runtime.** The pause between two runs of the automatic close, 1000 to 3600000. |
 | `DATABASE_URL` | required (local: none) | PostgreSQL connection string with its login, `postgres://` or `postgresql://`. It comes from the Secret and never from `env`; it is not printed. Only `APP_ENV=local` may leave it out, and the data then stays in memory. |
@@ -175,7 +178,7 @@ With `APP_ENV=local` the token settings default to a Keycloak on port 8081 (`AUT
 
 ### Runtime configuration
 
-Six keys change without a restart: `LOG_LEVEL`, `MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX`, `MARKET_MIN_LEAD_MS`, `AUTO_CLOSE_ENABLED` and `AUTO_CLOSE_INTERVAL_MS`. Their value comes from the defaults, then the file `RUNTIME_CONFIG_FILE`, then the environment, and the last one that sets a key wins (ADR-037). The file has `KEY=value` lines; blank lines and lines that start with `#` are skipped. It is read before the server listens and then every `RUNTIME_CONFIG_POLL_MS`, and applied when its content has changed. New market rules hold from the next request on; existing markets keep what they were created with.
+Eight keys change without a restart: `LOG_LEVEL`, `MARKET_FUNDING_MIN`, `MARKET_FUNDING_MAX`, `MARKET_MIN_LEAD_MS`, `MARKETS_PER_DAY_MAX`, `SHARE_LINKS_PER_DAY_MAX`, `AUTO_CLOSE_ENABLED` and `AUTO_CLOSE_INTERVAL_MS`. Their value comes from the defaults, then the file `RUNTIME_CONFIG_FILE`, then the environment, and the last one that sets a key wins (ADR-037). The file has `KEY=value` lines; blank lines and lines that start with `#` are skipped. It is read before the server listens and then every `RUNTIME_CONFIG_POLL_MS`, and applied when its content has changed. New market rules hold from the next request on; existing markets keep what they were created with.
 
 - A key that is missing from the file has its startup value, so deleting a line undoes it.
 - A bad or empty value is logged as a warning and the value in force stays. The same goes for both funding bounds when the minimum would be above the maximum.
@@ -185,7 +188,7 @@ Six keys change without a restart: `LOG_LEVEL`, `MARKET_FUNDING_MIN`, `MARKET_FU
 - Any other line is logged and ignored.
 - A file that cannot be read changes nothing and is logged once.
 
-The chart writes its `runtime` values into the ConfigMap `markets-runtime` and mounts it as a directory. It is not part of the checksum that restarts the Pods, and the chart refuses the six keys in `env`, where they would switch the file off.
+The chart writes its `runtime` values into the ConfigMap `markets-runtime` and mounts it as a directory. It is not part of the checksum that restarts the Pods, and the chart refuses the eight keys in `env`, where they would switch the file off.
 
 #### Changing a runtime key in the cluster
 

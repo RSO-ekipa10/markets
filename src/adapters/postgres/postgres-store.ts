@@ -1,7 +1,6 @@
 import pg from "pg";
 import type { CloudEvent } from "../../domain/events.js";
 import type { Market, MarketStatus, Outcome } from "../../domain/market.js";
-import { LINK_DAY_MS } from "../../domain/share-link.js";
 import type { ShareLink } from "../../domain/share-link.js";
 import { parseSharing } from "../../domain/sharing.js";
 import type { LinkType } from "../../domain/sharing.js";
@@ -23,6 +22,7 @@ import type {
   TenantRepositories,
   TenantStore,
 } from "../../usecases/ports.js";
+import { DAY_MS } from "../retention.js";
 import { currentTraceparent } from "../tracing/events.js";
 import { whileLocked, withClient } from "./connection.js";
 import { MIGRATIONS_DIRS, MigrationLockTimeout, migrateTenantSchema, provisionTenantSchema } from "./migrate.js";
@@ -35,8 +35,10 @@ type Db = Pick<pg.Pool, "query">;
 /** Advisory lock that lets one relay at a time publish outbox rows. The migration lock (migrate.ts) is the number before. */
 export const OUTBOX_RELAY_LOCK_KEY = 727_002;
 
-/** First half of the advisory locks under which one person's links to one market are counted; the second is a hash of the two. */
+/** First half of the advisory locks under which one person's links are counted; the second is a hash of the person. */
 const SHARE_LINK_LOCK_CLASS = 727_003;
+/** The same for the new markets of one tenant. */
+const NEW_MARKET_LOCK_CLASS = 727_004;
 
 /** A stored error text is cut here, so a long message cannot bloat a row. */
 const ERROR_TEXT_LIMIT = 2000;
@@ -257,11 +259,28 @@ const marketOf = (row: MarketColumns): Market => ({
   sharing: parseSharing({ whoMayShare: row.sharing_who, linkTypes: row.sharing_link_types }),
 });
 
-function marketsOver(db: Db, tenantId: string): MarketRepository {
+/** The lowest UUIDv7 of the millisecond after `moment`: ids are made with the row, so the primary key also orders by age. */
+function firstIdAfter(moment: Date): string {
+  const time = (moment.getTime() + 1).toString(16).padStart(12, "0");
+  return `${time.slice(0, 8)}-${time.slice(8)}-0000-0000-000000000000`;
+}
+
+function marketsOver({ db, withinTransaction }: Ground, tenantId: string): MarketRepository {
   const table = `${tenantSchemaIdentifier(tenantId)}.markets`;
   return {
     async insert(market) {
       await db.query(`INSERT INTO ${table} (${SELECT_LIST}) VALUES (${PLACEHOLDERS})`, valuesOf(market));
+    },
+    async roomAfter(max, now) {
+      if (!withinTransaction) throw new Error("New markets are counted inside a transaction only");
+      // A statement of its own: the count below sees what was committed while this one waited.
+      await db.query("SELECT pg_advisory_xact_lock($1, hashtext($2))", [NEW_MARKET_LOCK_CLASS, tenantId]);
+      const found = await db.query<{ created_at: Date }>(`SELECT created_at FROM ${table} WHERE id >= $1 ORDER BY id DESC LIMIT 1 OFFSET $2`, [
+        firstIdAfter(new Date(now.getTime() - DAY_MS)),
+        max - 1,
+      ]);
+      const leaving = found.rows[0];
+      return leaving === undefined ? null : new Date(leaving.created_at.getTime() + DAY_MS);
     },
     async findById(id, options) {
       // Something that is no UUID is no id; asking would only make the driver raise a type error.
@@ -330,27 +349,29 @@ const shareLinkOf = (row: ShareLinkColumns): ShareLink => ({
 });
 
 /**
- * What a statement is about: the links of a tenant, the one link of a token, or the links that ended before a moment.
- * One table holds the links of all tenants, so PostgreSQL holds a statement to its scope, whatever its conditions say
- * (migrations/shared/005_share_link_policies.sql). Without a scope it finds nothing.
+ * What a statement is about: the links of a tenant, the one link of a token, the links that ended before a moment, or
+ * those that one person made. One table holds the links of all tenants, so PostgreSQL holds a statement to its scope,
+ * whatever its conditions say (migrations/shared/005_share_link_policies.sql and 008_share_links_of_a_person.sql).
+ * Without a scope it finds nothing.
  */
-type LinkScope = { tenantId: string } | { tokenHash: string } | { endedBefore: Date };
+type LinkScope = { tenantId: string } | { tokenHash: string } | { endedBefore: Date } | { madeBy: string };
 
-/** Sets the scope from the three values at $first. They last until the end of the transaction. */
+/** Sets the scope from the four values at $first. They last until the end of the transaction. */
 const enterScope = (first: number): string =>
-  `set_config('app.tenant_id', $${first}, true), set_config('app.share_token_hash', $${first + 1}, true), set_config('app.links_ended_before', $${first + 2}, true)`;
+  `set_config('app.tenant_id', $${first}, true), set_config('app.share_token_hash', $${first + 1}, true), set_config('app.links_ended_before', $${first + 2}, true), set_config('app.share_links_made_by', $${first + 3}, true)`;
 
-/** Always all three, so that nothing stays of a scope that the same transaction was in before. */
+/** Always all four, so that nothing stays of a scope that the same transaction was in before. */
 const valuesOfScope = (scope: LinkScope): string[] => [
   "tenantId" in scope ? scope.tenantId : "",
   "tokenHash" in scope ? scope.tokenHash : "",
   "endedBefore" in scope ? scope.endedBefore.toISOString() : "",
+  "madeBy" in scope ? scope.madeBy : "",
 ];
 
 /** The only way to the table: no statement on it goes out without a scope. */
 type LinkTable = {
-  /** The links that match, newest first. `condition` is what follows WHERE, a LIMIT included. */
-  read(scope: LinkScope, condition: string, values: unknown[]): Promise<ShareLink[]>;
+  /** The links that match, newest first, without the first `skip`. `condition` is what follows WHERE, a LIMIT included. */
+  read(scope: LinkScope, condition: string, values: unknown[], skip?: number): Promise<ShareLink[]>;
   /** Runs an INSERT, UPDATE or DELETE and returns how many rows it changed. */
   write(scope: LinkScope, statement: string, values: unknown[]): Promise<number>;
 };
@@ -360,18 +381,18 @@ type Atomically = <T>(work: (db: Db) => Promise<T>) => Promise<T>;
 
 function linkTableOver(db: Db, atomically: Atomically): LinkTable {
   return {
-    async read(scope, condition, values) {
+    async read(scope, condition, values, skip = 0) {
       // Scope and rows in one statement, so opening a link takes no more round trips than without the policies. That is
       // only right if the scope is set before the first row is checked, and SQL promises no order: with set_config simply
       // next to the table, PostgreSQL reads the table first and finds nothing. A LATERAL subquery that uses a column of
       // the other side cannot run before it has that row, and OFFSET keeps the planner from merging the two.
       const found = await db.query<ShareLinkColumns>(
-        `WITH scope AS MATERIALIZED (SELECT concat(${enterScope(values.length + 1)}) IS NOT NULL AS entered)
+        `WITH scope AS MATERIALIZED (SELECT concat(${enterScope(values.length + 2)}) IS NOT NULL AS entered)
          SELECT link.* FROM scope CROSS JOIN LATERAL (
-                  SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links WHERE scope.entered AND ${condition} OFFSET 0
+                  SELECT ${SHARE_LINK_COLUMNS} FROM shared.share_links WHERE scope.entered AND ${condition} OFFSET $${values.length + 1}
                 ) AS link
           ORDER BY link.id DESC`,
-        [...values, ...valuesOfScope(scope)],
+        [...values, skip, ...valuesOfScope(scope)],
       );
       return found.rows.map(shareLinkOf);
     },
@@ -400,7 +421,7 @@ function shareLinkIndexOver(links: LinkTable): ShareLinkIndex {
   };
 }
 
-/** Every statement here names the tenant, always as $1, and is in the scope of that tenant besides. */
+/** Every statement here but the count of a day names the tenant, always as $1, and is in the scope of that tenant besides. */
 function shareLinksOver({ db, withinTransaction, atomically }: Ground, tenantId: string): ShareLinkRepository {
   const links = linkTableOver(db, atomically);
   return {
@@ -416,20 +437,22 @@ function shareLinksOver({ db, withinTransaction, atomically }: Ground, tenantId:
     async exceededLimit({ marketId, createdBy, createdAt }, limits) {
       if (!withinTransaction) throw new Error("Share links are counted inside a transaction only");
       // A statement of its own: the counts below see what was committed while this one waited.
-      await db.query("SELECT pg_advisory_xact_lock($1, hashtext($2))", [SHARE_LINK_LOCK_CLASS, `${tenantId}/${marketId}/${createdBy}`]);
+      await db.query("SELECT pg_advisory_xact_lock($1, hashtext($2))", [SHARE_LINK_LOCK_CLASS, createdBy]);
       const active = await links.read(
         { tenantId },
         `tenant_id = $1 AND market_id = $2 AND created_by = $3 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $4) LIMIT $5`,
         [tenantId, marketId, createdBy, createdAt, limits.active],
       );
-      if (active.length >= limits.active) return "active";
+      if (active.length >= limits.active) return { limit: "active" };
       // Ended links stay for 30 days (LINK_KEPT_AFTER_END_MS), so all of the last day are still there.
-      const recent = await links.read(
-        { tenantId },
-        "tenant_id = $1 AND market_id = $2 AND created_by = $3 AND created_at > $4 LIMIT $5",
-        [tenantId, marketId, createdBy, new Date(createdAt.getTime() - LINK_DAY_MS), limits.lastDay],
+      // Of all tenants, or a second organization would double the limit.
+      const [leaving] = await links.read(
+        { madeBy: createdBy },
+        "created_by = $1 AND created_at > $2 ORDER BY created_at DESC LIMIT 1",
+        [createdBy, new Date(createdAt.getTime() - DAY_MS)],
+        limits.lastDay - 1,
       );
-      return recent.length >= limits.lastDay ? "lastDay" : null;
+      return leaving === undefined ? null : { limit: "lastDay", roomAt: new Date(leaving.createdAt.getTime() + DAY_MS) };
     },
     async findById(id) {
       if (!UUID.test(id)) return null;
@@ -470,7 +493,7 @@ function sharedOver({ db, withinTransaction, atomically }: Ground, logger: Logge
 }
 
 function tenantOver(ground: Ground, tenantId: string, logger: Logger): TenantRepositories {
-  return { ...sharedOver(ground, logger), markets: marketsOver(ground.db, tenantId), shareLinks: shareLinksOver(ground, tenantId) };
+  return { ...sharedOver(ground, logger), markets: marketsOver(ground, tenantId), shareLinks: shareLinksOver(ground, tenantId) };
 }
 
 export class PostgresStore implements Store {

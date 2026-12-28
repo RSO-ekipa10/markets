@@ -52,7 +52,7 @@ export function createCore({ autoProvision = false, fundingMode = "funded" }: Co
     openMarket: new OpenMarket(shared, finishOpening),
     closeMarket: new CloseMarket(shared),
     resolveMarket: new ResolveMarket(shared),
-    createShareLink: new CreateShareLink({ ...shared, tokens: randomShareTokens }),
+    createShareLink: new CreateShareLink({ ...shared, tokens: randomShareTokens }, rules),
     listShareLinks: new ListShareLinks(shared),
     revokeShareLink: new RevokeShareLink(shared),
     lookupSharedMarket: new LookupSharedMarket(shared),

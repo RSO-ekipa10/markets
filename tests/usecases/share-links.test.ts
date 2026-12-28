@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { hashShareToken, newShareLink } from "../../src/domain/share-link.js";
+import type { Market } from "../../src/domain/market.js";
 import type { LinkType, WhoMayShare } from "../../src/domain/sharing.js";
 import { CreateShareLink } from "../../src/usecases/create-share-link.js";
 import { RevokeShareLink } from "../../src/usecases/revoke-share-link.js";
@@ -53,7 +54,7 @@ describe("CreateShareLink", () => {
   it("writes the event together with the link: when the outbox fails there is no link either", async () => {
     const core = await createCore();
     const market = await createSharedMarket(core);
-    const failing = new CreateShareLink({ ...core.deps, store: failingOutboxFor(core.store, market.id), tokens: randomShareTokens });
+    const failing = new CreateShareLink({ ...core.deps, store: failingOutboxFor(core.store, market.id), tokens: randomShareTokens }, core.rules);
 
     await expect(failing.execute({ actor: tenantAdmin(), marketId: market.id, type: "everyone" })).rejects.toThrow("store error");
     expect(linksIn(core)).toEqual([]);
@@ -148,28 +149,52 @@ describe("CreateShareLink", () => {
     await expect(share(core, market, trader())).rejects.toMatchObject(tooMany);
   });
 
-  it("lets one person make and revoke 50 links to a market in 24 hours, and the next once the first is a day old", async () => {
+  it("lets one person make and revoke 50 links in 24 hours, to whatever markets, and the next once the first is a day old", async () => {
     const core = await createCore();
-    const market = await createSharedMarket(core);
-    const round = async () => revoke(core, market.id, (await share(core, market, trader())).link.id, trader());
+    const markets = [await createSharedMarket(core), await createSharedMarket(core), await createSharedMarket(core)];
+    const [market] = markets as [Market, ...Market[]];
+    let made = 0;
+    const round = async () => {
+      const target = markets[made % markets.length] ?? market;
+      const { link } = await share(core, target, trader());
+      made += 1;
+      await revoke(core, target.id, link.id, trader());
+    };
     await round();
     const firstMadeAt = core.clock.now().getTime();
     for (let n = 2; n <= 50; n += 1) await round();
 
-    const refused = { kind: "conflict", code: "too_many_share_links", message: "You have made 50 links to this market in the last 24 hours; try again later" };
-    await expect(round()).rejects.toMatchObject(refused);
+    const refused = { kind: "too_many", code: "share_link_limit_reached", message: "You have made 50 share links in the last 24 hours; try again later" };
+    for (const target of markets) await expect(share(core, target, trader())).rejects.toMatchObject(refused);
     expect(linksIn(core)).toHaveLength(50);
     expect(linkEventsIn(core)).toHaveLength(100);
     await expect(share(core, market, tenantAdmin())).resolves.toBeDefined();
 
     // share() moves the clock on by a millisecond before it asks.
     core.clock.advanceMs(firstMadeAt + DAY_MS - core.clock.now().getTime() - 2);
-    await expect(round()).rejects.toMatchObject(refused);
+    await expect(round()).rejects.toMatchObject({ ...refused, retryAfterSeconds: 1 });
     await round();
     await expect(share(core, market, trader())).resolves.toBeDefined();
   });
 
-  it("counts the links of each person and each market apart", async () => {
+  it("counts the links a person makes in another organization too, and says after how many seconds there is room", async () => {
+    const core = await createCore();
+    core.rules.limits = { ...core.rules.limits, shareLinks: 2 };
+    const market = await createSharedMarket(core);
+    const elsewhere = await createSharedMarket(core, tenantAdmin("admin-1", TENANT_B));
+    await share(core, market, trader());
+    core.clock.advanceMs(3_600_000);
+    await share(core, elsewhere, trader("trader-1", TENANT_B));
+
+    core.clock.advanceMs(3_600_000);
+    // Two hours after the first one; share() adds some milliseconds, which round up to the same second.
+    const refusal = { code: "share_link_limit_reached", retryAfterSeconds: 22 * 3600 };
+    await expect(share(core, market, trader())).rejects.toMatchObject(refusal);
+    await expect(share(core, elsewhere, trader("trader-1", TENANT_B))).rejects.toMatchObject(refusal);
+    await expect(share(core, market, trader("trader-2"))).resolves.toBeDefined();
+  });
+
+  it("counts the active links of each person and each market apart", async () => {
     const core = await createCore();
     const [market, other] = [await createSharedMarket(core), await createSharedMarket(core)];
     for (let n = 1; n <= 20; n += 1) await share(core, market, trader());

@@ -1,4 +1,3 @@
-import { createRemoteJWKSet } from "jose";
 import type pg from "pg";
 import { AutoCloseWorker, traceClose } from "./adapters/auto-close/worker.js";
 import { FakeFundingClient } from "./adapters/memory/fake-funding-client.js";
@@ -44,6 +43,7 @@ import { RetryOpening } from "./usecases/retry-opening.js";
 import { RevokeShareLink } from "./usecases/revoke-share-link.js";
 import { buildApp } from "./web/app.js";
 import { tenantOfRequest } from "./web/auth.js";
+import { signingKeys } from "./web/signing-keys.js";
 
 const MIGRATION_ATTEMPTS = 20;
 const MIGRATION_PAUSE_MS = 3000;
@@ -192,7 +192,9 @@ async function main(): Promise<void> {
       admitShareLink: new AdmitShareLink(deps),
     },
     auth: {
-      getKey: createRemoteJWKSet(new URL(auth.jwksUrl), { timeoutDuration: 3000 }),
+      getKey: signingKeys(new URL(auth.jwksUrl), {
+        onStale: (error) => logger.warn({ err: error }, "The signing keys cannot be fetched again; the last ones stand in"),
+      }),
       issuer: auth.issuer,
       audience: auth.audience,
       rolesClaim: auth.rolesClaim,

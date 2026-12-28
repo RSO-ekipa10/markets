@@ -617,7 +617,13 @@ export function createMigrationPool(connectionString: string, logger: Logger = q
   return logging(new pg.Pool({ connectionString, max: 1, connectionTimeoutMillis: 3000 }), logger);
 }
 
+/**
+ * An "error" event of a connection that nobody listens to ends the process. The pool stops listening when it hands a
+ * connection out, a moment before the borrower begins, and its own query() listens to one event only. So each connection
+ * gets a listener for good; the statement under way fails all the same, which is where the error is handled.
+ */
 function logging(pool: pg.Pool, logger: Logger): pg.Pool {
+  pool.on("connect", (client) => client.on("error", () => undefined));
   pool.on("error", (error) => logger.warn({ err: error }, "An idle database connection failed"));
   return pool;
 }

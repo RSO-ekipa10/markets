@@ -139,6 +139,18 @@ describe("RuntimeConfigWatcher", () => {
     expect(logger.messages("error")).toEqual([expect.stringContaining("the automatic close is off")]);
   });
 
+  it("asks for a person once while that value stays wrong, and again when it is wrong anew", async () => {
+    const asked: unknown[] = [];
+    for (const content of ["AUTO_CLOSE_ENABLED=flase\n", "AUTO_CLOSE_ENABLED=flase\nLOG_LEVEL=warn\n", "AUTO_CLOSE_ENABLED=true\n", "AUTO_CLOSE_ENABLED=ture\n"]) {
+      await writeFile(file, content);
+      await watcher.checkNow();
+      asked.push(logger.lines.filter((line) => line.fields["needsPerson"] === true).length);
+    }
+
+    expect(asked).toEqual([1, 1, 1, 2]);
+    expect(logger.messages("error")).toHaveLength(3);
+  });
+
   it("keeps the settings while the file is missing, and logs that once per loss", async () => {
     expect(await watcher.checkNow()).toBe(false);
     expect(await watcher.checkNow()).toBe(false);

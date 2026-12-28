@@ -9,9 +9,12 @@ import type { FinishOpeningInput, FinishOpeningOutcome, FinishOpeningUseCase } f
 type Settling = Exclude<FundingResult, { kind: "unknown" }>;
 
 /** What to do with a funding answer: end the opening, or leave the market opening and ask again later. */
-type Decision = { action: "settle"; answer: Settling } | { action: "wait"; reason: string; minWaitMs: number; raiseAlert: boolean };
+type Decision = { action: "settle"; answer: Settling } | { action: "wait"; reason: string; minWaitMs: number; refusedWith: number | null };
 
-const waitAndAsk = (reason: string, minWaitMs = 0, raiseAlert = false): Decision => ({ action: "wait", reason, minWaitMs, raiseAlert });
+/** Trading refuses the service itself and not one market's request: the same cause for every market. */
+const refusesAuthentication = (status: number): boolean => status === 401 || status === 403;
+
+const waitAndAsk = (reason: string, minWaitMs = 0, refusedWith: number | null = null): Decision => ({ action: "wait", reason, minWaitMs, refusedWith });
 
 /**
  * Only the first call of an opening can show that nothing was taken. On a repeat, an earlier call may have been booked
@@ -22,8 +25,8 @@ function decide(reply: FundingResult, firstCall: boolean): Decision {
   if (reply.kind === "unknown") return waitAndAsk(reply.reason);
   if (firstCall) return { action: "settle", answer: reply };
   if (reply.kind === "not_sent") return waitAndAsk(reply.reason, reply.retryAfterSeconds * 1000);
-  if (reply.kind === "rejected" && (reply.status === 401 || reply.status === 403)) {
-    return waitAndAsk(`trading refused the authentication of a repeat (${reply.status}); an earlier call may have been booked`, 0, true);
+  if (reply.kind === "rejected" && refusesAuthentication(reply.status)) {
+    return waitAndAsk(`trading refused the authentication of a repeat (${reply.status}); an earlier call may have been booked`, 0, reply.status);
   }
   return { action: "settle", answer: reply };
 }
@@ -39,6 +42,9 @@ function decide(reply: FundingResult, firstCall: boolean): Decision {
  * transaction.
  */
 export class FinishOpening implements FinishOpeningUseCase {
+  /** The refusals of trading, by status, for which this process has asked for a person already. */
+  private readonly reported = new Set<string>();
+
   constructor(private readonly deps: OpeningDeps) {}
 
   async execute(input: FinishOpeningInput): Promise<FinishOpeningOutcome> {
@@ -53,6 +59,7 @@ export class FinishOpening implements FinishOpeningUseCase {
       { marketId, tenantId, creatorId: market.createdBy, amount: market.fundingAmount },
       fundingIdempotencyKey(marketId),
     );
+    this.forgetMendedRefusal(reply);
     // The call may have taken seconds, so the settlement is stamped with the time after it.
     const now = this.deps.clock.now();
     const decision = decide(reply, input.firstCall);
@@ -78,6 +85,20 @@ export class FinishOpening implements FinishOpeningUseCase {
     return { over: false, tenant, market };
   }
 
+  /** The field that asks for a person, once per cause: many markets and many attempts can meet the same one. */
+  private askOnce(status: number): { needsPerson?: true } {
+    const cause = refusesAuthentication(status) ? "authentication" : String(status);
+    if (this.reported.has(cause)) return {};
+    this.reported.add(cause);
+    return { needsPerson: true };
+  }
+
+  /** An answer about the request itself shows that trading accepts the service again. */
+  private forgetMendedRefusal(reply: FundingResult): void {
+    const accepted = reply.kind === "funded" || reply.kind === "insufficient_credits" || (reply.kind === "rejected" && !refusesAuthentication(reply.status));
+    if (accepted) this.reported.delete("authentication");
+  }
+
   /** The funding outcome is unknown: the market stays opening and its row is rescheduled further out each time. */
   private async postpone(market: Market, input: FinishOpeningInput, decision: Extract<Decision, { action: "wait" }>, now: Date, logFields: object): Promise<FinishOpeningOutcome> {
     const { store, logger } = this.deps;
@@ -85,8 +106,8 @@ export class FinishOpening implements FinishOpeningUseCase {
     const retryAt = new Date(now.getTime() + Math.max(openingRetryDelayMs(attempts), decision.minWaitMs));
     await store.repositories.pendingOpenings.reschedule(input.tenantId, input.marketId, retryAt, decision.reason);
     const details = { ...logFields, attempts, retryAt: retryAt.toISOString(), reason: decision.reason };
-    if (decision.raiseAlert) {
-      logger.error(details, "Trading refused the authentication of a repeated funding call; the market stays opening (check the service token and trading's setup)");
+    if (decision.refusedWith !== null) {
+      logger.error({ ...details, ...this.askOnce(decision.refusedWith) }, "Trading refused the authentication of a repeated funding call; the market stays opening (check the service token and trading's setup)");
     } else {
       logger.warn(details, "Funding outcome unknown; the market stays opening and will be tried again");
     }
@@ -130,7 +151,7 @@ export class FinishOpening implements FinishOpeningUseCase {
         return { kind: "insufficient_credits", market: next };
       case "rejected":
         // The request itself was refused (a contract or configuration fault), not the credits, so this one is an alert.
-        logger.error({ ...logFields, status: answer.status, detail: answer.detail }, "Trading refused the funding request; the market is back in draft");
+        logger.error({ ...logFields, status: answer.status, detail: answer.detail, ...this.askOnce(answer.status) }, "Trading refused the funding request; the market is back in draft");
         return { kind: "rejected", market: next, status: answer.status };
       case "not_sent":
         logger.warn({ ...logFields, reason: answer.reason }, "Nothing was sent to trading; the market is back in draft");

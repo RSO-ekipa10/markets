@@ -2,11 +2,11 @@ import { readFile } from "node:fs/promises";
 import { parseRuntimeFile } from "../config.js";
 import type { AutoCloseSettings, RuntimeSettings } from "../config.js";
 import type { MarketRules } from "../domain/market.js";
-import type { Logger, MarketRulesSource } from "../usecases/ports.js";
+import type { DailyLimits, DailyLimitsSource, Logger, MarketRulesSource } from "../usecases/ports.js";
 import { Poller } from "./poller.js";
 
-/** The settings in force. Use cases ask it for the market rules on every request, so a change applies at once. */
-export class RuntimeSettingsHolder implements MarketRulesSource {
+/** The settings in force. Use cases ask it for the market rules and the daily limits on every request, so a change applies at once. */
+export class RuntimeSettingsHolder implements MarketRulesSource, DailyLimitsSource {
   #settings: RuntimeSettings;
 
   // Copies on the way in, so the caller's object (the defaults, for one) stays untouched.
@@ -24,6 +24,10 @@ export class RuntimeSettingsHolder implements MarketRulesSource {
 
   current(): MarketRules {
     return this.#settings.marketRules;
+  }
+
+  dailyLimits(): DailyLimits {
+    return this.#settings.dailyLimits;
   }
 
   autoClose(): AutoCloseSettings {

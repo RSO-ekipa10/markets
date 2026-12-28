@@ -2,8 +2,9 @@ import { DomainError } from "../domain/errors.js";
 import type { DomainErrorCode } from "../domain/errors.js";
 
 // What a use case can fail with. Nothing here knows about HTTP: src/web alone maps a kind to a status (validation 400,
-// forbidden 403, not_found 404, conflict 409, bad_gateway 502, unavailable 503 with Retry-After).
-export type UseCaseErrorKind = "validation" | "forbidden" | "not_found" | "conflict" | "bad_gateway" | "unavailable";
+// forbidden 403, not_found 404, conflict 409, too_many 429 with Retry-After, bad_gateway 502, unavailable 503 with
+// Retry-After).
+export type UseCaseErrorKind = "validation" | "forbidden" | "not_found" | "conflict" | "too_many" | "bad_gateway" | "unavailable";
 
 /** One rejected request field and the reason. */
 export interface FieldError {
@@ -91,6 +92,16 @@ export class Conflict extends UseCaseError {
 
 /** A conflict with the code invalid_state. */
 export const invalidState = (message: string): Conflict => new Conflict("invalid_state", message);
+
+/** As many as a day allows were made already. Nothing was stored, and there is room again after `retryAfterSeconds` (429). */
+export class DailyLimitReached extends UseCaseError {
+  readonly retryAfterSeconds: number;
+
+  constructor(code: string, message: string, wait: { now: Date; roomAt: Date }) {
+    super({ kind: "too_many", code }, message);
+    this.retryAfterSeconds = Math.max(1, Math.ceil((wait.roomAt.getTime() - wait.now.getTime()) / 1000));
+  }
+}
 
 /** The creator cannot pay the funding; the market went back to draft. */
 export class InsufficientCredits extends UseCaseError {

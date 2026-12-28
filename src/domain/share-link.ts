@@ -12,9 +12,6 @@ export const SHARE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 export const MAX_LINK_EMAILS = 50;
 /** Active links one person may have to one market. Each one is an event for all services, and a row that stays for good unless it ends. */
 export const MAX_ACTIVE_LINKS = 20;
-/** Links one person may make to one market in 24 hours, ended ones included: otherwise revoking would make room without end. */
-export const MAX_LINKS_A_DAY = 50;
-export const LINK_DAY_MS = 24 * 3_600_000;
 /** The longest address a mail server takes (RFC 5321). */
 export const MAX_EMAIL_LENGTH = 254;
 /**

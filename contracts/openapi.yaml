@@ -49,6 +49,8 @@ info:
     Errors and headers
     - Errors are RFC 9457 `application/problem+json` documents with a stable `code`. The problem `type` is
       `urn:chance:problem:<code with dashes>`, for example `urn:chance:problem:insufficient-credits`.
+    - Creating a market and making a share link answer `429` with `Retry-After` when as many were made in the last 24
+      hours as the service allows (`market_limit_reached`, `share_link_limit_reached`).
     - Every authenticated endpoint can answer `503` with `Retry-After`. The causes are: the identity provider's
       signing keys cannot be fetched (`identity_provider_unavailable`), the caller's tenant is not yet set up in this
       service (`tenant_not_ready`), the service's database is out of reach or too busy (`database_unavailable`), and,
@@ -165,6 +167,7 @@ paths:
         `closeTime` has to be later than now plus the configured lead time (5 minutes by default) and no more than
         366 days ahead. `fundingAmount` is a whole number of credits inside the configured limits (100 to 100000 by
         default). `sharing` cannot be changed later. Fields that are not in the schema are rejected.
+        An organization can make 50 markets (the default) in 24 hours, whatever becomes of them.
       requestBody:
         required: true
         content:
@@ -232,6 +235,8 @@ paths:
           $ref: "#/components/responses/PayloadTooLarge"
         "415":
           $ref: "#/components/responses/UnsupportedMediaType"
+        "429":
+          $ref: "#/components/responses/DailyLimitReached"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/markets/{id}:
@@ -614,7 +619,7 @@ paths:
         Allowed for whomever the market's sharing policy names, with one of the link types it lists. The market has to be
         open, closed or resolved. The answer holds the token, which cannot be read again. ShareLinkCreated is published.
         One person can have 20 active links to a market; revoking one, or its expiry, makes room for the next.
-        One person can make 50 links to a market in 24 hours, ended ones included.
+        One person can make 50 links (the default) in 24 hours, to all markets together and ended ones included.
       parameters:
         - $ref: "#/components/parameters/MarketId"
       requestBody:
@@ -700,7 +705,7 @@ paths:
         "409":
           description: |
             The market's status does not allow it (code `invalid_state`), or the caller has 20 active links to this
-            market already or has made 50 in the last 24 hours (code `too_many_share_links`).
+            market already (code `too_many_share_links`).
           content:
             application/problem+json:
               schema:
@@ -728,6 +733,8 @@ paths:
           $ref: "#/components/responses/UriTooLong"
         "415":
           $ref: "#/components/responses/UnsupportedMediaType"
+        "429":
+          $ref: "#/components/responses/DailyLimitReached"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
     get:
@@ -1417,6 +1424,38 @@ components:
             detail: Unsupported Media Type
             instance: /v1/markets
             code: bad_request
+    DailyLimitReached:
+      description: |
+        As many were made in the last 24 hours as the service allows, and nothing was stored. There is room for one more
+        after the number of seconds in `Retry-After`. The `code` tells what was counted:
+        - `market_limit_reached`: the markets of the caller's organization.
+        - `share_link_limit_reached`: the share links the caller has made, to all markets together.
+      headers:
+        Retry-After:
+          description: Number of seconds to wait before trying again
+          schema:
+            type: integer
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            market_limit_reached:
+              value:
+                type: urn:chance:problem:market-limit-reached
+                title: Too Many Requests
+                status: 429
+                detail: This organization has made 50 markets in the last 24 hours; try again later
+                instance: /v1/markets
+                code: market_limit_reached
+            share_link_limit_reached:
+              value:
+                type: urn:chance:problem:share-link-limit-reached
+                title: Too Many Requests
+                status: 429
+                detail: You have made 50 share links in the last 24 hours; try again later
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/share-links
+                code: share_link_limit_reached
     ServiceUnavailable:
       description: |
         The service cannot answer now. Retry after the number of seconds in `Retry-After`. The `code` tells the cause:

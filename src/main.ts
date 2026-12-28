@@ -185,7 +185,7 @@ async function main(): Promise<void> {
       openMarket: new OpenMarket(deps, finishOpening),
       closeMarket: new CloseMarket(deps),
       resolveMarket: new ResolveMarket(deps),
-      createShareLink: new CreateShareLink({ ...deps, tokens: randomShareTokens }),
+      createShareLink: new CreateShareLink({ ...deps, tokens: randomShareTokens }, rules),
       listShareLinks: new ListShareLinks(deps),
       revokeShareLink: new RevokeShareLink(deps),
       lookupSharedMarket: new LookupSharedMarket(deps),

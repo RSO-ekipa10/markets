@@ -12,7 +12,7 @@ import { GetMarket } from "../../src/usecases/get-market.js";
 import { OpenMarket } from "../../src/usecases/open-market.js";
 import { CloseMarket } from "../../src/usecases/close-market.js";
 import { ResolveMarket } from "../../src/usecases/resolve-market.js";
-import type { Actor, FundingClient, MarketRulesSource, Store, TenantRepositories, TenantStore } from "../../src/usecases/ports.js";
+import type { Actor, DailyLimits, DailyLimitsSource, FundingClient, MarketRulesSource, Store, TenantRepositories, TenantStore } from "../../src/usecases/ports.js";
 import { AdmitShareLink } from "../../src/usecases/admit-share-link.js";
 import { CreateShareLink } from "../../src/usecases/create-share-link.js";
 import { ListShareLinks } from "../../src/usecases/list-share-links.js";
@@ -32,12 +32,18 @@ export { TENANT_A, TENANT_B };
 
 export const RULES: MarketRules = { fundingMin: 100, fundingMax: 100_000, minLeadMs: 5 * 60_000 };
 
-/** Market rules a test can swap while the "service" is running. */
-export class MutableRules implements MarketRulesSource {
+/** Market rules and daily limits a test can swap while the "service" is running. */
+export class MutableRules implements MarketRulesSource, DailyLimitsSource {
+  limits: DailyLimits = { markets: 50, shareLinks: 50 };
+
   constructor(public rules: MarketRules = RULES) {}
 
   current(): MarketRules {
     return this.rules;
+  }
+
+  dailyLimits(): DailyLimits {
+    return this.limits;
   }
 }
 
@@ -74,7 +80,7 @@ export async function createCore({ fundingMode = "funded", provision = true, fun
     retryOpening: new RetryOpening(finishOpening, logger),
     closeMarket: new CloseMarket(deps),
     resolveMarket: new ResolveMarket(deps),
-    createShareLink: new CreateShareLink({ ...deps, tokens: randomShareTokens }),
+    createShareLink: new CreateShareLink({ ...deps, tokens: randomShareTokens }, rules),
     listShareLinks: new ListShareLinks(deps),
     revokeShareLink: new RevokeShareLink(deps),
     lookupSharedMarket: new LookupSharedMarket(deps),

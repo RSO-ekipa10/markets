@@ -13,13 +13,14 @@ describe("RuntimeSettingsHolder", () => {
     const holder = new RuntimeSettingsHolder(DEFAULT_RUNTIME_SETTINGS);
     expect(holder.current()).toEqual(DEFAULT_RUNTIME_SETTINGS.marketRules);
 
-    const next: RuntimeSettings = { logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 0 }, autoClose: { enabled: false, intervalMs: 2000 } };
+    const next: RuntimeSettings = { logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 0 }, dailyLimits: { markets: 3, shareLinks: 4 }, autoClose: { enabled: false, intervalMs: 2000 } };
     holder.set(next);
     next.marketRules.fundingMax = 99;
 
-    expect(holder.get()).toEqual({ logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 0 }, autoClose: { enabled: false, intervalMs: 2000 } });
+    expect(holder.get()).toEqual({ logLevel: "debug", marketRules: { fundingMin: 1, fundingMax: 2, minLeadMs: 0 }, dailyLimits: { markets: 3, shareLinks: 4 }, autoClose: { enabled: false, intervalMs: 2000 } });
     expect(holder.autoClose()).toEqual({ enabled: false, intervalMs: 2000 });
     expect(holder.current()).toEqual({ fundingMin: 1, fundingMax: 2, minLeadMs: 0 });
+    expect(holder.dailyLimits()).toEqual({ markets: 3, shareLinks: 4 });
   });
 
   it("copies the startup settings, so the defaults cannot be changed through it", () => {

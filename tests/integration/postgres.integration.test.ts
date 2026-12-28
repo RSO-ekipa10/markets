@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import pg from "pg";
+import { v7 as uuidv7 } from "uuid";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { AutoCloseWorker } from "../../src/adapters/auto-close/worker.js";
 import { FakeFundingClient } from "../../src/adapters/memory/fake-funding-client.js";
@@ -44,6 +45,8 @@ import { failingOutboxFor } from "../usecases/core.js";
 const logger = new RecordingLogger();
 const now = new Date("2026-11-01T10:00:00.000Z");
 const RULES: MarketRules = { fundingMin: 100, fundingMax: 100_000, minLeadMs: 60_000 };
+const LIMITS = { current: () => RULES, dailyLimits: () => ({ markets: 50, shareLinks: 50 }) };
+const DAY_MS = 86_400_000;
 
 const T1 = "00000000-0000-7000-8000-000000000001";
 const T2 = "00000000-0000-7000-8000-000000000002";
@@ -52,7 +55,7 @@ const T4 = "00000000-0000-7000-8000-000000000004";
 const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 
 /** The files of migrations/shared and migrations/tenant. */
-const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql", "005_share_link_policies.sql", "006_outbox_traceparent.sql", "007_outbox_published_index.sql"];
+const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql", "005_share_link_policies.sql", "006_outbox_traceparent.sql", "007_outbox_published_index.sql", "008_share_links_of_a_person.sql"];
 const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql", "003_auto_close_index.sql", "004_invalid_outcome.sql"];
 /** The tenant files as they are, for folderWith. */
 const REAL_FILES = Object.fromEntries(TENANT_FILES.map((name) => [name, null]));
@@ -1094,7 +1097,7 @@ describe("the use cases over PostgreSQL", () => {
     return {
       clock,
       funding,
-      create: new CreateMarket(deps, { current: () => RULES }),
+      create: new CreateMarket(deps, LIMITS),
       open: new OpenMarket(deps, finishOpening),
       worker: () => new OpeningRetryWorker({ store, retry: new RetryOpening(finishOpening, logger), clock, logger, intervalMs: 50 }),
     };
@@ -1578,7 +1581,7 @@ describe("the store: share links", () => {
     // The statements of the version before are like that: during a rollout it finds no link and makes none.
     it.each<[string, Record<string, string>]>([
       ["no scope", {}],
-      ["the empty settings an earlier transaction leaves", { "app.tenant_id": "", "app.share_token_hash": "", "app.links_ended_before": "" }],
+      ["the empty settings an earlier transaction leaves", { "app.tenant_id": "", "app.share_token_hash": "", "app.links_ended_before": "", "app.share_links_made_by": "" }],
     ])("shows nothing and lets nothing be written with %s", async (_what, settings) => {
       expect(await under(settings, ALL)).toEqual([]);
       expect(await under(settings, "SELECT id FROM shared.share_links WHERE token_hash = $1", [active.one.tokenHash])).toEqual([]);
@@ -1609,6 +1612,15 @@ describe("the store: share links", () => {
       await expect(under(scope, INSERT_FOR, [T2])).rejects.toMatchObject(DENIED);
       // The hash of no link shows none.
       expect(await under({ "app.share_token_hash": hashShareToken("another token") }, ALL)).toEqual([]);
+    });
+
+    it("shows the links one person made in all tenants, to count them and to do nothing else with", async () => {
+      const scope = { "app.share_links_made_by": "admin-1" };
+      expect(await idsUnder(scope, ALL)).toEqual([...idsIn(active), ...idsIn(ended)].sort());
+      expect(await under({ "app.share_links_made_by": "admin-2" }, ALL)).toEqual([]);
+      expect(await under(scope, REVOKE_ALL)).toEqual([]);
+      expect(await under(scope, DELETE_ALL)).toEqual([]);
+      await expect(under(scope, INSERT_FOR, [T1])).rejects.toMatchObject(DENIED);
     });
 
     it("lets the cleanup delete the ended links of all tenants, and hides the others and their addresses from it", async () => {
@@ -1669,7 +1681,7 @@ describe("the store: share links", () => {
       const over = new PostgresStore(single, logger);
       const tenant = (await over.forTenant(T1))!;
       const left = async () =>
-        (await single.query("SELECT count(*)::int AS links, concat(current_setting('app.tenant_id', true), current_setting('app.share_token_hash', true), current_setting('app.links_ended_before', true)) AS scope FROM shared.share_links")).rows;
+        (await single.query("SELECT count(*)::int AS links, concat(current_setting('app.tenant_id', true), current_setting('app.share_token_hash', true), current_setting('app.links_ended_before', true), current_setting('app.share_links_made_by', true)) AS scope FROM shared.share_links")).rows;
       const uses: Array<() => Promise<unknown>> = [
         () => over.repositories.shareLinkIndex.findByTokenHash(active.one.tokenHash),
         () => tenant.repositories.shareLinks.findById(active.one.id),
@@ -1678,6 +1690,7 @@ describe("the store: share links", () => {
         () => tenant.transaction(({ shareLinks }) => shareLinks.revoke(active.one.id, now)),
         () => tenant.transaction(async ({ shareLinks }) => { await shareLinks.revoke(active.one.id, now); throw new Error("too late"); }).catch(() => undefined),
         () => over.repositories.shareLinkIndex.purgeEnded(ENDED),
+        () => tenant.transaction(({ shareLinks }) => shareLinks.exceededLimit(active.one, { active: 20, lastDay: 50 })),
       ];
       for (const use of uses) {
         await use();
@@ -1751,12 +1764,15 @@ describe("sharing over PostgreSQL", () => {
   const [admin, stranger] = [actor("admin-1", "tenant-admin", D1), actor("admin-1", "tenant-admin", D2)];
   let lastId = 2000;
 
+  // The links of a day count for a person, whatever test made them.
+  beforeEach(() => superuser.query("DELETE FROM shared.share_links"));
+
   function services(over: Store = store) {
     const deps = { store: over, clock: new TestClock(now), ids: { newId: (): string => marketId(++lastId) }, logger };
     return {
-      create: new CreateMarket(deps, { current: () => RULES }),
+      create: new CreateMarket(deps, LIMITS),
       open: new OpenMarket(deps, new FinishOpening({ ...deps, funding: new FakeFundingClient("funded") })),
-      share: new CreateShareLink({ ...deps, tokens: randomShareTokens }),
+      share: new CreateShareLink({ ...deps, tokens: randomShareTokens }, LIMITS),
       list: new ListShareLinks(deps),
       revoke: new RevokeShareLink(deps),
       lookup: new LookupSharedMarket(deps),
@@ -1813,21 +1829,58 @@ describe("sharing over PostgreSQL", () => {
     await expect(share(actor("admin-2", "tenant-admin", D1))).resolves.toBeDefined();
   });
 
-  it("lets no more than 50 links of one person to a market through in a day, revoked ones included, also at once", async () => {
-    const app = services();
+  it("lets no more than 50 links of one person through in a day, revoked ones and those of other markets and organizations included, also at once in two Pods", async () => {
+    const pods = [services(), services(new PostgresStore(namedPool("second-pod-links", 4), logger))] as const;
+    const [app] = pods;
     const market = await sharedMarket(app);
-    const share = () => app.share.execute({ actor: admin, marketId: market.id, type: "everyone" });
+    const abroad = await app.create.execute({ actor: stranger, ...TERMS, sharing: { whoMayShare: "admins", linkTypes: ["everyone"] } });
+    await app.open.execute({ actor: stranger, marketId: abroad.id });
+    const targets = [{ actor: admin, marketId: market.id }, { actor: stranger, marketId: abroad.id }] as const;
     for (let round = 1; round <= 45; round += 1) {
-      const { link } = await share();
-      await app.revoke.execute({ actor: admin, marketId: market.id, linkId: link.id });
+      const target = targets[round % 2]!;
+      const { link } = await app.share.execute({ ...target, type: "everyone" });
+      await app.revoke.execute({ ...target, linkId: link.id });
     }
 
-    const answers = await Promise.allSettled(Array.from({ length: 15 }, share));
+    const answers = await Promise.allSettled(Array.from({ length: 16 }, (_, n) => pods[n % 2]!.share.execute({ ...targets[(n >> 1) % 2]!, type: "everyone" })));
 
     expect(answers.filter(({ status }) => status === "fulfilled")).toHaveLength(5);
-    for (const answer of answers) if (answer.status === "rejected") expect(answer.reason).toMatchObject({ code: "too_many_share_links", message: expect.stringContaining("24 hours") });
-    await superuser.query("UPDATE shared.share_links SET created_at = created_at - interval '24 hours' WHERE market_id = $1", [market.id]);
-    await expect(share()).resolves.toBeDefined();
+    for (const answer of answers) if (answer.status === "rejected") expect(answer.reason).toMatchObject({ kind: "too_many", code: "share_link_limit_reached", retryAfterSeconds: 86_400 });
+    await expect(app.share.execute({ actor: actor("admin-2", "tenant-admin", D1), marketId: market.id, type: "everyone" })).resolves.toBeDefined();
+    await superuser.query("UPDATE shared.share_links SET created_at = created_at - interval '24 hours'");
+    await expect(app.share.execute({ ...targets[0], type: "everyone" })).resolves.toBeDefined();
+  });
+
+  it("lets no more than 50 new markets of one organization through in a day, also at once in two Pods", async () => {
+    const pods = [store, new PostgresStore(namedPool("second-pod-markets", 4), logger)] as const;
+    // Two organizations of its own: the other tests of this group make markets too.
+    const [E1, E2] = [marketId(8001), marketId(8002)];
+    for (const tenantId of [E1, E2]) await register(tenantId);
+    const create = (over: Store, at = now, by = actor("admin-1", "tenant-admin", E1)) =>
+      new CreateMarket({ store: over, clock: new TestClock(at), ids: { newId: () => uuidv7({ msecs: at.getTime() }) }, logger }, LIMITS).execute({ actor: by, ...TERMS });
+    const refused = { kind: "too_many", code: "market_limit_reached" };
+    // The first is a day old by then and the second is not.
+    await create(store, new Date(now.getTime() - DAY_MS));
+    await create(store, new Date(now.getTime() - DAY_MS + 1));
+    for (let n = 2; n <= 45; n += 1) await create(store);
+
+    const answers = await Promise.allSettled(Array.from({ length: 16 }, (_, n) => create(pods[n % 2]!)));
+
+    expect(answers.filter(({ status }) => status === "fulfilled")).toHaveLength(5);
+    for (const answer of answers) if (answer.status === "rejected") expect(answer.reason).toMatchObject({ ...refused, retryAfterSeconds: 1 });
+    await expect(create(store, now, actor("admin-1", "tenant-admin", E2))).resolves.toBeDefined();
+    const later = new Date(now.getTime() + 1);
+    await expect(create(store, later)).resolves.toBeDefined();
+    await expect(create(store, later)).rejects.toMatchObject({ ...refused, retryAfterSeconds: 86_400 });
+  });
+
+  it("counts by an index, both the links of a person and the markets of an organization", async () => {
+    await sharedMarket(services());
+    const links = await withoutSeqScan("EXPLAIN SELECT created_at FROM shared.share_links WHERE created_by = 'admin-1' AND created_at > now() ORDER BY created_at DESC LIMIT 1 OFFSET 49");
+    expect(links).toContain("Index Scan Backward using share_links_made_by_idx");
+    expect(links).not.toContain("Sort");
+    const markets = await withoutSeqScan(`EXPLAIN SELECT created_at FROM "${tenantSchemaName(D1)}".markets WHERE id >= '${marketId(1)}' ORDER BY id DESC LIMIT 1 OFFSET 49`);
+    expect(markets).toContain("markets_pkey");
   });
 
   it("goes on showing the market of a suspended organization, and offers a join or a trade only once it is active again", async () => {

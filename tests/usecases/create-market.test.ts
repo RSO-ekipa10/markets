@@ -51,6 +51,36 @@ describe("CreateMarket", () => {
       await expect(submit(core, { fundingAmount: 50_000 })).rejects.toBeInstanceOf(ValidationFailed);
     });
 
+    it("lets an organization make 50 markets in 24 hours, whoever of its admins asks, and the next once the first is a day old", async () => {
+      const core = await createCore();
+      const admins = [tenantAdmin("admin-1"), tenantAdmin("admin-2")];
+      await submit(core);
+      core.clock.advanceMs(3_600_000);
+      for (let n = 2; n <= 50; n += 1) await submit(core, {}, admins[n % 2]);
+
+      const refused = { kind: "too_many", code: "market_limit_reached", message: "This organization has made 50 markets in the last 24 hours; try again later" };
+      for (const admin of admins) await expect(submit(core, {}, admin)).rejects.toMatchObject({ ...refused, retryAfterSeconds: 23 * 3600 });
+      expect(core.store.snapshot().markets).toHaveLength(50);
+      await expect(submit(core, {}, tenantAdmin("admin-1", TENANT_B))).resolves.toBeDefined();
+
+      core.clock.advanceMs(23 * 3_600_000 - 1);
+      await expect(submit(core)).rejects.toMatchObject({ ...refused, retryAfterSeconds: 1 });
+      core.clock.advanceMs(1);
+      await submit(core);
+      await expect(submit(core)).rejects.toMatchObject({ ...refused, retryAfterSeconds: 3600 });
+    });
+
+    it("applies a daily limit that changes between two requests", async () => {
+      const core = await createCore();
+      core.rules.limits = { ...core.rules.limits, markets: 1 };
+      await submit(core);
+      await expect(submit(core)).rejects.toMatchObject({ code: "market_limit_reached" });
+
+      core.rules.limits = { ...core.rules.limits, markets: 2 };
+
+      await expect(submit(core)).resolves.toBeDefined();
+    });
+
     it("keeps the markets of two tenants apart", async () => {
       const core = await createCore();
 

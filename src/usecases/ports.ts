@@ -32,6 +32,12 @@ export interface Logger { info: LogCall; warn: LogCall; error: LogCall }
 /** The limits for new markets; asked again on each request so a changed setting applies at once. */
 export type MarketRulesSource = { current(): MarketRules };
 
+/** How many may be made in any 24 hours: markets by an organization, share links by a person. */
+export type DailyLimits = { markets: number; shareLinks: number };
+
+/** The daily limits in force; asked at every request, like the market rules. */
+export type DailyLimitsSource = { dailyLimits(): DailyLimits };
+
 /** Hands one event to the broker on behalf of the outbox relay; `headers` go with the message, beside the event. */
 export type EventPublisher = {
   publish(subject: string, event: CloudEvent<unknown>, messageId: string, headers?: Readonly<Record<string, string>>): Done;
@@ -99,6 +105,12 @@ export type MarketListQuery = {
 
 export type MarketRepository = {
   insert(market: Market): Done;
+  /**
+   * When the tenant may make a market again after `max` in the 24 hours before `now`, whatever became of them; null when
+   * it may now. Only inside a transaction: whoever asks for the same tenant next waits until it ends, and so counts what
+   * it inserted.
+   */
+  roomAfter(max: number, now: Date): Promise<Date | null>;
   /** With `lock`, no other writer touches the row until the transaction ends. */
   findById(id: string, options?: LockOption): Promise<Market | null>;
   /** Newest first, by id descending; UUIDv7 ids grow with time. */
@@ -133,6 +145,9 @@ export type ShareLinkListQuery = {
 
 export type ShareLinkLimits = Readonly<{ active: number; lastDay: number }>;
 
+/** The limit a new link would exceed, and for that of the day the moment when there is room again. */
+export type ExceededLinkLimit = { limit: "active" } | { limit: "lastDay"; roomAt: Date };
+
 /**
  * The links of one tenant. All tenants' links are in one table (see ShareLinkIndex), so the tenant is part of the
  * repository and not of a call: there is no call that could leave it out.
@@ -140,11 +155,12 @@ export type ShareLinkLimits = Readonly<{ active: number; lastDay: number }>;
 export type ShareLinkRepository = {
   insert(link: ShareLink): Done;
   /**
-   * Which limit of its maker for its market the link would exceed, or null when there is room: `active` counts the links
-   * that are active when it is made, `lastDay` all that were made in the 24 hours before, ended ones included. Only inside
-   * a transaction: whoever asks for the same person and market next waits until it ends, and so counts what it inserted.
+   * Which limit of its maker the link would exceed, or null when there is room: `active` counts the links to its market
+   * that are active when it is made, `lastDay` all that its maker made in the 24 hours before, to whatever market of
+   * whatever tenant, ended ones included. Only inside a transaction: whoever asks for the same person next waits until it
+   * ends, and so counts what it inserted.
    */
-  exceededLimit(link: ShareLink, limits: ShareLinkLimits): Promise<keyof ShareLinkLimits | null>;
+  exceededLimit(link: ShareLink, limits: ShareLinkLimits): Promise<ExceededLinkLimit | null>;
   findById(id: string): Promise<ShareLink | null>;
   /** Newest first, by id descending. */
   list(filter: ShareLinkListQuery): Promise<ShareLink[]>;

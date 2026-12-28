@@ -1,6 +1,6 @@
 import { isDueForClose } from "../../domain/market.js";
 import type { Market } from "../../domain/market.js";
-import { LINK_DAY_MS, endOfLink, shareLinkStatus } from "../../domain/share-link.js";
+import { endOfLink, shareLinkStatus } from "../../domain/share-link.js";
 import type { ShareLink } from "../../domain/share-link.js";
 import { INITIAL_STATUS_VERSION } from "../../domain/tenant.js";
 import type { TenantStatus } from "../../domain/tenant.js";
@@ -21,6 +21,7 @@ import type {
   TenantRepositories,
   TenantStore,
 } from "../../usecases/ports.js";
+import { DAY_MS } from "../retention.js";
 import { currentTraceparent } from "../tracing/events.js";
 
 /** Everything the store holds, of all tenants. */
@@ -51,6 +52,13 @@ const blankData = (): MemorySnapshot => ({
 
 const millis = (moment: Date): number => moment.getTime();
 const ascending = (a: string, b: string): number => (a === b ? 0 : a < b ? -1 : 1);
+
+/** When there is room for one more after `max` in any 24 hours, or null when there is now. */
+function roomAfter(made: readonly Date[], max: number, now: Date): Date | null {
+  const recent = made.filter((moment) => millis(moment) > millis(now) - DAY_MS).sort((a, b) => millis(b) - millis(a));
+  const leaving = recent[max - 1];
+  return leaving === undefined ? null : new Date(millis(leaving) + DAY_MS);
+}
 
 /** Removes the items that match from the array itself and counts them. */
 function removeFrom<T>(items: T[], matches: (item: T) => boolean): number {
@@ -214,6 +222,7 @@ function marketsOf(tenantId: string, lane: Lane): MarketRepository {
         if (data.markets.some((other) => other.id === market.id)) throw new Error(`The market ${market.id} exists already`);
         data.markets.push(structuredClone(market));
       }),
+    roomAfter: (max, now) => lane.exec((data) => roomAfter(visible(data).map((market) => market.createdAt), max, now)),
     // A lock would need no work here: transactions run one at a time.
     findById: (id) => lane.exec((data) => structuredClone(visible(data).find((market) => market.id === id) ?? null)),
     list: ({ statuses, beforeId, limit }) =>
@@ -256,10 +265,11 @@ function shareLinksOf(tenantId: string, lane: Lane): ShareLinkRepository {
       }),
     exceededLimit: ({ marketId, createdBy, createdAt }, limits) =>
       lane.exec((data) => {
-        const made = own(data).filter((link) => link.marketId === marketId && link.createdBy === createdBy);
-        if (made.filter((link) => shareLinkStatus(link, createdAt) === "active").length >= limits.active) return "active";
-        const since = createdAt.getTime() - LINK_DAY_MS;
-        return made.filter((link) => link.createdAt.getTime() > since).length >= limits.lastDay ? "lastDay" : null;
+        const toMarket = own(data).filter((link) => link.marketId === marketId && link.createdBy === createdBy);
+        if (toMarket.filter((link) => shareLinkStatus(link, createdAt) === "active").length >= limits.active) return { limit: "active" };
+        const made = data.shareLinks.filter((link) => link.createdBy === createdBy);
+        const roomAt = roomAfter(made.map((link) => link.createdAt), limits.lastDay, createdAt);
+        return roomAt === null ? null : { limit: "lastDay", roomAt };
       }),
     findById: (id) => lane.exec((data) => structuredClone(own(data).find((link) => link.id === id) ?? null)),
     list: ({ marketId, createdBy, limit, beforeId }) =>

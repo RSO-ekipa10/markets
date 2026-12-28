@@ -102,6 +102,22 @@ describe("POST /v1/markets/{id}/share-links", () => {
     expectContract(LINKS, "POST", answer);
   });
 
+  it("answers 429 share_link_limit_reached with Retry-After when a person has made as many as a day allows", async () => {
+    const [shared, other] = [await openedMarket(h, asAdmin(), SHARED_WITH_ALL), await openedMarket(h, asAdmin(), SHARED_WITH_ALL)];
+    const make = (market: typeof shared) => call(h, "POST", linksUrl(market["id"]), { token: asTrader("trader-counted"), body: { type: "everyone" } });
+    expect((await make(shared)).status).toBe(201);
+
+    // The other tests of this file share the service.
+    const usual = h.core.rules.get();
+    h.core.rules.set({ ...usual, dailyLimits: { ...usual.dailyLimits, shareLinks: 1 } });
+    const answer = await make(other).finally(() => h.core.rules.set(usual));
+
+    expect(answer.status).toBe(429);
+    expect(answer.headers["retry-after"]).toBe(String(24 * 3600));
+    expect(answer.body).toMatchObject({ type: "urn:chance:problem:share-link-limit-reached", code: "share_link_limit_reached" });
+    expectContract(LINKS, "POST", answer);
+  });
+
   const UNKNOWN_ID = "018f3c1e-7a00-7000-8000-0000000000f2";
 });
 

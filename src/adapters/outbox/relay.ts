@@ -80,7 +80,7 @@ export class OutboxRelay {
   /**
    * Deletes published outbox rows, old inbox entries and share links that ended long ago, unless the last attempt is
    * less than purgeEveryMs ago (the first call always runs). Returns how many outbox rows went. The attempt counts even
-   * when it fails, so a store that is down is not asked at every poll; when one purge fails, those before it still stand.
+   * when it fails, so a store that is down is not asked at every poll. Each delete fails on its own: the others still run.
    */
   async purgeIfDue(): Promise<number> {
     const now = this.options.clock.now().getTime();
@@ -89,10 +89,9 @@ export class OutboxRelay {
     this.purgedAt = now;
     const { outbox, inbox, shareLinkIndex } = this.options.store.repositories;
 
-    const fromOutbox = await outbox.purgePublished(new Date(now - keepOutbox));
-    this.reportDeleted(fromOutbox, "Deleted published events from the outbox");
-    this.reportDeleted(await inbox.purge(new Date(now - keepInbox)), "Deleted old entries of the inbox");
-    this.reportDeleted(await shareLinkIndex.purgeEnded(new Date(now - LINK_KEPT_AFTER_END_MS)), "Deleted share links that ended long ago");
+    const fromOutbox = await this.purge("published events from the outbox", () => outbox.purgePublished(new Date(now - keepOutbox)));
+    await this.purge("old entries of the inbox", () => inbox.purge(new Date(now - keepInbox)));
+    await this.purge("share links that ended long ago", () => shareLinkIndex.purgeEnded(new Date(now - LINK_KEPT_AFTER_END_MS)));
     return fromOutbox;
   }
 
@@ -122,7 +121,7 @@ export class OutboxRelay {
   /** One round of the loop: a poll, then housekeeping. Returns the wait before the next round. */
   private async cycle(): Promise<number> {
     const wait = await this.pollSafely();
-    if (!this.poller.stopping) await this.purgeSafely();
+    if (!this.poller.stopping) await this.purgeIfDue();
     return wait;
   }
 
@@ -140,16 +139,16 @@ export class OutboxRelay {
     return result.published >= this.limits.batch ? 0 : this.options.pollMs;
   }
 
-  private async purgeSafely(): Promise<void> {
+  /** Runs one delete and returns how many rows went: none when it failed. */
+  private async purge(what: string, run: () => Promise<number>): Promise<number> {
     try {
-      await this.purgeIfDue();
+      const count = await run();
+      if (count > 0) this.options.logger.info({ purged: count }, `Deleted ${what}`);
+      return count;
     } catch (trouble) {
-      this.options.logger.warn({ err: trouble }, "The outbox relay could not delete old published events, inbox entries or share links");
+      this.options.logger.warn({ err: trouble }, `The outbox relay could not delete ${what}`);
+      return 0;
     }
-  }
-
-  private reportDeleted(count: number, what: string): void {
-    if (count > 0) this.options.logger.info({ purged: count }, what);
   }
 
   /** Counts a failure and gives the wait: exponential, capped, with jitter between half and the whole. */

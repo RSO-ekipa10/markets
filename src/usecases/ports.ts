@@ -292,7 +292,7 @@ export type Store = {
   readonly transaction: InTransaction<SharedRepositories>;
   /**
    * The store of a registered tenant, or null while it has no schema; a use case then answers TenantNotReady (503).
-   * Adapters may cache registered tenants because a registration is never undone.
+   * An operator can remove a tenant at any time, so an adapter may not remember that one was registered.
    */
   forTenant(id: string): Promise<TenantStore | null>;
   /**

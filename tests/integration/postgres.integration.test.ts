@@ -52,7 +52,7 @@ const T4 = "00000000-0000-7000-8000-000000000004";
 const marketId = (n: number): string => `00000000-0000-7000-8000-${String(n).padStart(12, "0")}`;
 
 /** The files of migrations/shared and migrations/tenant. */
-const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql", "005_share_link_policies.sql", "006_outbox_traceparent.sql"];
+const SHARED_FILES = ["001_init.sql", "002_tenant_status.sql", "003_share_links.sql", "004_tenant_names.sql", "005_share_link_policies.sql", "006_outbox_traceparent.sql", "007_outbox_published_index.sql"];
 const TENANT_FILES = ["001_init.sql", "002_sharing_policy.sql", "003_auto_close_index.sql", "004_invalid_outcome.sql"];
 /** The tenant files as they are, for folderWith. */
 const REAL_FILES = Object.fromEntries(TENANT_FILES.map((name) => [name, null]));
@@ -126,6 +126,15 @@ afterAll(async () => {
   await container?.stop();
   if (scratch) await rm(scratch, { recursive: true, force: true });
 });
+
+/** The plan of a statement on tables too small for an index to pay, as it would be on a large one. */
+async function withoutSeqScan(explain: string): Promise<string> {
+  const uri = serviceUri();
+  uri.searchParams.set("options", "-c enable_seqscan=off");
+  const steered = createPool(uri.toString(), 1, logger);
+  extraPools.push(steered);
+  return (await steered.query<{ "QUERY PLAN": string }>(explain)).rows.map((row) => row["QUERY PLAN"]).join("\n");
+}
 
 const column = async (sql: string, params: unknown[] = [], db: pg.Pool = pool): Promise<string[]> =>
   (await db.query<{ v: string }>(sql, params)).rows.map((row) => row.v);
@@ -776,6 +785,11 @@ describe("the store: outbox", () => {
     expect(rows.map((row) => row.id)).toEqual([marketId(401), marketId(403)]);
     expect(rows[0]).toMatchObject({ payload: message(1).payload, publishedAt: null, attempts: 0, lastError: null, traceparent: null, createdAt: message(1).createdAt });
     expect((await claim(1)).map((row) => row.id)).toEqual([marketId(401)]);
+  });
+
+  it("finds the published rows to delete by an index", async () => {
+    const steps = await withoutSeqScan("EXPLAIN DELETE FROM shared.outbox WHERE published_at < now()");
+    expect(steps).toContain("outbox_published_idx");
   });
 
   it("counts a failure with a cut error text, and purges only published rows older than the cutoff", async () => {

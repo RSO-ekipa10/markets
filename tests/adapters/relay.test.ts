@@ -207,7 +207,7 @@ describe("OutboxRelay in the background", () => {
     await add("b");
     await vi.advanceTimersByTimeAsync(100);
     expect(publisher.published).toHaveLength(2);
-    expect(logger.messages("warn")).toContain("The outbox relay could not delete old published events, inbox entries or share links");
+    expect(logger.messages("warn")).toContain("The outbox relay could not delete published events from the outbox");
     await relay.stop();
   });
 });
@@ -295,6 +295,33 @@ describe("OutboxRelay purging", () => {
     clock.advanceMs(2 * DAY_MS);
     await relay.purgeIfDue();
     expect(store.snapshot().shareLinks.map((link) => link.id)).toEqual(["expires-later", "without-end"]);
+  });
+
+  it.each(["the outbox", "the inbox", "the share links"])("still empties the other two when the delete fails for %s", async (failing) => {
+    const { store, relay, clock, logger, add } = setup();
+    const { outbox, inbox, shareLinkIndex } = store.repositories;
+    await add("a");
+    await relay.runOnce();
+    await inbox.record({ consumer: "c", eventId: "e", eventType: "t", processedAt: clock.now() });
+    const link = newShareLink({
+      id: "l", tenantId: TENANT_A, marketId: "m-1", tokenHash: hashShareToken("t"), type: "everyone", createdBy: "u", now: clock.now(),
+      expiresAt: new Date(clock.now().getTime() + 1000).toISOString(),
+    });
+    await store.repositories.tenants.provision(TENANT_A, clock.now());
+    await (await store.forTenant(TENANT_A))?.repositories.shareLinks.insert(link);
+    const down = () => Promise.reject(new Error("too slow"));
+    if (failing === "the outbox") outbox.purgePublished = down;
+    if (failing === "the inbox") inbox.purge = down;
+    if (failing === "the share links") shareLinkIndex.purgeEnded = down;
+    clock.advanceMs(60 * DAY_MS);
+
+    await relay.purgeIfDue();
+
+    const left = store.snapshot();
+    expect({ "the outbox": left.outbox.length, "the inbox": left.inbox.length, "the share links": left.shareLinks.length }).toEqual({
+      "the outbox": 0, "the inbox": 0, "the share links": 0, [failing]: 1,
+    });
+    expect(logger.messages("warn")).toHaveLength(1);
   });
 
   it("uses the configured max age, not a fixed one, for outbox rows and for the inbox", async () => {

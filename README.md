@@ -11,7 +11,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 | `GET /v1/markets?status=&limit=&cursor=` | trader, tenant admin | List the tenant's markets, newest first, with a cursor. A trader sees open, closed and resolved ones only |
 | `GET /v1/markets/{id}` | trader, tenant admin | One market; a draft or opening market is `404` for a trader |
 | `POST /v1/markets` | tenant admin | Create a market in `draft` (`201` and `Location`) |
-| `POST /v1/markets/{id}/open` | tenant admin, the creator | Fund and open a draft market: `200` when it is open, `202` while the funding outcome is unknown and the market stays `opening` |
+| `POST /v1/markets/{id}/open` | tenant admin, the creator | Fund and open a draft market: `200` when it is open, `202` while the funding outcome is unknown and the market stays `opening`, `400` once its close time has passed |
 | `POST /v1/markets/{id}/close` | tenant admin | Close an open market (the service does so itself at its close time) |
 | `POST /v1/markets/{id}/resolve` | tenant admin | Resolve a closed market with `{"outcome": "YES"}`, `{"outcome": "NO"}` or `{"outcome": "INVALID"}` |
 | `POST /v1/markets/{id}/share-links` | trader, tenant admin, as the market's policy says | Make a share link; `201` shows its token, this once |

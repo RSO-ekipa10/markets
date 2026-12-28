@@ -311,7 +311,9 @@ paths:
           unknown, so the market stays `opening` (202). The service keeps repeating the same call in the background
           until it learns the outcome.
 
-        If the market is already `opening`, the answer is 202 immediately and no new call is made.
+        If the market is already `opening`, the answer is 202 immediately and no new call is made. A draft whose
+        `closeTime` has passed can no longer be opened (400, code `validation_failed`, field `closeTime`); no credits
+        are taken.
       parameters:
         - $ref: "#/components/parameters/MarketId"
       responses:
@@ -1193,6 +1195,17 @@ components:
                 errors:
                   - field: closeTime
                     message: closeTime has to lie more than 5 minutes ahead
+            closeTimePassed:
+              value:
+                type: urn:chance:problem:validation-failed
+                title: Bad Request
+                status: 400
+                detail: Some fields of the request are not acceptable
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/open
+                code: validation_failed
+                errors:
+                  - field: closeTime
+                    message: The closeTime of this market has passed, so it can no longer be opened
             malformed:
               value:
                 type: urn:chance:problem:bad-request

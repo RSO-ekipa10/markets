@@ -139,6 +139,14 @@ describe("the address of the traces", () => {
   });
 });
 
+describe("the probes", () => {
+  it("give readiness, which asks the database, 4 seconds, and the others the kubelet's 1", () => {
+    const { probes } = parse(chartFile("values.yaml")) as { probes: Record<string, { timeoutSeconds?: number }> };
+    expect(Object.entries(probes).map(([kind, probe]) => [kind, probe.timeoutSeconds])).toEqual([["startup", undefined], ["liveness", undefined], ["readiness", 4]]);
+    expect(chartFile("templates/deployment.yaml")).toContain("timeoutSeconds: {{ $probe.timeoutSeconds | default 1 }}");
+  });
+});
+
 describe("two replicas", () => {
   const schema = JSON.parse(chartFile("values.schema.json")) as Record<string, any>;
 
@@ -149,7 +157,8 @@ describe("two replicas", () => {
 
   it("stay within the 10 connections of the database role, also during a rollout, which starts no third Pod", () => {
     expect(schema.properties.replicaCount).toMatchObject({ minimum: 1, maximum: 2 });
-    expect(schema.properties.replicaCount.maximum * Number(values.env.DATABASE_POOL_MAX)).toBeLessThanOrEqual(10);
+    // One more for the migrations of a Pod that starts, and one that stays free.
+    expect(schema.properties.replicaCount.maximum * Number(values.env.DATABASE_POOL_MAX) + 1).toBeLessThan(10);
     expect(chartFile("templates/deployment.yaml")).toMatch(/^ {2}strategy:\n {4}type: RollingUpdate\n {4}rollingUpdate:\n(?: +#.*\n)* {6}maxSurge: 0\n {6}maxUnavailable: 1\n/m);
   });
 

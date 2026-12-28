@@ -9,7 +9,7 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      # Never a third Pod: each may hold 5 connections, and the database role is allowed 10.
+      # Never a third Pod: each may hold 4 connections and a fifth while it migrates, and the database role is allowed 10.
       maxSurge: 0
       maxUnavailable: 1
   selector:
@@ -86,6 +86,7 @@ spec:
               port: http
             periodSeconds: {{ $probe.periodSeconds }}
             failureThreshold: {{ $probe.failureThreshold }}
+            timeoutSeconds: {{ $probe.timeoutSeconds | default 1 }}
           {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

@@ -44,6 +44,8 @@ probes:
     path: /health/ready
     periodSeconds: 10
     failureThreshold: 3
+    # Not the kubelet's 1 second: readiness asks the database, and a slow moment of it would take both Pods away at once.
+    timeoutSeconds: 4
 
 resources:
   requests:
@@ -82,8 +84,9 @@ env:
 
   # Persistence and events. The pool holds 1 to 50 connections. Published outbox rows are kept as long as the broker
   # keeps events (1 to 365 days) and the inbox a day longer; every Chance service uses the same 30, so that a service
-  # started later still sees the older events.
-  DATABASE_POOL_MAX: "5"
+  # started later still sees the older events. Two Pods with 4 connections each, and one of a Pod that migrates at its
+  # start, leave one of the 10 that the database role is allowed.
+  DATABASE_POOL_MAX: "4"
   NATS_URL: nats://nats:4222
   OUTBOX_POLL_MS: "300"
   STREAM_MAX_AGE_DAYS: "30"

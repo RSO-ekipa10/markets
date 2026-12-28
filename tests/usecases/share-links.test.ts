@@ -127,6 +127,57 @@ describe("CreateShareLink", () => {
     expect(linksIn(core)).toEqual([]);
   });
 
+  it("allows one person 20 active links to a market, and one more for each that is revoked or expires", async () => {
+    const core = await createCore();
+    const market = await createSharedMarket(core);
+    const tooMany = { kind: "conflict", code: "too_many_share_links" };
+    const first = await share(core, market, trader());
+    await share(core, market, trader(), { expiresAt: inDays(core, 1) });
+    for (let n = 3; n <= 20; n += 1) await share(core, market, trader());
+
+    await expect(share(core, market, trader())).rejects.toMatchObject(tooMany);
+    expect(linksIn(core)).toHaveLength(20);
+    expect(linkEventsIn(core)).toHaveLength(20);
+
+    await revoke(core, market.id, first.link.id, trader());
+    await share(core, market, trader());
+    await expect(share(core, market, trader())).rejects.toMatchObject(tooMany);
+
+    core.clock.advanceMs(DAY_MS);
+    await share(core, market, trader());
+    await expect(share(core, market, trader())).rejects.toMatchObject(tooMany);
+  });
+
+  it("lets one person make and revoke 50 links to a market in 24 hours, and the next once the first is a day old", async () => {
+    const core = await createCore();
+    const market = await createSharedMarket(core);
+    const round = async () => revoke(core, market.id, (await share(core, market, trader())).link.id, trader());
+    await round();
+    const firstMadeAt = core.clock.now().getTime();
+    for (let n = 2; n <= 50; n += 1) await round();
+
+    const refused = { kind: "conflict", code: "too_many_share_links", message: "You have made 50 links to this market in the last 24 hours; try again later" };
+    await expect(round()).rejects.toMatchObject(refused);
+    expect(linksIn(core)).toHaveLength(50);
+    expect(linkEventsIn(core)).toHaveLength(100);
+    await expect(share(core, market, tenantAdmin())).resolves.toBeDefined();
+
+    // share() moves the clock on by a millisecond before it asks.
+    core.clock.advanceMs(firstMadeAt + DAY_MS - core.clock.now().getTime() - 2);
+    await expect(round()).rejects.toMatchObject(refused);
+    await round();
+    await expect(share(core, market, trader())).resolves.toBeDefined();
+  });
+
+  it("counts the links of each person and each market apart", async () => {
+    const core = await createCore();
+    const [market, other] = [await createSharedMarket(core), await createSharedMarket(core)];
+    for (let n = 1; n <= 20; n += 1) await share(core, market, trader());
+
+    await expect(share(core, market, tenantAdmin())).resolves.toBeDefined();
+    await expect(share(core, other, trader())).resolves.toBeDefined();
+  });
+
   it("is refused in a suspended tenant and in one that is not set up", async () => {
     const core = await createCore();
     const market = await createSharedMarket(core);

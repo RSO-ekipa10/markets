@@ -1,6 +1,6 @@
 import { isDueForClose } from "../../domain/market.js";
 import type { Market } from "../../domain/market.js";
-import { endOfLink } from "../../domain/share-link.js";
+import { LINK_DAY_MS, endOfLink, shareLinkStatus } from "../../domain/share-link.js";
 import type { ShareLink } from "../../domain/share-link.js";
 import { INITIAL_STATUS_VERSION } from "../../domain/tenant.js";
 import type { TenantStatus } from "../../domain/tenant.js";
@@ -253,6 +253,13 @@ function shareLinksOf(tenantId: string, lane: Lane): ShareLinkRepository {
         if (link.tenantId !== tenantId) throw new Error(`The share link belongs to tenant ${link.tenantId}, not to ${tenantId}`);
         if (data.shareLinks.some((other) => other.id === link.id || other.tokenHash === link.tokenHash)) throw new Error(`The share link ${link.id} exists already`);
         data.shareLinks.push(structuredClone(link));
+      }),
+    exceededLimit: ({ marketId, createdBy, createdAt }, limits) =>
+      lane.exec((data) => {
+        const made = own(data).filter((link) => link.marketId === marketId && link.createdBy === createdBy);
+        if (made.filter((link) => shareLinkStatus(link, createdAt) === "active").length >= limits.active) return "active";
+        const since = createdAt.getTime() - LINK_DAY_MS;
+        return made.filter((link) => link.createdAt.getTime() > since).length >= limits.lastDay ? "lastDay" : null;
       }),
     findById: (id) => lane.exec((data) => structuredClone(own(data).find((link) => link.id === id) ?? null)),
     list: ({ marketId, createdBy, limit, beforeId }) =>

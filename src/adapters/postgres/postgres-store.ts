@@ -1,6 +1,7 @@
 import pg from "pg";
 import type { CloudEvent } from "../../domain/events.js";
 import type { Market, MarketStatus, Outcome } from "../../domain/market.js";
+import { LINK_DAY_MS } from "../../domain/share-link.js";
 import type { ShareLink } from "../../domain/share-link.js";
 import { parseSharing } from "../../domain/sharing.js";
 import type { LinkType } from "../../domain/sharing.js";
@@ -33,6 +34,9 @@ type Db = Pick<pg.Pool, "query">;
 
 /** Advisory lock that lets one relay at a time publish outbox rows. The migration lock (migrate.ts) is the number before. */
 export const OUTBOX_RELAY_LOCK_KEY = 727_002;
+
+/** First half of the advisory locks under which one person's links to one market are counted; the second is a hash of the two. */
+const SHARE_LINK_LOCK_CLASS = 727_003;
 
 /** A stored error text is cut here, so a long message cannot bloat a row. */
 const ERROR_TEXT_LIMIT = 2000;
@@ -397,7 +401,8 @@ function shareLinkIndexOver(links: LinkTable): ShareLinkIndex {
 }
 
 /** Every statement here names the tenant, always as $1, and is in the scope of that tenant besides. */
-function shareLinksOver(links: LinkTable, tenantId: string): ShareLinkRepository {
+function shareLinksOver({ db, withinTransaction, atomically }: Ground, tenantId: string): ShareLinkRepository {
+  const links = linkTableOver(db, atomically);
   return {
     async insert(link) {
       if (link.tenantId !== tenantId) throw new Error(`The share link belongs to tenant ${link.tenantId}, not to ${tenantId}`);
@@ -407,6 +412,24 @@ function shareLinksOver(links: LinkTable, tenantId: string): ShareLinkRepository
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [tenantId, link.id, link.marketId, link.tokenHash, link.type, link.emails, link.createdBy, link.createdAt, link.expiresAt, link.revokedAt],
       );
+    },
+    async exceededLimit({ marketId, createdBy, createdAt }, limits) {
+      if (!withinTransaction) throw new Error("Share links are counted inside a transaction only");
+      // A statement of its own: the counts below see what was committed while this one waited.
+      await db.query("SELECT pg_advisory_xact_lock($1, hashtext($2))", [SHARE_LINK_LOCK_CLASS, `${tenantId}/${marketId}/${createdBy}`]);
+      const active = await links.read(
+        { tenantId },
+        `tenant_id = $1 AND market_id = $2 AND created_by = $3 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $4) LIMIT $5`,
+        [tenantId, marketId, createdBy, createdAt, limits.active],
+      );
+      if (active.length >= limits.active) return "active";
+      // Ended links stay for 30 days (LINK_KEPT_AFTER_END_MS), so all of the last day are still there.
+      const recent = await links.read(
+        { tenantId },
+        "tenant_id = $1 AND market_id = $2 AND created_by = $3 AND created_at > $4 LIMIT $5",
+        [tenantId, marketId, createdBy, new Date(createdAt.getTime() - LINK_DAY_MS), limits.lastDay],
+      );
+      return recent.length >= limits.lastDay ? "lastDay" : null;
     },
     async findById(id) {
       if (!UUID.test(id)) return null;
@@ -447,8 +470,7 @@ function sharedOver({ db, withinTransaction, atomically }: Ground, logger: Logge
 }
 
 function tenantOver(ground: Ground, tenantId: string, logger: Logger): TenantRepositories {
-  const { db, atomically } = ground;
-  return { ...sharedOver(ground, logger), markets: marketsOver(db, tenantId), shareLinks: shareLinksOver(linkTableOver(db, atomically), tenantId) };
+  return { ...sharedOver(ground, logger), markets: marketsOver(ground.db, tenantId), shareLinks: shareLinksOver(ground, tenantId) };
 }
 
 export class PostgresStore implements Store {

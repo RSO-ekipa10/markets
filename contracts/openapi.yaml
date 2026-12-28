@@ -311,7 +311,9 @@ paths:
           unknown, so the market stays `opening` (202). The service keeps repeating the same call in the background
           until it learns the outcome.
 
-        If the market is already `opening`, the answer is 202 immediately and no new call is made.
+        If the market is already `opening`, the answer is 202 immediately and no new call is made. A draft whose
+        `closeTime` has passed can no longer be opened (400, code `validation_failed`, field `closeTime`); no credits
+        are taken.
       parameters:
         - $ref: "#/components/parameters/MarketId"
       responses:
@@ -611,6 +613,8 @@ paths:
       description: |
         Allowed for whomever the market's sharing policy names, with one of the link types it lists. The market has to be
         open, closed or resolved. The answer holds the token, which cannot be read again. ShareLinkCreated is published.
+        One person can have 20 active links to a market; revoking one, or its expiry, makes room for the next.
+        One person can make 50 links to a market in 24 hours, ended ones included.
       parameters:
         - $ref: "#/components/parameters/MarketId"
       requestBody:
@@ -694,7 +698,30 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/InvalidState"
+          description: |
+            The market's status does not allow it (code `invalid_state`), or the caller has 20 active links to this
+            market already or has made 50 in the last 24 hours (code `too_many_share_links`).
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+              examples:
+                notShareable:
+                  value:
+                    type: urn:chance:problem:invalid-state
+                    title: Conflict
+                    status: 409
+                    detail: A market that is draft cannot be shared yet
+                    instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/share-links
+                    code: invalid_state
+                tooManyLinks:
+                  value:
+                    type: urn:chance:problem:too-many-share-links
+                    title: Conflict
+                    status: 409
+                    detail: You already have 20 active links to this market; revoke one to make another
+                    instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/share-links
+                    code: too_many_share_links
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "414":
@@ -1193,6 +1220,17 @@ components:
                 errors:
                   - field: closeTime
                     message: closeTime has to lie more than 5 minutes ahead
+            closeTimePassed:
+              value:
+                type: urn:chance:problem:validation-failed
+                title: Bad Request
+                status: 400
+                detail: Some fields of the request are not acceptable
+                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/open
+                code: validation_failed
+                errors:
+                  - field: closeTime
+                    message: The closeTime of this market has passed, so it can no longer be opened
             malformed:
               value:
                 type: urn:chance:problem:bad-request
@@ -1340,14 +1378,6 @@ components:
                 detail: The market was changed by another request and is now resolved
                 instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/resolve
                 code: invalid_state
-            notShareable:
-              value:
-                type: urn:chance:problem:invalid-state
-                title: Conflict
-                status: 409
-                detail: A market that is draft cannot be shared yet
-                instance: /v1/markets/019ad2e0-13f7-7c44-8a6b-0d9e2f5b7a10/share-links
-                code: invalid_state
     PayloadTooLarge:
       description: The request body is larger than 16 KiB (code `bad_request`)
       content:
@@ -1487,6 +1517,7 @@ components:
             - tenant_not_ready
             - tenant_suspended
             - share_link_not_permitted
+            - too_many_share_links
         organization:
           type: object
           description: Only with the code `share_link_not_permitted`

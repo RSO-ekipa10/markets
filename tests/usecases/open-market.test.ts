@@ -99,6 +99,41 @@ describe("OpenMarket, funded", () => {
   });
 });
 
+describe("OpenMarket, close time passed", () => {
+  it("refuses a draft from its close time on, before anything is written or any credits are asked for", async () => {
+    const core = await createCore();
+    const draft = await createDraft(core);
+    core.clock.advanceMs(draft.closeTime.getTime() - core.clock.now().getTime());
+
+    await expect(open(core, draft.id)).rejects.toMatchObject({ kind: "validation", code: "validation_failed", fields: [{ field: "closeTime" }] });
+
+    expect(core.store.snapshot()).toMatchObject({ markets: [{ status: "draft", version: 1 }], pendingOpenings: [], outbox: [] });
+    expect(core.funding.calls).toEqual([]);
+  });
+
+  it("opens a draft up to the last millisecond", async () => {
+    const core = await createCore();
+    const draft = await createDraft(core);
+    core.clock.advanceMs(draft.closeTime.getTime() - core.clock.now().getTime() - 1);
+
+    expect((await open(core, draft.id)).state).toBe("open");
+  });
+
+  it("still answers opening for a market that began to open in time, and lets the retry open it", async () => {
+    const core = await createCore({ fundingMode: "unknown" });
+    const draft = await createDraft(core);
+    await open(core, draft.id);
+    core.clock.advanceMs(draft.closeTime.getTime() - core.clock.now().getTime());
+    expect((await open(core, draft.id)).state).toBe("opening");
+
+    core.funding.mode = "funded";
+    const finish = new FinishOpening({ ...core.deps, funding: core.funding });
+    const outcome = await finish.execute({ tenantId: TENANT_A, marketId: draft.id, correlationId: "corr-1", causationId: "req-1", attempts: 1, firstCall: false });
+
+    expect(outcome).toMatchObject({ kind: "opened", market: { status: "open" } });
+  });
+});
+
 describe("OpenMarket, funding refused or not possible", () => {
   it("insufficient credits: 409, back in draft at version 3, no row, no event, and a new try works", async () => {
     const core = await createCore({ fundingMode: "insufficient" });

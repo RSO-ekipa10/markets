@@ -265,8 +265,18 @@ function advance(market: Market, to: MarketStatus, now: Date, patch: Partial<Pro
   return { ...market, ...patch, status: to, version: market.version + 1, updatedAt: now };
 }
 
-/** draft -> opening, just before trading is asked for the credits. */
-export const beginOpening = (market: Market, now: Date): Market => advance(market, "opening", now);
+/**
+ * draft -> opening, just before trading is asked for the credits. Not once the close time has come: the market would be
+ * closed at once, with nobody able to trade on the credits it took. Later steps do not ask again, because by then the
+ * credits may be gone.
+ */
+export function beginOpening(market: Market, now: Date): Market {
+  const opening = advance(market, "opening", now);
+  if (market.closeTime.getTime() <= now.getTime()) {
+    throw new DomainError("invalid_close_time", "The closeTime of this market has passed, so it can no longer be opened", "closeTime");
+  }
+  return opening;
+}
 
 /** opening -> open once the credits were taken. */
 export const completeOpening = (market: Market, now: Date): Market => advance(market, "open", now, { openedAt: now });

@@ -131,12 +131,20 @@ export type ShareLinkListQuery = {
   beforeId: string | null;
 };
 
+export type ShareLinkLimits = Readonly<{ active: number; lastDay: number }>;
+
 /**
  * The links of one tenant. All tenants' links are in one table (see ShareLinkIndex), so the tenant is part of the
  * repository and not of a call: there is no call that could leave it out.
  */
 export type ShareLinkRepository = {
   insert(link: ShareLink): Done;
+  /**
+   * Which limit of its maker for its market the link would exceed, or null when there is room: `active` counts the links
+   * that are active when it is made, `lastDay` all that were made in the 24 hours before, ended ones included. Only inside
+   * a transaction: whoever asks for the same person and market next waits until it ends, and so counts what it inserted.
+   */
+  exceededLimit(link: ShareLink, limits: ShareLinkLimits): Promise<keyof ShareLinkLimits | null>;
   findById(id: string): Promise<ShareLink | null>;
   /** Newest first, by id descending. */
   list(filter: ShareLinkListQuery): Promise<ShareLink[]>;

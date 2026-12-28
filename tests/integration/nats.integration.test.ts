@@ -1,4 +1,4 @@
-import { AckPolicy, DeliverPolicy, JetStreamApiCodes, JetStreamApiError, RetentionPolicy, StorageType, jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { AckPolicy, DeliverPolicy, DiscardPolicy, JetStreamApiCodes, JetStreamApiError, RetentionPolicy, StorageType, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
 import { connect, headers, nanos } from "@nats-io/transport-node";
 import { createServer } from "node:net";
@@ -8,7 +8,7 @@ import { trace } from "@opentelemetry/api";
 import { GenericContainer, Wait } from "testcontainers";
 import type { StartedTestContainer } from "testcontainers";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { NatsEventPublisher, STREAM_NAME } from "../../src/adapters/nats/nats-event-publisher.js";
+import { NatsEventPublisher, STREAM_MAX_BYTES, STREAM_NAME } from "../../src/adapters/nats/nats-event-publisher.js";
 import { CONSUMER_NAME, TENANTS_STREAM, TENANT_EVENT_FILTERS, TenantCreatedConsumer } from "../../src/adapters/nats/tenant-created-consumer.js";
 import { streamMaxAgeMs } from "../../src/adapters/retention.js";
 import { startTracing } from "../../src/adapters/tracing/tracing.js";
@@ -100,7 +100,7 @@ describe("NatsEventPublisher", () => {
     await publisher.close();
   });
 
-  it("creates the stream MARKETS with the configured max age when it connects", async () => {
+  it("creates the stream MARKETS with the configured max age and its share of the store when it connects", async () => {
     await publisher.ready();
 
     const { config, state } = await manager.streams.info(STREAM_NAME);
@@ -111,6 +111,8 @@ describe("NatsEventPublisher", () => {
       storage: StorageType.File,
       max_age: nanos(MAX_AGE_MS),
       duplicate_window: nanos(120_000),
+      max_bytes: 201_326_592,
+      discard: DiscardPolicy.New,
     });
     expect(state.messages).toBe(0);
   });
@@ -125,6 +127,32 @@ describe("NatsEventPublisher", () => {
     const { config, state } = await manager.streams.info(STREAM_NAME);
     expect(config.max_age).toBe(nanos(MAX_AGE_MS));
     expect(state.messages).toBe(1);
+  });
+
+  it("gives a stream from before the size limit that limit, and keeps its messages", async () => {
+    await manager.streams.add({ name: STREAM_NAME, subjects: ["chance.markets.>"], retention: RetentionPolicy.Limits, storage: StorageType.File });
+    await streams.publish(eventSubject("MarketClosed", TENANT_A), bytes({}));
+
+    await publisher.ready();
+
+    const { config, state } = await manager.streams.info(STREAM_NAME);
+    expect(config).toMatchObject({ max_bytes: STREAM_MAX_BYTES, discard: DiscardPolicy.New });
+    expect(state.messages).toBe(1);
+  });
+
+  it("rejects an event the full stream has no room for, keeps the older ones and delivers it once there is room", async () => {
+    const [first, second] = ["018f3c1e-7a00-7000-8000-000000000e10", "018f3c1e-7a00-7000-8000-000000000e11"] as const;
+    const publish = (id: string) => publisher.publish(eventSubject("MarketClosed", TENANT_A), marketClosed(id), id);
+    await publish(first);
+    const { state } = await manager.streams.info(STREAM_NAME);
+    await manager.streams.update(STREAM_NAME, { max_bytes: state.bytes + 10 });
+
+    await expect(publish(second)).rejects.toThrow("maximum bytes exceeded");
+    expect((await manager.streams.getMessage(STREAM_NAME, { seq: 1 }))?.header.get("Nats-Msg-Id")).toBe(first);
+
+    await manager.streams.update(STREAM_NAME, { max_bytes: STREAM_MAX_BYTES });
+    await publish(second);
+    expect((await manager.streams.info(STREAM_NAME)).state.messages).toBe(2);
   });
 
   it("makes a stream that has vanished again at the next publish, over one new connection however many publishes failed", async () => {

@@ -1,4 +1,4 @@
-import { JetStreamApiCodes, JetStreamApiError, RetentionPolicy, StorageType, jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { DiscardPolicy, JetStreamApiCodes, JetStreamApiError, RetentionPolicy, StorageType, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import type { JetStreamClient } from "@nats-io/jetstream";
 import { RequestError, connect, headers as messageHeaders, nanos } from "@nats-io/transport-node";
 import type { NatsConnection } from "@nats-io/transport-node";
@@ -20,13 +20,24 @@ export type NatsPublisherOptions = {
 
 type Session = { connection: NatsConnection; streams: JetStreamClient };
 
-/** The definition of the stream MARKETS; every connect brings the broker's copy to it. */
+/**
+ * The most the stream takes of the broker's store, which all services share (1 GiB). The broker sets it aside when the
+ * stream is made, so the streams together have to stay below the store.
+ */
+export const STREAM_MAX_BYTES = 192 * 1024 * 1024;
+
+/**
+ * The definition of the stream MARKETS; every connect brings the broker's copy to it. A full stream refuses new events
+ * instead of dropping old ones that a consumer may not have read; the refused ones wait in the outbox.
+ */
 export const streamConfig = (maxAgeMs: number) => ({
   name: STREAM_NAME,
   subjects: [`${SUBJECT_PREFIX}.>`],
   retention: RetentionPolicy.Limits,
   storage: StorageType.File,
   max_age: nanos(maxAgeMs),
+  max_bytes: STREAM_MAX_BYTES,
+  discard: DiscardPolicy.New,
   duplicate_window: nanos(DUPLICATE_WINDOW_MS),
 });
 

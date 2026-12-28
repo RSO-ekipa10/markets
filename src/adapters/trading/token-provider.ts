@@ -1,3 +1,4 @@
+import { TOKEN_REQUEST_TIMEOUT_MS } from "../../config.js";
 import type { Clock } from "../../usecases/ports.js";
 
 /** No token could be had: the identity provider is down, slow or refused the client. The message never holds the secret. */
@@ -19,13 +20,12 @@ export interface ClientCredentialsOptions {
   tokenUrl: string;
   clock?: Clock;
   fetch?: typeof fetch;
-  /** For the request and the reading of its answer. Default 3000. */
+  /** For the request and the reading of its answer. Default TOKEN_REQUEST_TIMEOUT_MS. */
   timeoutMs?: number;
   /** A cached token is replaced this long before it expires. Default 30000. */
   refreshBeforeExpiryMs?: number;
 }
 
-const REQUEST_TIMEOUT_MS = 3000;
 const REFRESH_MARGIN_MS = 30_000;
 /** Used only when the answer has no expires_in. */
 const FALLBACK_LIFETIME_SECONDS = 60;
@@ -87,7 +87,7 @@ export class ClientCredentialsTokenProvider implements AccessTokenSource {
   constructor(private readonly options: ClientCredentialsOptions) {
     this.http = options.fetch ?? fetch;
     this.clock = options.clock ?? { now: () => new Date() };
-    this.timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+    this.timeoutMs = options.timeoutMs ?? TOKEN_REQUEST_TIMEOUT_MS;
     this.refreshMarginMs = options.refreshBeforeExpiryMs ?? REFRESH_MARGIN_MS;
   }
 

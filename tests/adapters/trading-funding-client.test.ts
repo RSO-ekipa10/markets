@@ -240,6 +240,30 @@ describe("TradingFundingClient: nothing sent", () => {
     expect(logger.messages("warn")).toEqual(["The funding call was not sent"]);
   });
 
+  it("says not sent when the token takes longer than an attempt may, and calls trading with a slow one that comes", async () => {
+    const after = (ms: number, end: (resolve: (token: string) => void, reject: (error: Error) => void) => void) => ({
+      token: () => new Promise<string>((resolve, reject) => setTimeout(() => end(resolve, reject), ms)),
+    });
+    const late = setup([funded()], { tokens: after(POLICY.timeoutMs, (_resolve, reject) => reject(new TokenUnavailable("The token endpoint did not answer in time"))) });
+    expect(await late.fund()).toEqual({ kind: "not_sent", reason: "no service token for trading: The token endpoint did not answer in time", retryAfterSeconds: 5 });
+    expect(late.calls).toHaveLength(0);
+
+    const slow = setup([funded()], { tokens: after(POLICY.timeoutMs + 500, (resolve) => resolve(TOKEN)) });
+    expect(await slow.fund()).toEqual({ kind: "funded" });
+  });
+
+  it("does not open the circuit to trading for tokens that fail", async () => {
+    let broken = true;
+    const tokens = { token: () => (broken ? Promise.reject(new TokenUnavailable("The token endpoint answered 503")) : Promise.resolve(TOKEN)) };
+    const { fund, calls } = setup([problem(503), funded()], { tokens, policy: { retries: 0, circuitFailures: 2 } });
+    for (let call = 0; call < 3; call += 1) expect((await fund()).kind).toBe("not_sent");
+
+    broken = false;
+    expect((await fund()).kind).toBe("unknown");
+    expect(await fund()).toEqual({ kind: "funded" });
+    expect(calls).toHaveLength(2);
+  });
+
   it("is unknown, not unsent, when the token fails after an earlier attempt was sent", async () => {
     let asked = 0;
     const tokens = { token: () => (++asked === 1 ? Promise.resolve(TOKEN) : Promise.reject(new TokenUnavailable("The token endpoint cannot be reached"))) };
@@ -250,7 +274,7 @@ describe("TradingFundingClient: nothing sent", () => {
     expect(calls).toHaveLength(1);
     expect(result.kind).toBe("unknown");
     expect(result.kind === "unknown" && result.reason).toBe(
-      "no service token for trading: The token endpoint cannot be reached after an attempt was sent (last failure: The token endpoint cannot be reached)",
+      "no service token for trading: The token endpoint cannot be reached after an attempt was sent (last failure: trading answered 503)",
     );
   });
 

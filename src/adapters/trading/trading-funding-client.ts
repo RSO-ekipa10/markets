@@ -104,6 +104,12 @@ function classifyStatus(status: number): "funded" | "retry" | "unexpected" | "re
   return status < 400 ? "unexpected" : "refused";
 }
 
+interface CallOptions {
+  token: string;
+  idempotencyKey: string;
+  signal: AbortSignal;
+}
+
 /** What is known about one `fund` call while it runs, and the fields every log line of it carries. */
 class CallTrace {
   attempts = 0;
@@ -122,7 +128,8 @@ class CallTrace {
  * POST /v1/internal/market-funding with the market id as Idempotency-Key and the service token of the client `markets`.
  *
  * One policy per client, outermost first: retries with exponential backoff and jitter, a circuit breaker, a
- * timeout per attempt. Only network errors, timeouts, 408, 429, 409 `idempotency_in_progress` and 5xx count as failures
+ * timeout per attempt. The token is had before the breaker and the timeout, so a slow or failing identity provider ends
+ * as not_sent and never opens the circuit to trading. Only network errors, timeouts, 408, 429, 409 `idempotency_in_progress` and 5xx count as failures
  * and are repeated. Any other answer is a result and shows the breaker that trading is up.
  *
  * It never throws. The result is funded (200, 201); insufficient_credits (409 with that problem); rejected (another
@@ -134,7 +141,8 @@ class CallTrace {
 export class TradingFundingClient implements FundingClient {
   private readonly endpoint: string;
   private readonly send: typeof fetch;
-  private readonly resilience;
+  private readonly repeat;
+  private readonly trading;
 
   constructor(private readonly options: TradingFundingClientOptions) {
     this.endpoint = options.baseUrl.replace(/\/+$/, "") + FUNDING_PATH;
@@ -145,8 +153,8 @@ export class TradingFundingClient implements FundingClient {
       maxDelay: options.retryMaxDelayMs ?? FUNDING_RETRY_MAX_DELAY_MS,
     });
     const failures = handleWhen(isRetryable);
-    this.resilience = wrap(
-      retry(failures, { maxAttempts: retries, backoff }),
+    this.repeat = retry(failures, { maxAttempts: retries, backoff });
+    this.trading = wrap(
       circuitBreaker(failures, { halfOpenAfter: circuitHalfOpenMs, breaker: new ConsecutiveBreaker(circuitFailures) }),
       timeout(timeoutMs, TimeoutStrategy.Aggressive),
     );
@@ -156,7 +164,7 @@ export class TradingFundingClient implements FundingClient {
     const trace = new CallTrace(request);
     let result: FundingResult;
     try {
-      result = await this.resilience.execute(({ signal }) => this.attempt(request, idempotencyKey, signal, trace));
+      result = await this.repeat.execute(() => this.attempt(request, idempotencyKey, trace));
     } catch (error) {
       return this.resultOfFailure(error, trace);
     }
@@ -164,12 +172,16 @@ export class TradingFundingClient implements FundingClient {
     return result;
   }
 
-  private async attempt(request: FundingRequest, idempotencyKey: string, signal: AbortSignal, trace: CallTrace): Promise<FundingResult> {
+  private async attempt(request: FundingRequest, idempotencyKey: string, trace: CallTrace): Promise<FundingResult> {
+    const token = await this.options.tokens.token();
+    return this.trading.execute(({ signal }) => this.call(request, { token, idempotencyKey, signal }, trace));
+  }
+
+  private async call(request: FundingRequest, { token, idempotencyKey, signal }: CallOptions, trace: CallTrace): Promise<FundingResult> {
     trace.attempts += 1;
+    const afterEarlierAttempt = trace.sent;
+    trace.sent = true;
     try {
-      const token = await this.options.tokens.token();
-      const afterEarlierAttempt = trace.sent;
-      trace.sent = true;
       const response = await this.send(this.endpoint, {
         method: "POST",
         headers: {

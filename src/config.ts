@@ -40,6 +40,8 @@ export const AUTO_CLOSE_INTERVAL_MIN_MS = 1000;
 export const AUTO_CLOSE_INTERVAL_MAX_MS = 3_600_000;
 /** The funding client's backoff never waits longer than this between two attempts. */
 export const FUNDING_RETRY_MAX_DELAY_MS = 2000;
+/** How long the service waits for a token of its own, which each attempt may have to ask for before it calls trading. */
+export const TOKEN_REQUEST_TIMEOUT_MS = 3000;
 /** Room that the lease of a pending opening keeps beyond the longest funding call: claiming, settling, clock drift. */
 export const FUNDING_LEASE_MARGIN_MS = 5000;
 
@@ -82,7 +84,7 @@ export interface KeycloakConfig {
 
 /** How a funding call to trading is guarded. */
 export interface FundingPolicyConfig {
-  /** For one attempt, the token request included. */
+  /** For one attempt; the token request before it has a limit of its own, TOKEN_REQUEST_TIMEOUT_MS. */
   timeoutMs: number;
   /** Attempts after the first one. */
   retries: number;
@@ -167,10 +169,10 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   autoClose: { enabled: true, intervalMs: 15_000 },
 };
 
-/** Every attempt runs into its timeout and every wait is the longest one: the most a funding call can take. */
+/** Every attempt waits for a token and runs into its timeout, and every wait is the longest one: the most a funding call can take. */
 export function worstFundingCallMs({ timeoutMs, retries }: Pick<FundingPolicyConfig, "timeoutMs" | "retries">): number {
   const attempts = retries + 1;
-  return attempts * timeoutMs + retries * FUNDING_RETRY_MAX_DELAY_MS;
+  return attempts * (TOKEN_REQUEST_TIMEOUT_MS + timeoutMs) + retries * FUNDING_RETRY_MAX_DELAY_MS;
 }
 
 /** The token endpoint of the client's realm. */

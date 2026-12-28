@@ -98,7 +98,7 @@ env:
   MARKETS_CLIENT_ID: markets
 
   # A funding call: every attempt ends after FUNDING_TIMEOUT_MS and is repeated up to FUNDING_RETRIES times with growing
-  # waits; FUNDING_CIRCUIT_FAILURES failures in a row pause the calls for FUNDING_CIRCUIT_HALF_OPEN_MS. The longest
+  # waits; before each attempt the token may take up to 3 s more. FUNDING_CIRCUIT_FAILURES failures in a row pause the calls for FUNDING_CIRCUIT_HALF_OPEN_MS. The longest
   # call must fit in the 60 second lease of a pending opening, or the service refuses to start.
   FUNDING_TIMEOUT_MS: "3000"
   FUNDING_RETRIES: "2"

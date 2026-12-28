@@ -28,6 +28,7 @@ import { CloseDueMarkets } from "../../src/usecases/close-due-markets.js";
 import { ChangeTenantStatus } from "../../src/usecases/change-tenant-status.js";
 import { CreateMarket } from "../../src/usecases/create-market.js";
 import { CreateShareLink } from "../../src/usecases/create-share-link.js";
+import { TenantNotReady } from "../../src/usecases/errors.js";
 import { FinishOpening } from "../../src/usecases/finish-opening.js";
 import { ListMarkets } from "../../src/usecases/list-markets.js";
 import { ListShareLinks } from "../../src/usecases/list-share-links.js";
@@ -264,6 +265,75 @@ describe("the shared schema", () => {
 
     const rows = await old.query("SELECT status, status_version, name FROM shared.tenant_registry WHERE tenant_id = $1", [T4]);
     expect(rows.rows).toEqual([{ status: "active", status_version: 0, name: null }]);
+  });
+
+  it("does not make the schema of a registered tenant anew when it is gone or incomplete, asks for a person once, and migrates the others", async () => {
+    const database = await freshDatabase("gone");
+    const log = new RecordingLogger();
+    await runMigrations(database, log);
+    await new PostgresStore(database, log).transaction(async ({ tenants }) => {
+      for (const id of [T1, T2, T3]) await tenants.provision(id, now);
+    });
+    const [gone, incomplete, whole] = [tenantSchemaName(T1), tenantSchemaName(T2), tenantSchemaName(T3)];
+    await database.query(`DROP SCHEMA "${gone}" CASCADE`);
+    await database.query(`DROP TABLE "${incomplete}".schema_migrations`);
+    const folders = { ...MIGRATIONS_DIRS, tenant: await folderWith({ ...REAL_FILES, "900_add_note.sql": "ALTER TABLE markets ADD COLUMN note text;\n" }) };
+
+    expect((await runMigrations(database, log, folders)).tenants).toEqual({ [whole]: ["900_add_note.sql"] });
+    await runMigrations(database, log, folders);
+
+    expect((await database.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [gone])).rowCount).toBe(0);
+    const asking = log.lines.filter((line) => line.fields["needsPerson"] === true);
+    expect(asking.map(({ level, fields }) => [level, fields["schema"]])).toEqual([["error", gone], ["error", incomplete]]);
+  });
+
+  it("answers not ready while a schema is lost, keeps its opening and closes the others' markets, and goes on once it is back", async () => {
+    const database = await freshDatabase("lost");
+    const log = new RecordingLogger();
+    await runMigrations(database, log);
+    const own = new PostgresStore(database, log);
+    const [lost, kept] = [tenantSchemaName(T1), tenantSchemaName(T2)];
+    for (const [id, n] of [[T1, 9001], [T2, 9002]] as const) {
+      await own.transaction(({ tenants }) => tenants.provision(id, now));
+      await (await own.forTenant(id))!.repositories.markets.insert(marketOf(id, marketId(n), { status: "open", version: 3, openedAt: now }));
+    }
+    const opening = marketId(9003);
+    await (await own.forTenant(T1))!.repositories.markets.insert(marketOf(T1, opening, { status: "opening", version: 2 }));
+    await own.repositories.pendingOpenings.add({ tenantId: T1, marketId: opening, correlationId: "c", causationId: "r", now, leaseUntil: now });
+
+    const clock = new TestClock(new Date(now.getTime() + 2 * DAY_MS));
+    const deps = { store: own, clock, ids: randomIds, logger: log };
+    const funding = new FakeFundingClient("funded");
+    const retry = new OpeningRetryWorker({ store: own, retry: new RetryOpening(new FinishOpening({ ...deps, funding }), log), clock, logger: log, intervalMs: 1000 });
+    const autoClose = new AutoCloseWorker({ store: own, close: new CloseDueMarkets(deps), logger: log, settings: () => ({ enabled: true, intervalMs: 1000 }) });
+    const lose = (): Promise<unknown> => database.query(`ALTER SCHEMA "${lost}" RENAME TO put_aside`);
+    const restore = (): Promise<unknown> => database.query(`ALTER SCHEMA put_aside RENAME TO "${lost}"`);
+    const statusesIn = (schema: string) => column(`SELECT status AS v FROM "${schema}".markets ORDER BY id`, [], database);
+    const asking = () => log.lines.filter((line) => line.fields["needsPerson"] === true).map((line) => line.fields["schema"]);
+
+    // Lost while the process runs, after it has used the schema.
+    await lose();
+    for (let use = 0; use < 2; use += 1) await expect(own.forTenant(T1)).rejects.toBeInstanceOf(TenantNotReady);
+    expect(await autoClose.runOnce()).toEqual({ closed: 1, more: false });
+    expect(await retry.runOnce()).toEqual({ claimed: 1 });
+
+    expect(await statusesIn(kept)).toEqual(["closed"]);
+    expect(funding.calls).toHaveLength(0);
+    expect(await column("SELECT market_id::text AS v FROM shared.pending_openings", [], database)).toEqual([opening]);
+    expect(asking()).toEqual([lost]);
+    expect(log.messages("error")).toHaveLength(1);
+    expect((await database.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [lost])).rowCount).toBe(0);
+
+    await restore();
+    clock.advanceMs(DAY_MS);
+    await retry.runOnce();
+    expect(await statusesIn(lost)).toEqual(["open", "open"]);
+    expect(await column("SELECT market_id::text AS v FROM shared.pending_openings", [], database)).toEqual([]);
+
+    // A second loss is a case of its own.
+    await lose();
+    await expect(own.forTenant(T1)).rejects.toBeInstanceOf(TenantNotReady);
+    expect(asking()).toEqual([lost, lost]);
   });
 
   it("refuses a file that was changed after it was applied, and runs nothing", async () => {
@@ -788,6 +858,16 @@ describe("the store: outbox", () => {
     expect(rows.map((row) => row.id)).toEqual([marketId(401), marketId(403)]);
     expect(rows[0]).toMatchObject({ payload: message(1).payload, publishedAt: null, attempts: 0, lastError: null, traceparent: null, createdAt: message(1).createdAt });
     expect((await claim(1)).map((row) => row.id)).toEqual([marketId(401)]);
+  });
+
+  it("tells since when the oldest unpublished event waits, and null when none does", async () => {
+    await reset();
+    const { outbox } = store.repositories;
+    expect(await outbox.oldestWaiting()).toBeNull();
+    for (const n of [3, 1, 2]) await outbox.add(message(n));
+    expect(await outbox.oldestWaiting()).toEqual(message(1).createdAt);
+    await outbox.markPublished(marketId(401), now);
+    expect(await outbox.oldestWaiting()).toEqual(message(2).createdAt);
   });
 
   it("finds the published rows to delete by an index", async () => {

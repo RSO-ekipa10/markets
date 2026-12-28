@@ -85,6 +85,11 @@ function outboxOn(lane: Lane): OutboxRepository {
         data.outbox.push({ ...message, publishedAt: null, attempts: 0, lastError: null, traceparent });
       });
     },
+    oldestWaiting: () =>
+      lane.exec((data) => {
+        const waiting = data.outbox.filter((row) => row.publishedAt === null).map((row) => millis(row.createdAt));
+        return waiting.length === 0 ? null : new Date(Math.min(...waiting));
+      }),
     // The relay polls one batch at a time, so a claim needs no hold on the rows.
     claimBatch: (max) =>
       lane.exec((data) => {

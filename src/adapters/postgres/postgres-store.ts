@@ -77,6 +77,10 @@ function outboxOver(db: Db): OutboxRepository {
         message.id, message.aggregateId, message.subject, message.type, JSON.stringify(message.payload), message.createdAt, currentTraceparent(),
       ]);
     },
+    async oldestWaiting() {
+      const oldest = await db.query<{ created_at: Date }>("SELECT created_at FROM shared.outbox WHERE published_at IS NULL ORDER BY created_at LIMIT 1");
+      return oldest.rows[0]?.created_at ?? null;
+    },
     async claimBatch(max) {
       // No row lock: the caller holds the relay lock (withRelayLock), and a row that is published twice is dropped
       // downstream by its event id.

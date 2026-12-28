@@ -187,6 +187,8 @@ export type OutboxRow = OutboxMessage & {
 };
 
 export type OutboxRepository = {
+  /** When the oldest event that is not published yet was stored, or null when none waits. */
+  oldestWaiting(): Promise<Date | null>;
   add(message: OutboxMessage): Done;
   /**
    * The oldest unpublished rows. Not locked: use it inside `Store.withRelayLock`, which keeps other instances from

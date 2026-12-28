@@ -8,8 +8,12 @@ const main = readFileSync(new URL("../../src/main.ts", import.meta.url), "utf8")
 
 describe("the metrics in src/main.ts", () => {
   it("name the tenant of the verified token, report the store's pool and reach the application", () => {
-    expect(main).toContain("createMetrics({ tenantOf: tenantOfRequest, pool: pool ?? undefined });");
+    expect(main).toContain("createMetrics({ tenantOf: tenantOfRequest, version: config.version, pool: pool ?? undefined });");
     expect(main).toContain("buildApp({ logger, metrics, ");
+  });
+
+  it("show how long the store's oldest event has waited", () => {
+    expect(main).toContain("registerOutboxAge(metrics.registry, { outbox: store.repositories.outbox, clock: systemClock });");
   });
 
   it("count the automatic close on the same registry", () => {

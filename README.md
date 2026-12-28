@@ -14,7 +14,7 @@ Contract: [`contracts/openapi.yaml`](contracts/openapi.yaml) (OpenAPI 3.1). Ever
 | `POST /v1/markets/{id}/open` | tenant admin, the creator | Fund and open a draft market: `200` when it is open, `202` while the funding outcome is unknown and the market stays `opening`, `400` once its close time has passed |
 | `POST /v1/markets/{id}/close` | tenant admin | Close an open market (the service does so itself at its close time) |
 | `POST /v1/markets/{id}/resolve` | tenant admin | Resolve a closed market with `{"outcome": "YES"}`, `{"outcome": "NO"}` or `{"outcome": "INVALID"}` |
-| `POST /v1/markets/{id}/share-links` | trader, tenant admin, as the market's policy says | Make a share link; `201` shows its token, this once |
+| `POST /v1/markets/{id}/share-links` | trader, tenant admin, as the market's policy says | Make a share link; `201` shows its token, this once. `409` (`too_many_share_links`) when the caller has 20 active links to the market already, or has made 50 in the last 24 hours |
 | `GET /v1/markets/{id}/share-links?limit=&cursor=` | trader, tenant admin | The market's links, newest first, without their tokens. A trader sees the own ones only |
 | `DELETE /v1/markets/{id}/share-links/{linkId}` | tenant admin, the trader who made it | Revoke a link (`204`, also when it is revoked already) |
 | `POST /v1/shared-markets/lookup` | anyone with a link, signed in or not | The market behind a link's token and what the caller can do next |

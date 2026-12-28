@@ -1426,6 +1426,7 @@ describe("the store: share links", () => {
     expect(await theirs.list({ marketId: MARKET, createdBy: null, limit: 100, beforeId: null })).toEqual([]);
     expect(await theirs.revoke(link.id, now)).toBe(false);
     await expect(theirs.insert(linkOf(T1))).rejects.toThrow("belongs to tenant");
+    await expect(mine.exceededLimit(link, { active: 1, lastDay: 1 })).rejects.toThrow("inside a transaction");
     expect((await mine.findById(link.id))?.revokedAt).toBeNull();
   });
 
@@ -1752,6 +1753,40 @@ describe("sharing over PostgreSQL", () => {
     await expect(app.admit.execute({ token, userEmail: null, emailVerified: false })).rejects.toMatchObject({ kind: "not_found" });
     // Two calls revoked it, and there is one event of it.
     expect(await eventsOf(market.id)).toEqual(["si.chance.markets.ShareLinkCreated.v1", "si.chance.markets.ShareLinkRevoked.v1"]);
+  });
+
+  it("lets no more than 20 active links of one person to a market through, however many are asked for at once", async () => {
+    const app = services();
+    const market = await sharedMarket(app);
+    const share = (by = admin) => app.share.execute({ actor: by, marketId: market.id, type: "everyone" });
+    // A revoked link takes no room.
+    const { link } = await share();
+    await app.revoke.execute({ actor: admin, marketId: market.id, linkId: link.id });
+
+    const answers = await Promise.allSettled(Array.from({ length: 40 }, () => share()));
+
+    expect(answers.filter(({ status }) => status === "fulfilled")).toHaveLength(20);
+    for (const answer of answers) if (answer.status === "rejected") expect(answer.reason).toMatchObject({ kind: "conflict", code: "too_many_share_links" });
+    expect(await column("SELECT count(*)::text AS v FROM shared.share_links WHERE market_id = $1 AND revoked_at IS NULL", [market.id], superuser)).toEqual(["20"]);
+    expect((await eventsOf(market.id)).filter((type) => type.includes("ShareLinkCreated"))).toHaveLength(21);
+    await expect(share(actor("admin-2", "tenant-admin", D1))).resolves.toBeDefined();
+  });
+
+  it("lets no more than 50 links of one person to a market through in a day, revoked ones included, also at once", async () => {
+    const app = services();
+    const market = await sharedMarket(app);
+    const share = () => app.share.execute({ actor: admin, marketId: market.id, type: "everyone" });
+    for (let round = 1; round <= 45; round += 1) {
+      const { link } = await share();
+      await app.revoke.execute({ actor: admin, marketId: market.id, linkId: link.id });
+    }
+
+    const answers = await Promise.allSettled(Array.from({ length: 15 }, share));
+
+    expect(answers.filter(({ status }) => status === "fulfilled")).toHaveLength(5);
+    for (const answer of answers) if (answer.status === "rejected") expect(answer.reason).toMatchObject({ code: "too_many_share_links", message: expect.stringContaining("24 hours") });
+    await superuser.query("UPDATE shared.share_links SET created_at = created_at - interval '24 hours' WHERE market_id = $1", [market.id]);
+    await expect(share()).resolves.toBeDefined();
   });
 
   it("goes on showing the market of a suspended organization, and offers a join or a trade only once it is active again", async () => {

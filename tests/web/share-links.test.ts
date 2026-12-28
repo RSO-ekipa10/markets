@@ -90,6 +90,18 @@ describe("POST /v1/markets/{id}/share-links", () => {
     }
   });
 
+  it("answers 409 too_many_share_links for one link more than a person may have", async () => {
+    const shared = await openedMarket(h, asAdmin(), SHARED_WITH_ALL);
+    const make = () => call(h, "POST", linksUrl(shared["id"]), { token: asTrader(), body: { type: "everyone" } });
+    for (let n = 1; n <= 20; n += 1) expect((await make()).status).toBe(201);
+
+    const answer = await make();
+
+    expect(answer.status).toBe(409);
+    expect(answer.body).toMatchObject({ type: "urn:chance:problem:too-many-share-links", code: "too_many_share_links" });
+    expectContract(LINKS, "POST", answer);
+  });
+
   const UNKNOWN_ID = "018f3c1e-7a00-7000-8000-0000000000f2";
 });
 

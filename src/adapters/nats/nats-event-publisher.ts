@@ -1,6 +1,6 @@
 import { JetStreamApiCodes, JetStreamApiError, RetentionPolicy, StorageType, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import type { JetStreamClient } from "@nats-io/jetstream";
-import { connect, headers as messageHeaders, nanos } from "@nats-io/transport-node";
+import { RequestError, connect, headers as messageHeaders, nanos } from "@nats-io/transport-node";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { SUBJECT_PREFIX } from "../../domain/events.js";
 import type { CloudEvent } from "../../domain/events.js";
@@ -33,11 +33,15 @@ export const streamConfig = (maxAgeMs: number) => ({
 const isStreamMissing = (error: unknown): boolean =>
   error instanceof JetStreamApiError && error.apiError().err_code === JetStreamApiCodes.StreamNotFound;
 
+/** Nobody took the message: the broker has no stream for it. The client words that as "jetstream is not enabled" and keeps the reason as the cause. */
+const nobodyListens = (error: unknown): boolean => error instanceof Error && error.cause instanceof RequestError && error.cause.isNoResponders();
+
 /**
  * Publishes to the JetStream stream MARKETS. It connects when it is first needed and again after the connection was
  * lost, so the service starts and serves while the broker is down and the events wait in the outbox. Each new
- * connection creates the stream or updates it to the configured max age; a shorter one makes the broker drop the
- * older messages.
+ * connection creates the stream or updates it to the settings in this file; a shorter max age makes the broker drop the
+ * older messages. The client restores a lost connection by itself, also to a broker that came back without its data, so
+ * a publish that finds no stream ends the connection, and the next one makes the stream again.
  */
 export class NatsEventPublisher implements EventPublisher {
   private session: Session | null = null;
@@ -46,10 +50,15 @@ export class NatsEventPublisher implements EventPublisher {
   constructor(private readonly options: NatsPublisherOptions) {}
 
   async publish(subject: string, event: CloudEvent<unknown>, messageId: string, headers: Readonly<Record<string, string>> = {}): Promise<void> {
-    const { streams } = await this.acquire();
+    const session = await this.acquire();
     const sent = messageHeaders();
     for (const [name, value] of Object.entries(headers)) sent.set(name, value);
-    await streams.publish(subject, new TextEncoder().encode(JSON.stringify(event)), { msgID: messageId, headers: sent });
+    try {
+      await session.streams.publish(subject, new TextEncoder().encode(JSON.stringify(event)), { msgID: messageId, headers: sent });
+    } catch (error) {
+      if (nobodyListens(error) || isStreamMissing(error)) await this.forget(session);
+      throw error;
+    }
   }
 
   /** Connects and prepares the stream now, for the start of the process; a later publish does the same on demand. */
@@ -62,6 +71,12 @@ export class NatsEventPublisher implements EventPublisher {
     const { session } = this;
     this.session = null;
     if (session !== null && !session.connection.isClosed()) await session.connection.drain();
+  }
+
+  /** Closes a session that is of no more use. Another publish may have replaced it already; the newer one stays. */
+  private async forget(session: Session): Promise<void> {
+    if (this.session === session) this.session = null;
+    await session.connection.close().catch(() => undefined);
   }
 
   private acquire(): Promise<Session> {

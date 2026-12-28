@@ -1,6 +1,8 @@
 import { AckPolicy, DeliverPolicy, JetStreamApiCodes, JetStreamApiError, RetentionPolicy, StorageType, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import type { JetStreamClient, JetStreamManager } from "@nats-io/jetstream";
 import { connect, headers, nanos } from "@nats-io/transport-node";
+import { createServer } from "node:net";
+import type { AddressInfo } from "node:net";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { trace } from "@opentelemetry/api";
 import { GenericContainer, Wait } from "testcontainers";
@@ -70,24 +72,24 @@ const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(typeof va
 // A max age other than the default shows that the configured value is the one that reaches the stream.
 const MAX_AGE_MS = streamMaxAgeMs(45);
 
+const marketClosed = (id: string, tenantId = TENANT_A): CloudEvent<unknown> => ({
+  specversion: "1.0",
+  id,
+  source: EVENT_SOURCE,
+  type: eventType("MarketClosed"),
+  subject: marketSubject("018f3c1e-7a00-7000-8000-000000000123"),
+  time: "2026-11-01T10:00:00.000Z",
+  datacontenttype: "application/json",
+  tenantid: tenantId,
+  correlationid: "corr-1",
+  causationid: "req-1",
+  data: { marketId: "018f3c1e-7a00-7000-8000-000000000123", version: 3, closedAt: "2026-11-01T10:00:00.000Z", closedBy: "admin-1" },
+});
+
 describe("NatsEventPublisher", () => {
   const logger = new RecordingLogger();
   let publisher: NatsEventPublisher;
   const publisherWith = (maxAgeMs = MAX_AGE_MS, address = url): NatsEventPublisher => (publisher = new NatsEventPublisher({ url: address, logger, maxAgeMs }));
-
-  const marketClosed = (id: string, tenantId = TENANT_A): CloudEvent<unknown> => ({
-    specversion: "1.0",
-    id,
-    source: EVENT_SOURCE,
-    type: eventType("MarketClosed"),
-    subject: marketSubject("018f3c1e-7a00-7000-8000-000000000123"),
-    time: "2026-11-01T10:00:00.000Z",
-    datacontenttype: "application/json",
-    tenantid: tenantId,
-    correlationid: "corr-1",
-    causationid: "req-1",
-    data: { marketId: "018f3c1e-7a00-7000-8000-000000000123", version: 3, closedAt: "2026-11-01T10:00:00.000Z", closedBy: "admin-1" },
-  });
 
   beforeEach(async () => {
     logger.lines.length = 0;
@@ -123,6 +125,23 @@ describe("NatsEventPublisher", () => {
     const { config, state } = await manager.streams.info(STREAM_NAME);
     expect(config.max_age).toBe(nanos(MAX_AGE_MS));
     expect(state.messages).toBe(1);
+  });
+
+  it("makes a stream that has vanished again at the next publish, over one new connection however many publishes failed", async () => {
+    const publish = (n: number) => {
+      const id = `018f3c1e-7a00-7000-8000-000000000e2${String(n)}`;
+      return publisher.publish(eventSubject("MarketClosed", TENANT_A), marketClosed(id), id);
+    };
+    await publish(0);
+    await deleteStream(STREAM_NAME);
+    logger.lines.length = 0;
+
+    const failed = await Promise.allSettled([1, 2, 3].map(publish));
+    expect(failed.map(({ status }) => status)).toEqual(["rejected", "rejected", "rejected"]);
+    await Promise.all([1, 2, 3].map(publish));
+
+    expect((await manager.streams.info(STREAM_NAME)).state.messages).toBe(3);
+    expect(logger.messages("info")).toEqual(["Connected to NATS and prepared the stream"]);
   });
 
   it("publishes the event as JSON on its subject and stores a repeated message id once", async () => {
@@ -450,4 +469,70 @@ describe("TenantCreatedConsumer", () => {
 
     await waitUntil(() => provisioning.notices.length === 1);
   });
+});
+
+describe("a broker that comes back without its data", () => {
+  const logger = new RecordingLogger();
+  let port: number;
+  let broker: StartedTestContainer | undefined;
+
+  // Always the same port, so that the clients find the new broker at the old address.
+  const startEmpty = async (): Promise<void> => {
+    broker = await new GenericContainer("nats:2.15.2-alpine")
+      .withCommand(["--jetstream"])
+      .withExposedPorts({ container: 4222, host: port })
+      .withWaitStrategy(Wait.forLogMessage(/Server is ready/))
+      .start();
+  };
+  /** The work of another service: makes the stream TENANTS and publishes the creation of a tenant. */
+  const announceTenant = async (id: string, tenantId: string): Promise<void> => {
+    const other = await connect({ servers: `nats://127.0.0.1:${port}` });
+    await (await jetstreamManager(other)).streams.add({ name: TENANTS_STREAM, subjects: ["chance.tenants.>"] });
+    const notice = {
+      specversion: "1.0", id, source: "/chance/tenants", type: TENANT_CREATED_TYPE, subject: `tenant/${tenantId}`, time: "2026-11-01T10:00:00.000Z",
+      datacontenttype: "application/json", tenantid: tenantId, correlationid: "corr-1", causationid: "req-1",
+      data: { tenantId, name: "Acme", slug: "acme", createdAt: "2026-11-01T10:00:00.000Z" },
+    };
+    await jetstream(other).publish(`chance.tenants.TenantCreated.${tenantId}`, bytes(notice));
+    await other.close();
+  };
+
+  beforeAll(async () => {
+    const probe = createServer();
+    await new Promise<void>((resolve) => probe.listen(0, resolve));
+    port = (probe.address() as AddressInfo).port;
+    await new Promise((resolve) => probe.close(resolve));
+  });
+  afterEach(async () => {
+    await broker?.stop();
+    broker = undefined;
+  });
+
+  it("gets the events and is read again without a restart of the service", async () => {
+    const address = `nats://127.0.0.1:${port}`;
+    const provisioning = new Provisioning();
+    const publisher = new NatsEventPublisher({ url: address, logger, maxAgeMs: MAX_AGE_MS });
+    const consumer = new TenantCreatedConsumer({ url: address, provision: provisioning, changeStatus: new StatusChanges(), logger, retryDelayMs: 100 });
+    const publish = (id: string) => publisher.publish(eventSubject("MarketClosed", TENANT_A), marketClosed(id), id);
+    try {
+      await startEmpty();
+      await announceTenant("018f3c1e-7a00-7000-8000-000000000f11", TENANT_A);
+      consumer.start();
+      await publish("018f3c1e-7a00-7000-8000-000000000e30");
+      await waitUntil(() => provisioning.notices.length === 1);
+
+      await broker?.stop();
+      await startEmpty();
+      await announceTenant("018f3c1e-7a00-7000-8000-000000000f12", TENANT_B);
+
+      // As the relay does it: the same event again until the broker takes it.
+      const waiting = "018f3c1e-7a00-7000-8000-000000000e31";
+      await waitUntil(() => publish(waiting).then(() => true, () => false), 30_000);
+      await waitUntil(() => provisioning.notices.length === 2, 60_000);
+      expect(provisioning.notices.map(({ tenantId }) => tenantId)).toEqual([TENANT_A, TENANT_B]);
+    } finally {
+      await consumer.stop();
+      await publisher.close();
+    }
+  }, 180_000);
 });

@@ -35,7 +35,7 @@ beforeAll(async () => {
     .withWaitStrategy(Wait.forLogMessage(/Server is ready/))
     .start();
   url = `nats://${container.getHost()}:${String(container.getMappedPort(4222))}`;
-  connection = await connect({ servers: url });
+  connection = await connect({ servers: url, waitOnFirstConnect: true });
   manager = await jetstreamManager(connection);
   streams = jetstream(connection);
 }, 180_000);
@@ -533,7 +533,7 @@ describe("a broker that comes back without its data", () => {
   };
   /** The work of another service: makes the stream TENANTS and publishes the creation of a tenant. */
   const announceTenant = async (id: string, tenantId: string): Promise<void> => {
-    const other = await connect({ servers: `nats://127.0.0.1:${port}` });
+    const other = await connect({ servers: `nats://127.0.0.1:${port}`, waitOnFirstConnect: true });
     await (await jetstreamManager(other)).streams.add({ name: TENANTS_STREAM, subjects: ["chance.tenants.>"] });
     const notice = {
       specversion: "1.0", id, source: "/chance/tenants", type: TENANT_CREATED_TYPE, subject: `tenant/${tenantId}`, time: "2026-11-01T10:00:00.000Z",
